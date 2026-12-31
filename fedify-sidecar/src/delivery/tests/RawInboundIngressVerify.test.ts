@@ -12,7 +12,9 @@ vi.mock("../../utils/logger.js", () => {
 
 import { createHash, createSign, generateKeyPairSync, type KeyObject } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
-import { signRequest } from "@fedify/fedify";
+import { signRequest, signObject, generateCryptoKeyPair, preloadedContexts } from "@fedify/fedify";
+import { Create, Multikey } from "@fedify/fedify/vocab";
+import { verifyManagedOriginalCreate } from "../managed-original-create-proof.js";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   TemporaryKeyFetchError,
@@ -139,6 +141,48 @@ describe("raw inbox ingress: verify before accepting", () => {
     expect(envelope.verification).toMatchObject({ source: "sidecar-native", actorUri: SENDER });
     // The key fetch is signed as the local recipient.
     expect(verificationFetcher).toHaveBeenCalledWith(`https://${HOST}/users/bob`);
+  });
+
+  it("retains original signed Create through real raw HTTP authentication; transport signature cannot replace JCS proof", async () => {
+    await buildApp(true);
+    const as = "https://www.w3.org/ns/activitystreams", di = "https://w3id.org/security/data-integrity/v2";
+    const mk = "https://w3id.org/security/multikey/v1";
+    const ownerUri = "https://local.example/users/bob", rootUri = ownerUri + "/posts/root";
+    const historyUri = rootUri + "/context/history", activityUri = SENDER + "/activities/managed";
+    const objectUri = SENDER + "/posts/reply", edKeyId = SENDER + "#managed-ed";
+    const scope = { ownerUri, rootUri, historyUri, parentUri: rootUri, activityUri, objectUri, authorUri: SENDER };
+    const loader = async (url: string) => {
+      const document = (preloadedContexts as Record<string, unknown>)[url];
+      if (!document) throw Error("Unknown fixture context");
+      return { documentUrl: url, contextUrl: null, document };
+    };
+    const ed = await generateCryptoKeyPair("Ed25519");
+    const publicKey = await new Multikey({ id: new URL(edKeyId), controller: new URL(SENDER), publicKey: ed.publicKey })
+      .toJsonLd({ contextLoader: loader }) as Record<string, unknown>;
+    const { "@context": _context, ...assertionMethod } = publicKey;
+    const actor = { ...actorDocument(), "@context": [as, "https://w3id.org/security/v1", mk,
+      { assertionMethod: { "@id": "https://w3id.org/security#assertionMethod", "@type": "@id" } }],
+      assertionMethod: [assertionMethod] };
+    const create = await Create.fromJsonLd({ "@context": [as, di], id: activityUri, type: "Create", actor: SENDER,
+      context: historyUri, to: [as + "#Public"],
+      object: { id: objectUri, type: "Note", attributedTo: SENDER, inReplyTo: rootUri, content: "synthetic reply", to: [as + "#Public"] } },
+    { contextLoader: loader, documentLoader: loader });
+    const signed = await signObject(create, ed.privateKey, new URL(edKeyId), { contextLoader: loader, documentLoader: loader });
+    const body = JSON.stringify(await signed.toJsonLd({ contextLoader: loader }));
+    expect((await post(cavageHeaders(body, senderKey.privateKey), body)).statusCode).toBe(202);
+    const envelope = queue.enqueueInbound.mock.calls[0]![0] as InboundEnvelope;
+    expect(envelope.body).toBe(body);
+    expect(envelope.verification?.actorUri).toBe(SENDER);
+    const fresh = async (url: string) => url === SENDER ? { resolvedUrl: url, document: structuredClone(actor) } : null;
+    expect(await verifyManagedOriginalCreate({ rawBody: envelope.body, normalizedBody: JSON.stringify(JSON.parse(envelope.body)),
+      transportActorUri: envelope.verification!.actorUri, scope }, fresh)).toMatchObject({ ...scope, verificationMethod: edKeyId });
+    // An actual valid replacement HTTP signature alone is not author proof.
+    const tampered = body.replace("synthetic reply", "modified reply");
+    expect((await post(cavageHeaders(tampered, senderKey.privateKey), tampered)).statusCode).toBe(202);
+    const changed = queue.enqueueInbound.mock.calls[1]![0] as InboundEnvelope;
+    expect(changed.verification?.actorUri).toBe(SENDER);
+    expect(await verifyManagedOriginalCreate({ rawBody: changed.body, normalizedBody: changed.body,
+      transportActorUri: changed.verification!.actorUri, scope }, fresh)).toBeNull();
   });
 
   it("accepts an RFC 9421 delivery", async () => {

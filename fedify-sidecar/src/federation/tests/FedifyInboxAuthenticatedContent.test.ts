@@ -24,9 +24,13 @@ import {
   generateCryptoKeyPair,
   preloadedContexts,
   signObject,
+  verifyObject,
 } from "@fedify/fedify";
 import { Create, Multikey, Note } from "@fedify/fedify/vocab";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import stable from "fast-json-stable-stringify";
+import { base58btc } from "multiformats/bases/base58";
+import { verifyManagedOriginalCreate } from "../../delivery/managed-original-create-proof.js";
 import { registerFedifyRoutes } from "../FedifyFastifyBridge.js";
 import { createFedifyAdapter, type VerifiedInboxDelivery } from "../FedifyFederationAdapter.js";
 
@@ -210,4 +214,96 @@ describe("Fedify shared inbox: only authenticated content is queued", () => {
     const { deliveries } = await post(JSON.stringify(tampered));
     for (const delivery of deliveries) expect(delivery.body).not.toContain(marker);
   });
+  it("qualifies original direct managed Create proof from the real Fedify ingress without admitting it", async () => {
+    const as = "https://www.w3.org/ns/activitystreams";
+    const ownerUri = "https://fed.example.com/users/owner";
+    const rootUri = ownerUri + "/posts/root";
+    const historyUri = rootUri + "/context/history";
+    const activityUri = ALICE + "/activities/managed-create";
+    const objectUri = ALICE + "/posts/reply";
+    const scope = { ownerUri, rootUri, historyUri, parentUri: rootUri, activityUri, authorUri: ALICE, objectUri };
+    const typed = await Create.fromJsonLd({
+      "@context": [as, "https://w3id.org/security/data-integrity/v2"], id: activityUri, type: "Create", actor: ALICE,
+      context: historyUri, to: [as + "#Public"],
+      object: { id: objectUri, type: "Note", attributedTo: ALICE, inReplyTo: rootUri, to: [as + "#Public"], content: "synthetic managed reply" },
+    }, { contextLoader: loader, documentLoader: loader });
+    const signed = await signObject(typed, ed.privateKey, new URL(ED_KEY), { contextLoader: loader, documentLoader: loader });
+    const original = await signed.toJsonLd({ contextLoader: loader }) as Record<string, unknown>;
+    const rawBody = JSON.stringify(original);
+    // Real existing Fastify + pinned Fedify proof verification and queue callback.
+    const delivery = await post(rawBody);
+    expect(delivery.status).toBeLessThan(300);
+    expect(delivery.deliveries).toHaveLength(1);
+    const forwarded = delivery.deliveries[0]!;
+    const input = { rawBody, normalizedBody: forwarded.body, transportActorUri: forwarded.verifiedActorUri, scope };
+    const fresh = async (url: string) => url === ALICE
+      ? { document: structuredClone(actor), resolvedUrl: url } : null;
+    expect(original["to"]).toBe("as:Public");
+    expect(JSON.parse(forwarded.body)["to"]).toBe(as + "#Public");
+    const evidence = await verifyManagedOriginalCreate(input, fresh);
+    expect(evidence).not.toBeNull();
+    expect(await verifyObject(Create, original, { contextLoader: loader, documentLoader: loader })).not.toBeNull();
+    expect(evidence).toMatchObject({ ...scope, verificationMethod: ED_KEY });
+    expect(await verifyManagedOriginalCreate(input, fresh)).toEqual(evidence); // same proof identity; no receipt/delivery
+    expect(evidence?.createDigest).toMatch(/^[a-f0-9]{64}$/u);
+    expect(await verifyManagedOriginalCreate({ ...input, transportActorUri: ownerUri }, fresh)).toBeNull();
+    expect(await verifyManagedOriginalCreate({ ...input, scope: { ...scope, parentUri: rootUri + "/wrong" } }, fresh)).toBeNull();
+    expect(await verifyManagedOriginalCreate({ ...input, scope: { ...scope, activityUri: activityUri + "/wrong" } }, fresh)).toBeNull();
+    expect(await verifyManagedOriginalCreate({ ...input, scope: { ...scope, historyUri: historyUri + "/wrong" } }, fresh)).toBeNull();
+    const changed = JSON.stringify({ ...original, object: { ...(original["object"] as Record<string, unknown>), content: "tampered original" } });
+    expect(await verifyManagedOriginalCreate({ ...input, normalizedBody: changed }, fresh)).toBeNull();
+    expect(await verifyManagedOriginalCreate({ ...input, rawBody: changed, normalizedBody: changed }, fresh)).toBeNull();
+    const spoofed = JSON.stringify({ ...original, "@context": [...original["@context"] as unknown[], { actor: "https://wrong.example/actor" }] });
+    expect(await verifyManagedOriginalCreate({ ...input, normalizedBody: spoofed }, fresh)).toBeNull();
+    expect(await verifyManagedOriginalCreate({ ...input, rawBody: spoofed, normalizedBody: spoofed }, fresh)).toBeNull();
+    const nestedSpoof = JSON.stringify({ ...original, object: { ...(original["object"] as Record<string, unknown>), "@context": { attributedTo: "https://wrong.example/author" } } });
+    expect(await verifyManagedOriginalCreate({ ...input, rawBody: nestedSpoof, normalizedBody: nestedSpoof }, fresh)).toBeNull();
+    // Independent W3C JCS compact AS/DI form using fixture-only WebCrypto.
+    // This is not a second runtime signer; pinned Fedify must verify it.
+    const compact = { "@context": [as, "https://w3id.org/security/data-integrity/v2"], id: activityUri, type: "Create",
+      actor: ALICE, context: historyUri, to: as + "#Public", object: { id: objectUri, type: "Note",
+        attributedTo: ALICE, inReplyTo: rootUri, content: "synthetic managed reply", to: as + "#Public" } };
+    const options = { "@context": compact["@context"], type: "DataIntegrityProof", cryptosuite: "eddsa-jcs-2022",
+      proofPurpose: "assertionMethod", verificationMethod: ED_KEY, created: "2026-01-01T00:00:00Z" };
+    const sha = (value: object) => createHash("sha256").update(stable(value)).digest();
+    const signature = await webcrypto.subtle.sign("Ed25519", ed.privateKey, Buffer.concat([sha(options), sha(compact)]));
+    const compactBody = JSON.stringify({ ...compact, proof: { ...options, proofValue: base58btc.encode(new Uint8Array(signature)) } });
+    const compactDelivered = await post(compactBody);
+    expect(compactDelivered.status).toBeLessThan(300);
+    expect(compactDelivered.deliveries).toHaveLength(1);
+    const compactForward = compactDelivered.deliveries[0]!;
+    expect(await verifyManagedOriginalCreate({ ...input, rawBody: compactBody,
+      normalizedBody: compactForward.body, transportActorUri: compactForward.verifiedActorUri }, fresh)).not.toBeNull();
+    expect(await verifyManagedOriginalCreate(input, async url => ({
+      document: structuredClone(actor), resolvedUrl: url.replace("remote.example", "wrong.example"),
+    }))).toBeNull();
+    expect(await verifyManagedOriginalCreate(input, async url => ({
+      document: { ...actor, assertionMethod: [] }, resolvedUrl: url,
+    }))).toBeNull();
+    expect(await verifyManagedOriginalCreate(input, async url => ({
+      document: { ...actor, assertionMethod: (actor["assertionMethod"] as Record<string, unknown>[]).map(key =>
+        ({ ...key, controller: ownerUri })) }, resolvedUrl: url,
+    }))).toBeNull();
+    expect(await verifyManagedOriginalCreate(input, async url => ({
+      document: { ...actor, assertionMethod: (actor["assertionMethod"] as Record<string, unknown>[]).map(key =>
+        ({ ...key, revoked: "2000-01-01T00:00:00Z" })) }, resolvedUrl: url,
+    }))).toBeNull();
+    // Separate published key resource (the existing provider's common form):
+    // actor assertion and fresh key resource must agree, with no origin alias.
+    const separateId = ALICE + "/public-key/managed";
+    const keyDocument = await new Multikey({ id: new URL(separateId), controller: new URL(ALICE), publicKey: ed.publicKey })
+      .toJsonLd({ contextLoader: loader }) as Record<string, unknown>;
+    const separateSigned = await signObject(typed, ed.privateKey, new URL(separateId), { contextLoader: loader, documentLoader: loader });
+    const separateBody = JSON.stringify(await separateSigned.toJsonLd({ contextLoader: loader }));
+    const separateInput = { ...input, rawBody: separateBody, normalizedBody: separateBody };
+    const actorWithReference = { ...actor, assertionMethod: [separateId] };
+    const separateFresh = async (url: string) => url === ALICE
+      ? { document: actorWithReference, resolvedUrl: url } : url === separateId ? { document: keyDocument, resolvedUrl: url } : null;
+    expect(await verifyManagedOriginalCreate(separateInput, separateFresh)).toMatchObject({ verificationMethod: separateId });
+    expect(await verifyManagedOriginalCreate(separateInput, async url => url === ALICE
+      ? { document: { ...actor, assertionMethod: [keyDocument] }, resolvedUrl: url } : url === separateId
+        ? { document: { ...keyDocument, revoked: "2000-01-01T00:00:00Z" }, resolvedUrl: url } : null)).toBeNull();
+
+  });
+
 });
