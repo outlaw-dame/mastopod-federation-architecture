@@ -29,16 +29,29 @@ class MemoryClaims implements ConversationBackfillClaims {
     this.threads.add(key);
     return true;
   }
-  async claimObject(id: string): Promise<ObjectClaim> {
-    if (this.posts.has(id)) return { claimed: false, known: this.posts.get(id) ?? null };
-    this.posts.set(id, null);
-    return { claimed: true };
+  leases = new Map<string, string>();
+  serial = 0;
+  async claimObject(id: string, force = false): Promise<ObjectClaim> {
+    const known = this.posts.get(id) ?? null;
+    if (this.leases.has(id)) return { claimed: false, known, pending: true };
+    if (this.posts.has(id) && !force) return { claimed: false, known, pending: false };
+    const token = String(++this.serial);
+    this.leases.set(id, token);
+    return { claimed: true, token, previous: known };
   }
-  async rememberObject(id: string, known: KnownPost): Promise<void> {
+  async renewObject(id: string, token: string): Promise<boolean> {
+    return this.leases.get(id) === token;
+  }
+  async rememberObject(id: string, token: string, known: KnownPost): Promise<boolean> {
+    if (this.leases.get(id) !== token) return false;
     this.posts.set(id, known);
+    this.leases.delete(id);
+    return true;
   }
-  async releaseObject(id: string): Promise<void> {
-    this.posts.delete(id);
+  async releaseObject(id: string, token: string): Promise<boolean> {
+    if (this.leases.get(id) !== token) return false;
+    this.leases.delete(id);
+    return true;
   }
   async knownObject(id: string): Promise<KnownPost | null> {
     return this.posts.get(id) ?? null;
@@ -363,6 +376,33 @@ describe("ConversationBackfillService", () => {
     });
     expect((await service.trigger({ postId: ROOT, includeNewThreads: true }, sink))?.routes).toEqual(["context", "replies"]);
     expect(published.map((p) => p.id)).toEqual([ROOT, REPLY]);
+  });
+
+  it("does not promote a pending or negative ancestor into a verified root", async () => {
+    const delivered = post(MID, "https://mid.example/u/mid", { inReplyTo: ROOT });
+    const active = harness({});
+    active.claims.leases.set(ROOT, "another-worker");
+    const pending = await active.service.trigger({ deliveredPost: delivered }, active.sink);
+    expect(pending).toMatchObject({ threadKey: MID, incomplete: true });
+    expect(active.requests).not.toContain(ROOT);
+    expect(active.claims.leases.get(ROOT)).toBe("another-worker");
+    const negative = harness({ [ROOT]: { status: 404 } });
+    expect(await negative.service.readPost(ROOT, negative.sink)).toBe(false);
+    expect(negative.claims.posts.get(ROOT)).toEqual({ negative: true });
+    const missing = await negative.service.trigger({ deliveredPost: delivered }, negative.sink);
+    expect(missing?.threadKey).toBe(MID);
+    expect(negative.requests.filter(uri => uri === ROOT)).toHaveLength(1);
+  });
+
+  it("fences a stale fetched post before publication, without changing a successor claim", async () => {
+    const fixture: ReturnType<typeof harness> = harness({ [ROOT]: post(ROOT, "https://root.example/u/root") }, {
+      screen: () => { fixture.claims.leases.set(ROOT, "successor"); return null; },
+    });
+    expect(await fixture.service.trigger({ postId: ROOT, includeNewThreads: true }, fixture.sink)).toBeNull();
+    expect(fixture.published).toEqual([]);
+    expect(fixture.claims.leases.get(ROOT)).toBe("successor");
+    expect(fixture.claims.posts.has(ROOT)).toBe(false);
+    expect(fixture.events.filter(event => event.kind === "pass")).toEqual([{ kind: "pass", outcome: "incomplete" }]);
   });
 
   it("reads each branch under a first post of ours by itself, from its highest post down", async () => {
