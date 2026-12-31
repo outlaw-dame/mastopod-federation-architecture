@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { MediaPipelineError } from '../src/utils/errorHandling';
-import { fetchMediaResponseOnce, parseRemoteRetryAfterMs, scheduledMediaRetryDelayMs } from '../src/utils/remoteFetchRetry';
+import { fetchMediaResponseOnce, parseRemoteRetryAfterMs, scheduledMediaRetryDelayMs, MAX_REMOTE_QUARANTINE_MS } from '../src/utils/remoteFetchRetry';
 
 test('remote Retry-After supports integer and three UTC dates but not malformed prefixes', () => {
   const now = Date.parse('2026-04-10T00:00:00Z');
@@ -41,6 +41,17 @@ test('origin asks beyond one-hour policy: quarantine with no early scheduled ret
     return { status: 503, headers: { get: () => '7200' } };
   }, () => now), (err: unknown) => err instanceof MediaPipelineError &&
     !err.retryable && err.code === 'FETCH_RETRY_AFTER_EXCEEDS_POLICY' && err.retryNotBeforeMs === now + 7200000);
+  assert.equal(attempts, 1);
+});
+test('absurdly large Retry-After cannot overflow, cause early retry, or suppress indefinitely', async () => {
+  let attempts = 0;
+  const now = 1_000_000;
+  await assert.rejects(fetchMediaResponseOnce(async () => {
+    attempts++;
+    return { status: 429, headers: { get: () => '9'.repeat(400) } };
+  }, () => now), (err: unknown) => err instanceof MediaPipelineError &&
+    !err.retryable && err.code === 'FETCH_RETRY_AFTER_EXCEEDS_POLICY' &&
+    err.retryNotBeforeMs === now + MAX_REMOTE_QUARANTINE_MS && Number.isFinite(err.retryNotBeforeMs));
   assert.equal(attempts, 1);
 });
 test('one ordinary transport failure is typed for durable retry without inline replay', async () => {
