@@ -60,6 +60,9 @@ describe("live conversation backfill evidence", () => {
     const verdict = evaluateConversationBackfill(manifest, goodEvents(), metrics);
     expect(verdict.failures).toEqual([]);
     expect(verdict.ok).toBe(true);
+    expect(verdict.quality).toMatchObject({ grade: "A", performanceGrade: "U", expectedMembers: 7, observedMembers: 7,
+      truePositives: 7, falsePositives: 0, falseNegatives: 0, precision: 1, recall: 1, duplicateCreateEvents: 0,
+      siblingLikes: { expected: 1, observed: 1, absoluteError: 0 } });
     expect(verdict.metrics).toMatchObject({ published: 6, screened: 1, passesDone: 1, repliesRoute: 1 });
     expect(verdict.backfilled.find((p) => p.role === "remote")?.authorUri).toBe("https://akkoma/users/interop");
   });
@@ -89,6 +92,31 @@ describe("live conversation backfill evidence", () => {
     sibling.meta!.originFetch!.counts = { likeCount: 0 };
     const verdict = evaluateConversationBackfill(manifest, events, metrics);
     expect(verdict.failures.some((f) => f.startsWith("sibling: expected the like count"))).toBe(true);
+  });
+
+  it("grades overcount as a failure, rather than accepting any positive value", () => {
+    const events = goodEvents();
+    const sibling = events.find(e => (e.activity?.object as { id: string }).id === manifest.sibling)!;
+    sibling.meta!.originFetch!.counts = { likeCount: 2 };
+    const verdict = evaluateConversationBackfill(manifest, events, metrics);
+    expect(verdict.ok).toBe(false);
+    expect(verdict.quality).toMatchObject({ grade: "F", siblingLikes: { expected: 1, observed: 2, absoluteError: 1 } });
+  });
+
+  it("measures missing, unexpected and duplicate members without counting unrelated conversation events", () => {
+    const events = goodEvents().filter(e => (e.activity?.object as { id: string }).id !== manifest.underBlocked);
+    const extraneous = "https://mastodon/users/other/statuses/999";
+    events.push({ activity: { type: "Create", object: { id: extraneous, inReplyTo: manifest.root } } });
+    // Arrives ahead of its unexpected parent; reachability must still find it.
+    const descendant = "https://mastodon/users/other/statuses/1000";
+    events.unshift({ activity: { type: "Create", object: { id: descendant, inReplyTo: extraneous } } });
+    events.push(events[1]!);
+    events.push({ activity: { type: "Create", object: { id: "https://mastodon/users/other/statuses/1001" } } });
+    const verdict = evaluateConversationBackfill(manifest, events, metrics);
+    expect(verdict.ok).toBe(false);
+    expect(verdict.quality).toMatchObject({ grade: "F", expectedMembers: 7, observedMembers: 8, truePositives: 6,
+      falsePositives: 2, falseNegatives: 1, precision: 6 / 8, recall: 6 / 7, duplicateCreateEvents: 1,
+      missingObjectIds: [manifest.underBlocked], unexpectedObjectIds: [descendant, extraneous].sort() });
   });
 
   it("fails when nothing was screened (the blocked post was never read)", () => {
