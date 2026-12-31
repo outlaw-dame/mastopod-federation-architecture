@@ -11,8 +11,8 @@
 import { createHash } from "node:crypto";
 import { type OriginEngagementCounts, readOriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { BridgedCopyStore } from "../search/aliases/BridgedCopyStore.js";
-import type { BridgedReactions } from "./BridgedReactions.js";
-import { isTombstone } from "../federation/conversation-backfill/ConversationBackfillService.js";
+import { statusApi, type BridgedReactions, type ListGet } from "./BridgedReactions.js";
+import { isTombstone, verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import { type ApReader, httpsUrl, record, sameOrigin } from "./AccountConsent.js";
 import { originCollection, readOriginPost } from "./OriginCounts.js";
 
@@ -53,7 +53,7 @@ export async function readPodCounts(ap: ApReader, uri: string): Promise<CountedP
 }
 
 /** Any other post: only what its server says, since one that gives no number may still have likes. Null when it says nothing. */
-export async function readStatedCounts(ap: ApReader, uri: string, onGone?: () => Promise<void>): Promise<CountedPost | null> {
+export async function readStatedCounts(ap: ApReader, uri: string, onGone?: () => Promise<void>, statusGet?: ListGet): Promise<CountedPost | null> {
   const fetched = await ap.fetch({ url: uri, bypassCache: true });
   if (fetched.ok && !sameOrigin(fetched.finalUrl, uri)) return null;
   if (fetched.ok ? isTombstone(fetched.body, uri) : fetched.reason === "remote-status" && fetched.status === 410) {
@@ -80,6 +80,33 @@ export async function readStatedCounts(ap: ApReader, uri: string, onGone?: () =>
     ...(repostCount !== undefined ? { repostCount } : {}),
     ...(replyCount !== undefined ? { replyCount } : {}),
   };
+  // Mastodon's AP replies collection frequently omits the total, while its
+  // same-origin public status API reports it. Only fill missing values;
+  // never override an explicit ActivityPub zero or count, crawl the thread,
+  // use a proxy API, or ask about an unverified/nonpublic origin post.
+  if (statusGet && (likeCount === undefined || repostCount === undefined || replyCount === undefined) && verifyOriginPost(uri, post).ok) {
+    const api = statusApi(uri);
+    if (api) {
+      try {
+        const status = record((await statusGet(api.url)).body);
+        if (status?.["id"] === api.id && status["uri"] === uri &&
+          (status["visibility"] === "public" || status["visibility"] === "unlisted") &&
+          status["reblog"] == null) {
+          const rest = readOriginEngagementCounts({
+            likes: { totalItems: status["favourites_count"] },
+            shares: { totalItems: status["reblogs_count"] },
+            replies: { totalItems: status["replies_count"] },
+          });
+          if (counts.likeCount === undefined && rest?.likeCount !== undefined) counts.likeCount = rest.likeCount;
+          if (counts.repostCount === undefined && rest?.repostCount !== undefined) counts.repostCount = rest.repostCount;
+          if (counts.replyCount === undefined && rest?.replyCount !== undefined) counts.replyCount = rest.replyCount;
+        }
+      } catch {
+        // The shared public REST budget, endpoint or server may be unavailable.
+        // Existing origin readings stand; missing numbers remain unknown.
+      }
+    }
+  }
   return Object.keys(counts).length || typeof post["updated"] === "string" ? { post, counts } : null;
 }
 
@@ -95,6 +122,8 @@ export class CountsRefresh {
     ap: ApReader;
     redis: CountsRefreshRedis;
     isOurs: (uri: string) => boolean;
+    /** Public same-origin Mastodon-compatible status read, under the existing shared REST-list budget (no redirects). */
+    statusGet?: ListGet;
     /** For a post Bridgy copied to ATProto: where that copy is, and how many reactions it carried over. */
     bridged?: { copies: Pick<BridgedCopyStore, "getCopy">; reactions: Pick<BridgedReactions, "read"> } | null;
     /** Sends the counts of a public post to the app. */
@@ -139,7 +168,7 @@ export class CountsRefresh {
   }
 
   private async readOther(uri: string): Promise<CountedPost | null> {
-    const found = await readStatedCounts(this.deps.ap, uri, () => this.deps.gone?.(uri) ?? Promise.resolve());
+    const found = await readStatedCounts(this.deps.ap, uri, () => this.deps.gone?.(uri) ?? Promise.resolve(), this.deps.statusGet);
     // Not knowing about a copy is no reason to hold back the counts.
     const copy = found && await this.deps.bridged?.copies.getCopy({ protocol: "ap", id: uri }).catch(() => null);
     if (copy?.protocol !== "at") return found;
