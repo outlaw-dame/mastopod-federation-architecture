@@ -258,7 +258,8 @@ describe('reading a Mastodon collection from its server', () => {
         banner: 'https://elsewhere.example/banner.png',
         createdAt: '2026-12-01T00:00:00.000Z',
         members: [{ id: BOB, featuredAt: '2026-12-02T00:00:00.000Z' }],
-        memberCount: 3,
+        // Carol and Dave aren't counted either.
+        memberCount: 1,
         feeds: [],
         complete: true,
       },
