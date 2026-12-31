@@ -32,6 +32,7 @@ class ClaimStore implements OutboundDeliveryClaimStore {
 
 class TestWorker extends OutboundWorker {
   deliveries = 0;
+  deliveryResult?: Partial<DeliveryResult>;
 
   async run(messageId: string, job: OutboundJob): Promise<void> {
     await this.processJob(messageId, job);
@@ -44,6 +45,7 @@ class TestWorker extends OutboundWorker {
       success: true,
       statusCode: 202,
       permanent: false,
+      ...this.deliveryResult,
     };
   }
 }
@@ -120,4 +122,25 @@ describe("outbound not-before scheduling", () => {
     expect(q.moveToDlq).not.toHaveBeenCalled();
     expect(q.ack).not.toHaveBeenCalled();
   });
+
+  it("schedules actual retry above the origin floor with bounded jitter", async () => {
+    const q = queue();
+    const claims = new ClaimStore();
+    const worker = new TestWorker(q, {} as any, {} as any, config(claims));
+    worker.deliveryResult = { success: false, statusCode: 429, permanent: false, retryAfterMs: 120_000 };
+    const now = Date.parse("2026-04-10T00:00:00Z");
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await worker.run("msg-retry", job(now));
+      expect(q.enqueueOutbound).toHaveBeenCalledTimes(1);
+      expect(q.enqueueOutbound).toHaveBeenCalledWith(expect.objectContaining({ attempt: 1, notBeforeMs: now + 126_000 }));
+      expect(q.ack).toHaveBeenCalledWith("outbound", "msg-retry");
+      expect(q.moveToDlq).not.toHaveBeenCalled();
+    } finally {
+      random.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
 });
