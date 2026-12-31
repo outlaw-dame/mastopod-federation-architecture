@@ -3,7 +3,8 @@
  * (activity-pods, atproto-move-in): it fetches from the old server and sends here what this service keeps.
  *
  *   POST /api/internal/atproto/move-in/blobs        {did, blobs: [{cid, recordUris}]} -> {missing: [cid]}
- *        The blobs the imported records name; the answer is the ones still to be sent.
+ *        The blobs the imported records name; the answer is the ones still to be sent. Once the account is active, it
+ *        only answers: the account's own writes say from then on which record names which blob.
  *   PUT  /api/internal/atproto/move-in/blob         ?did&cid   the blob's exact bytes, with its media type
  *   POST /api/internal/atproto/move-in/preferences  {did, preferences}
  *   POST /api/internal/atproto/move-in/finished     {canonicalAccountId}   the account is active now
@@ -74,11 +75,11 @@ function blobsOf(value: unknown, did: string): Array<{ cid: string; recordUris: 
 
 export function registerAtMoveInRoutes(app: FastifyInstance, deps: AtMoveInRouteDeps): void {
   /** The DID of a request, if its repository is here. */
-  const hosted = async (did: unknown, { inactiveOnly = false } = {}): Promise<string> => {
+  const hosted = async (did: unknown, { inactiveOnly = false } = {}): Promise<{ did: string; active: boolean }> => {
     if (!isRepoDid(did)) throw invalid('did is required');
     const status = await deps.repoStatus(did);
     if (inactiveOnly && status.active) throw new MoveInRequestError(409, 'AlreadyActive', 'The account is active here');
-    return did;
+    return { did, active: status.active };
   };
 
   const answer =
@@ -108,17 +109,17 @@ export function registerAtMoveInRoutes(app: FastifyInstance, deps: AtMoveInRoute
 
   app.post(`${PREFIX}/blobs`, { bodyLimit: JSON_LIMIT }, answer(async (request) => {
     const body = bodyOf(request.body);
-    const did = await hosted(body['did']);
+    const { did, active } = await hosted(body['did']);
     const blobs = blobsOf(body['blobs'], did);
     // A CID that is no blob's (raw, SHA-256) can never be held: it stays missing, and does not stop the others.
     const odd = blobs.filter(({ cid }) => !sha256HexFromRawBlobCid(cid)).map(({ cid }) => cid);
-    const missing = await deps.blobs.linkImported(did, blobs.filter(({ cid }) => !odd.includes(cid)));
+    const missing = await deps.blobs.linkImported(did, blobs.filter(({ cid }) => !odd.includes(cid)), { live: active });
     return { missing: [...missing, ...odd] };
   }));
 
   app.post(`${PREFIX}/preferences`, { bodyLimit: 1024 * 1024 }, answer(async (request) => {
     const body = bodyOf(request.body);
-    const did = await hosted(body['did'], { inactiveOnly: true });
+    const { did } = await hosted(body['did'], { inactiveOnly: true });
     return deps.preferences.importPreferences(did, body['preferences']);
   }));
 
@@ -130,7 +131,7 @@ export function registerAtMoveInRoutes(app: FastifyInstance, deps: AtMoveInRoute
   }));
 
   app.post(`${PREFIX}/forget`, answer(async (request) => {
-    const did = await hosted(bodyOf(request.body)['did'], { inactiveOnly: true });
+    const { did } = await hosted(bodyOf(request.body)['did'], { inactiveOnly: true });
     await deps.blobs.dropAccount(did);
     await deps.preferences.importPreferences(did, []);
     return { ok: true };
@@ -142,7 +143,7 @@ export function registerAtMoveInRoutes(app: FastifyInstance, deps: AtMoveInRoute
     scope.addContentTypeParser('*', (_request, payload, done) => done(null, payload));
     scope.put(`${PREFIX}/blob`, answer(async (request) => {
       const query = request.query as Record<string, unknown>;
-      const did = await hosted(query['did']);
+      const { did } = await hosted(query['did']);
       const { cid } = query;
       if (typeof cid !== 'string' || !sha256HexFromRawBlobCid(cid)) throw invalid('cid is required');
       if (!(request.body instanceof Readable)) throw invalid('Request body is required');

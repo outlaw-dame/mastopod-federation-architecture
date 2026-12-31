@@ -67,6 +67,17 @@ describe('taking in an account that moves here', () => {
     expect(await lifecycle.access(DID, cid)).toBe('not-found');
   });
 
+  it('does not bring back the link of a record that was deleted once the account is active', async () => {
+    const link = { did: DID, blobs: [{ cid, recordUris: [uris[0]] }] };
+    await post('blobs', link);
+    active = true;
+    expect((await post('blobs', link)).json()).toEqual({ missing: [cid] });
+    await lifecycle.applyWrites(DID, [{ action: 'delete', uri: uris[0]!, collection: 'app.bsky.feed.post' }]);
+    expect((await post('blobs', link)).json()).toEqual({ missing: [] });
+    expect((await put(picture)).statusCode).toBe(422);
+    expect(await lifecycle.access(DID, cid)).toBe('not-found');
+  });
+
   it('refuses other bytes, blobs no record names, and blobs over the limit', async () => {
     expect((await put(picture)).json()).toMatchObject({ error: 'BlobNotFound' });
     await post('blobs', { did: DID, blobs: [{ cid, recordUris: uris }] });

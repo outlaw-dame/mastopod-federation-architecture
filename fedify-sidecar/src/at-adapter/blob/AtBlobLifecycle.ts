@@ -320,14 +320,25 @@ export class AtBlobLifecycle {
    * The blobs that the records of a repository taken in from another server name (an account that moves here). Its
    * records did not pass prepareWrites and linkWrites, so they are linked here. Answers the blobs still to be fetched
    * (putImported), which listMissingBlobs names too. Repeating it changes nothing.
+   *
+   * With `live` the account is active here, and its own writes keep the links: nothing is linked any more, since a
+   * record named here may have been deleted meanwhile. Blobs that no record links any more are then not missing.
    */
-  async linkImported(did: string, blobs: ReadonlyArray<{ cid: string; recordUris: readonly string[] }>): Promise<string[]> {
+  async linkImported(
+    did: string,
+    blobs: ReadonlyArray<{ cid: string; recordUris: readonly string[] }>,
+    { live = false }: { live?: boolean } = {}
+  ): Promise<string[]> {
     const missing: string[] = [];
     for (const { cid, recordUris } of blobs) {
       if (recordUris.length === 0) continue;
-      await this.index.sadd(this.key('records', did, cid), ...recordUris);
-      for (const uri of recordUris) await this.index.sadd(this.key('recblobs', did, uri), cid);
-      await this.index.sadd(this.key('linked', did), cid);
+      if (live) {
+        if ((await this.index.scard(this.key('records', did, cid))) === 0) continue;
+      } else {
+        await this.index.sadd(this.key('records', did, cid), ...recordUris);
+        for (const uri of recordUris) await this.index.sadd(this.key('recblobs', did, uri), cid);
+        await this.index.sadd(this.key('linked', did), cid);
+      }
       const meta = await this.store.getBlobMetadata(did, cid);
       if (!meta) {
         missing.push(cid);
