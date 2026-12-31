@@ -268,6 +268,7 @@ import { OwnLinks } from "./discovery/OwnLinks.js";
 import { BridgedReactions } from "./discovery/BridgedReactions.js";
 import { CountsRefresh } from "./discovery/CountsRefresh.js";
 import { OwnPosts } from "./discovery/OwnPosts.js";
+import { OldPostOriginals } from "./discovery/OldPostOriginals.js";
 import { ReactedPosts } from "./discovery/ReactedPosts.js";
 import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
 import { RelayTagCounts } from "./discovery/RelayTagCounts.js";
@@ -2911,12 +2912,20 @@ async function main() {
         // Authors are screened where a post is shown or passed on.
         screenAuthors: false,
       });
+      const oldPostOriginals = new OldPostOriginals({
+        podUrl: process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000",
+        ap: createSidecarRemoteFetchService({
+          rateLimitPrefix: "old-post-originals", perDomainPerMinute: 60, maxBytes: 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
+        }),
+        statusGet: (url) => publicStatusList(url),
+      });
       if (reactedPosts) {
         ownPosts = new OwnPosts({
           // An allowance of its own: a flood of likes can't use up what popular posts are read with.
           ap: createSidecarRemoteFetchService({
             rateLimitPrefix: "own-post-counts", perDomainPerMinute: 240, maxBytes: 4 * 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
           }),
+          originals: oldPostOriginals,
           redis: remoteFetchCacheRedis as any,
           isOurs,
           pass: async (post, counts, options) => (await inboundWorker?.passOwnPost(post, counts, options)) ?? false,
@@ -2962,6 +2971,7 @@ async function main() {
           rateLimitPrefix: "shown-counts", perDomainPerMinute: 60, maxBytes: 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
         }),
         redis: remoteFetchCacheRedis as any,
+        originals: oldPostOriginals,
         isOurs,
         statusGet: publicStatusList,
         bridged: { copies: bridgedCopies, reactions: bridgedReactions },

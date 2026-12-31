@@ -192,6 +192,7 @@ npm exec -- vitest run \
   src/discovery/PeopleSearch.test.ts \
   src/discovery/FollowedTags.test.ts \
   src/discovery/CountsRefresh.test.ts \
+  src/discovery/OldPostOriginals.test.ts \
   src/discovery/ReactedPosts.test.ts \
   src/federation/tests/apRefs.test.ts \
   src/federation/tests/ConversationBackfillService.test.ts \
