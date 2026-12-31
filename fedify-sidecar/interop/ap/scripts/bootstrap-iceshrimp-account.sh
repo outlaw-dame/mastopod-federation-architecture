@@ -47,7 +47,8 @@ open(sys.argv[2], 'w').write(s)
 PY
 chmod 0644 "${RUNTIME_DIR}/configuration.ini"
 
-compose up -d iceshrimp-db
+# Its tools don't wait for the database, so wait for it here.
+compose up -d --wait iceshrimp-db
 cli() { compose run --rm -T --no-deps --entrypoint ./Iceshrimp.Backend iceshrimp-app "$@"; }
 cli --environment Production --migrate >/dev/null
 

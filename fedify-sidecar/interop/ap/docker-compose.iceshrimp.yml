@@ -9,7 +9,8 @@ services:
       POSTGRES_USER: iceshrimp
       POSTGRES_PASSWORD: ${ICESHRIMP_DB_PASSWORD:?ICESHRIMP_DB_PASSWORD is required}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U iceshrimp -d iceshrimp"]
+      # Over TCP: while it sets itself up, Postgres answers on its socket alone.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U iceshrimp -d iceshrimp"]
       interval: 5s
       timeout: 5s
       retries: 20
