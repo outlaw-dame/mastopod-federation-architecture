@@ -318,6 +318,7 @@ import { AtToApProjectionWorker } from "./protocol-bridge/workers/AtToApProjecti
 import { OwnActionPublisher } from "./protocol-bridge/runtime/OwnActionPublisher.js";
 import { RedisOwnActionStore } from "./protocol-bridge/runtime/OwnActionStore.js";
 import { OwnPostPublisher, type OwnPostPublisherDeps } from "./protocol-bridge/runtime/OwnPostPublisher.js";
+import { OldPostsPublisher } from "./protocol-bridge/runtime/OldPostsPublisher.js";
 import { RedisPostLinkStore } from "./protocol-bridge/runtime/PostLinkStore.js";
 import { SamePostsToMemory, samePostsEndpoint } from "./protocol-bridge/runtime/SamePostsToMemory.js";
 import { CanonicalIntentPublisher, CANONICAL_V1_TOPIC } from "./protocol-bridge/canonical/CanonicalIntentPublisher.js";
@@ -920,6 +921,7 @@ let atExternalFirehoseRuntime: AtIngressRuntime | null = null;
 /** Reads one ATProto post from its author's PDS (popular posts); set while the external intake runs. */
 let atPostReader: Pick<AtThreadBackfill, "readPost" | "passedOn" | "open"> | null = null;
 let protocolBridgeRuntime: ProtocolBridgeRuntime | null = null;
+let oldPostsPublisher: OldPostsPublisher | null = null;
 let mediaAssetSyncConsumer: MediaAssetSyncConsumer | null = null;
 let searchIndexerRedis: Redis | null = null;
 let mrfAdminRedisClient: Redis | null = null;
@@ -4980,6 +4982,25 @@ async function main() {
             : null;
           const localDids = identityRepo ? new IdentityBindingLocalAtDidDirectory(identityRepo) : null;
           const isLocalDid = localDids ? async (did: string) => (await localDids.localDidStatus(did)) !== null : undefined;
+          const ownActionPublisher = ownPublishing && config.enableOwnAtActionsToFediverse
+            ? new OwnActionPublisher({ ...ownPublishing, actions: ownActions })
+            : undefined;
+          // The posts an account that moves here brings along. OLD_POSTS_TO_FEDIVERSE=false turns it off.
+          if (ownPublishing && identityRepo && process.env["OLD_POSTS_TO_FEDIVERSE"] !== "false") {
+            const bindings = identityRepo;
+            oldPostsPublisher = new OldPostsPublisher({
+              redis: atRedis,
+              repo: podRepo,
+              publishing: ownPublishing,
+              ...(ownActionPublisher ? { profile: ownActionPublisher } : {}),
+              didOf: async (canonicalAccountId) =>
+                (await bindings.getByCanonicalAccountId(canonicalAccountId))?.atprotoDid ?? null,
+              logger: {
+                info: (message, meta) => logger.info(meta || {}, message),
+                warn: (message, meta) => logger.warn(meta || {}, message),
+              },
+            });
+          }
           protocolBridgeRuntime = new ProtocolBridgeRuntime({
             config: {
               brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
@@ -5032,9 +5053,7 @@ async function main() {
             atSubjectIndex: new RedisAtSubjectIndex(atRedis, { ...(isLocalDid ? { isLocalDid } : {}) }),
             ...(isLocalDid ? { isLocalDid } : {}),
             ownPosts: ownPublishing ? new OwnPostPublisher(ownPublishing) : undefined,
-            ownActions: ownPublishing && config.enableOwnAtActionsToFediverse
-              ? new OwnActionPublisher({ ...ownPublishing, actions: ownActions })
-              : undefined,
+            ownActions: ownActionPublisher,
             canonicalNotificationConsumer,
             // Off with ENABLE_CANONICAL_EVENT_LOG or ENABLE_CANONICAL_NOTIFICATIONS=false.
             canonicalPublisher: canonicalNotificationConsumer ? canonicalPublisher : undefined,
@@ -5206,6 +5225,7 @@ async function main() {
           preferences: atPreferencesService,
           repoStatus: (did) => podRepo.getRepoStatus(did),
           maxBlobBytes: AT_BLOB_MAX_BYTES,
+          addOldPosts: async (canonicalAccountId) => oldPostsPublisher?.add(canonicalAccountId),
           logger: { error: (meta, message) => logger.error(meta, message) },
         });
 
@@ -5945,6 +5965,7 @@ async function main() {
 
             if (protocolBridgeRuntime) {
               await protocolBridgeRuntime.start();
+              oldPostsPublisher?.start();
 
               logger.info("Protocol bridge runtime enabled", {
                 enableApToAt: config.enableProtocolBridgeApToAt,
@@ -6215,6 +6236,7 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
       logger.info("External AT firehose runtime stopped");
     }
 
+    await oldPostsPublisher?.stop();
     if (protocolBridgeRuntime) {
       await protocolBridgeRuntime.stop();
       protocolBridgeRuntime = null;
