@@ -187,6 +187,13 @@ describe("the posts of a feed", () => {
     await vi.waitFor(() => expect(bring.mock.calls.map(([post]) => post.uri).sort()).toEqual([postUri("a"), postUri("b")]));
   });
 
+  it("opens a public list the same way, without ever saying who reads", async () => {
+    const { reads, posts } = setup([entry("a")]);
+    const uri = feedUri("f").replace("app.bsky.feed.generator", "app.bsky.graph.list");
+    expect(await posts.open(uri, { viewer: "https://pod.example/ada" })).toMatchObject({ status: "ok", uris: [postUri("one")] });
+    expect(reads).toHaveBeenCalledWith("app.bsky.feed.getListFeed", { list: uri, limit: "20" });
+  });
+
   it("tells how often each post was liked, reposted and answered, and takes nothing that isn't a count", async () => {
     const counted = (name: string, counts: Record<string, unknown>) => ({ post: { ...entry(name).post, ...counts } });
     const { posts } = setup([
