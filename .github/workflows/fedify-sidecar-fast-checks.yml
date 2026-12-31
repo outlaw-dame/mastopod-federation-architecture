@@ -56,6 +56,12 @@ jobs:
       - name: Lint Sidecar
         run: npm --prefix fedify-sidecar run lint
 
+      - name: Verify conversation recheck lease recovery on real Valkey
+        working-directory: fedify-sidecar
+        env:
+          CONVERSATION_RECHECK_REDIS_URL: redis://127.0.0.1:6379
+        run: npm exec -- vitest run src/federation/conversation-backfill/ConversationRecheck.integration.test.ts
+
       - name: Verify Entryway atomic CAS and index recovery on Valkey
         working-directory: fedify-sidecar
         env:

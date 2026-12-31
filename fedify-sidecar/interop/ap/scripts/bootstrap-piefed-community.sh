@@ -23,11 +23,54 @@ for value in "${PIEFED_DB_PASSWORD}" "${PIEFED_ADMIN_PASSWORD}" "${PIEFED_SECRET
 done
 
 mkdir -p "${RUNTIME_DIR}"
-source_dir=$(mktemp -d)
-git -c advice.detachedHead=false clone -q "${SOURCE_REPO}" "${source_dir}"
-git -C "${source_dir}" checkout -q "${PIEFED_SOURCE_COMMIT}"
-docker build -q -t "${PIEFED_IMAGE}" "${source_dir}" >/dev/null
-rm -rf "${source_dir}"
+# Only source transfer is retried: never retry a failed checkout, image build, database or federation proof.
+# A private, scoped work root holds each fresh clone and its diagnostics; never reuse a partial pack.
+source_root=$(mktemp -d)
+trap 'rm -rf -- "$source_root"' 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+clone_log="$source_root/clone.log"
+
+transient_clone_failure() {
+  # Fail closed for explicit permanent failures, even alongside a transient-looking transport error.
+  if LC_ALL=C grep -Eiq 'authentication failed|authorization failed|access denied|permission denied|could not read (username|password)|repository not found|does not appear to be a git repository|certificate (problem|verify failed|verification failed)|returned error: (401|403|404|429)([^0-9]|$)|HTTP(/[0-9.]+)?[[:space:]]+(401|403|404|429)([^0-9]|$)' "$clone_log"; then
+    return 1
+  fi
+  # These are the observed Codeberg gateway/HTTP2 transfer failures, not arbitrary Git errors.
+  LC_ALL=C grep -Eiq 'returned error: (502|503|504)([^0-9]|$)|HTTP(/[0-9.]+)?[[:space:]]+(502|503|504)([^0-9]|$)|curl 92 HTTP/2 stream .*CANCEL' "$clone_log"
+}
+
+attempt=1
+delay=5
+while :; do
+  source_dir=$(mktemp -d "$source_root/clone.XXXXXXXX")
+  if LC_ALL=C GIT_TERMINAL_PROMPT=0 git -c advice.detachedHead=false clone -q -- "$SOURCE_REPO" "$source_dir" >"$clone_log" 2>&1; then
+    break
+  fi
+  rm -rf -- "$source_dir"
+  if ! transient_clone_failure; then
+    echo "PieFed source acquisition failed (non-retryable Git error)" >&2
+    exit 1
+  fi
+  if [ "$attempt" -ge 4 ]; then
+    echo "PieFed source acquisition failed after 4 transient transfer attempts" >&2
+    exit 1
+  fi
+  echo "PieFed transient source transfer failure (attempt $attempt/4); retrying in $delay seconds" >&2
+  sleep "$delay"
+  attempt=$((attempt + 1))
+  delay=$((delay * 2))
+done
+
+git -C "$source_dir" checkout --detach -q "$PIEFED_SOURCE_COMMIT"
+if [ "$(git -C "$source_dir" rev-parse --verify HEAD)" != "$PIEFED_SOURCE_COMMIT" ]; then
+  echo "PieFed checkout does not match the pinned commit" >&2
+  exit 1
+fi
+docker build -q -t "$PIEFED_IMAGE" "$source_dir" >/dev/null
+rm -rf -- "$source_root"
+trap - 0 HUP INT TERM
 
 umask 077
 cat >"${RUNTIME_DIR}/env" <<ENV

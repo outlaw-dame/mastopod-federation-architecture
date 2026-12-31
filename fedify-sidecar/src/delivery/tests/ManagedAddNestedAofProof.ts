@@ -190,11 +190,21 @@ function outJob(body:string,id:string):OutboundJob {
   return {jobId:digest(JSON.stringify([id,destination])),activityId:id,actorUri:owner,activity:body,targetInbox:destination,
     targetDomain:"reader.example",attempt:0,maxAttempts:8,notBeforeMs:0};
 }
-async function take<T>(iter:AsyncIterable<T>):Promise<T>{
+async function take<T>(queue:RedisStreamsQueue,iter:AsyncIterable<T>,timeoutMs=5000):Promise<T>{
   const iterator=iter[Symbol.asyncIterator]();
-  let timer:ReturnType<typeof setTimeout>|undefined;
-  try{const item=await Promise.race([iterator.next(),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(Error("Queue proof read timeout")),5000);})]);assert.equal(item.done,false);return item.value!;}
-  finally{if(timer)clearTimeout(timer);await iterator.return?.();}
+  let timer:ReturnType<typeof setTimeout>|undefined,timedOut=false;
+  try{
+    const item=await Promise.race([iterator.next(),new Promise<never>((_,reject)=>{
+      timer=setTimeout(()=>{timedOut=true;reject(Error("Queue proof read timeout"));},timeoutMs);
+    })]);
+    assert.equal(item.done,false);return item.value!;
+  }finally{
+    if(timer)clearTimeout(timer);
+    // A pending async generator next() polls until the queue disconnects.
+    // Returning first would queue behind that next() and hang this fixture.
+    if(timedOut)await queue.disconnect();
+    await iterator.return?.();
+  }
 }
 
 test("actual Valkey AOF crashes/restarts: stable owner Add intent/outbound raw wrapper and nested exact proof; ACK follows durable handoff, Remove scoped independently",{timeout:30000},async()=>{
@@ -225,19 +235,19 @@ test("actual Valkey AOF crashes/restarts: stable owner Add intent/outbound raw w
     const inbound=createInboundEnvelope({method:"POST",path:"/users/alice/inbox",body:rawInner,headers:{},remoteIp:"127.0.0.1",
       verification:{source:"sidecar-native",actorUri:author,verifiedAt:Date.now()}});
     await queue!.enqueueInbound(inbound);
-    const received=await take(queue!.consumeInbound());
+    const received=await take(queue!,queue!.consumeInbound());
     assert.equal(received.envelope.body,rawInner);
     // A local membership-only observation/aborted attempt is not a durable Add.
     assert.equal(await inspector!.xLen("ap:queue:inbound:v1"),1);
     assert.equal(await inspector!.xLen("ap:queue:outbox-intent:v1"),0);
     await restart("after-aborted");
-    const recovered=await take(queue!.consumeInbound());
+    const recovered=await take(queue!,queue!.consumeInbound());
     assert.equal(recovered.messageId,received.messageId);
     assert.equal(recovered.envelope.body,rawInner);
     const intent=createOutboxIntent({intentId,activityId:addId,actorUri:owner,activity:rawWrapper,
       targets:[{inboxUrl:destination,deliveryUrl:destination,targetDomain:"reader.example"}]});
     await queue!.enqueueOutboxIntent(intent);
-    const pending=await take(queue!.consumeOutboxIntents());
+    const pending=await take(queue!,queue!.consumeOutboxIntents());
     assert.equal(pending.intent.activity,rawWrapper);
     assert.ok(await f.verifyWrapper(JSON.parse(pending.intent.activity)));
     assert.equal(await inspector!.xLen("ap:queue:inbound:v1"),1);
@@ -246,7 +256,7 @@ test("actual Valkey AOF crashes/restarts: stable owner Add intent/outbound raw w
     assert.ok(stream[0]!.message["activity"]?.startsWith("apq1:br:"));
     assert.equal(stream[0]!.message["body"],undefined); // no second full witness body.
     await restart("after-intent");
-    const current=await take(queue!.consumeOutboxIntents());
+    const current=await take(queue!,queue!.consumeOutboxIntents());
     assert.equal(current.messageId,pending.messageId);
     assert.equal(current.intent.intentId,intentId);assert.equal(current.intent.activityId,addId);
     assert.equal(current.intent.activity,rawWrapper);
@@ -263,12 +273,12 @@ test("actual Valkey AOF crashes/restarts: stable owner Add intent/outbound raw w
     await queue!.ack("outbox_intent",current.messageId);
     assert.equal(await inspector!.xLen("ap:queue:inbound:v1"),0);
     assert.equal(await inspector!.xLen("ap:queue:outbox-intent:v1"),0);
-    const pendingOutbound=await take(queue!.consumeOutbound());
+    const pendingOutbound=await take(queue!,queue!.consumeOutbound());
     assert.equal(pendingOutbound.job.activity,rawWrapper);
     await restart("after-outbound");
     assert.deepEqual(await queue!.enqueueOutboundBatchForIntent(intentId,[job]),{enqueued:false,jobCount:1});
     assert.equal((await queue!.getOutboxIntentState(intentId)).jobCount,1);
-    const outbound=await take(queue!.consumeOutbound());
+    const outbound=await take(queue!,queue!.consumeOutbound());
     assert.equal(outbound.messageId,pendingOutbound.messageId);
     assert.equal(outbound.job.activityId,addId);assert.equal(outbound.job.jobId,job.jobId);
     assert.equal(outbound.job.activity,rawWrapper);
@@ -284,7 +294,7 @@ test("actual Valkey AOF crashes/restarts: stable owner Add intent/outbound raw w
     assert.deepEqual(await queue!.enqueueOutboundBatchForIntent(removeIntentId,[removeJob]),{enqueued:true,jobCount:1});
     assert.deepEqual(await queue!.enqueueOutboundBatchForIntent(removeIntentId,[removeJob]),{enqueued:false,jobCount:1});
     await restart("after-remove");
-    const removal=await take(queue!.consumeOutbound());
+    const removal=await take(queue!,queue!.consumeOutbound());
     assert.equal(removal.job.activity,rawRemove);assert.equal(removal.job.activityId,removeId);
     const [addTime,addSeq]=outbound.messageId.split("-").map(BigInt);
     const [removeTime,removeSeq]=removal.messageId.split("-").map(BigInt);
@@ -295,6 +305,14 @@ test("actual Valkey AOF crashes/restarts: stable owner Add intent/outbound raw w
     assert.ok(await verifiesExact(f.inner,f.remotePair,remoteKey));
     await queue!.ack("outbound",removal.messageId);
     assert.equal(await inspector!.xLen("ap:queue:outbound:v1"),0);
+    // Actual empty stream with next() actively polling: timeout must stop
+    // the consumer before returning the generator and remain bounded.
+    assert.equal(await inspector!.xLen("ap:queue:inbound:v1"),0);
+    const emptySince=performance.now();
+    await assert.rejects(take(queue!,queue!.consumeInbound(),200),/Queue proof read timeout/);
+    assert.ok(performance.now()-emptySince<3000,"empty stream timeout and consumer cleanup must be bounded");
+    assert.equal(await inspector!.ping(),"PONG");
+    console.log("ok actual empty-stream timeout cancels polling consumer before iterator cleanup");
     // Actual chronology within this fixture's single outbox group; not a
     // deployed provider managed OrderedCollection or origin deletion.
   }finally{

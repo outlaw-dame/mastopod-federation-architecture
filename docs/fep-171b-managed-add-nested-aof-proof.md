@@ -33,3 +33,7 @@ MANAGED_FIXTURE_VALKEY_SERVER=/path/to/valkey-server node --import tsx --test sr
 Actual local result: 2/2 native Node test cases, many positive/negative checks including four AOF restarts. Explicit proof-only fixture requires genuine binary and does not silently substitute a mock. The dedicated read-only PR proof workflow checks out/builds exact upstream 9.1.5 source, verifies binary version, and reruns the actual fixture. It requires a controlled child PID for four SIGKILL transitions; the ordinary shared CI service or an unqualified killed container CLI is not a substitute. The pinned source build is test-only, with no cached binary or runtime dependency additions. Full sidecar TypeScript separately.
 
 Remaining: reconcile provider explicit managed URI (no historical rewrite), independently verify remote original current key/owner scope and atomic same-commit receipt, provider exact stored Add/outbox authority and nested raw signer, then real managed source-to-owner-to-peer/Add/Remove lifecycle and staging permission gate. Preserve current ordinary f228 and native microblogging paths.
+
+## Bounded recovery fixture cleanup
+
+The read deadline cancels a pending native queue iterator by disconnecting its dedicated fixture consumer **before** awaiting iterator cleanup. The real Valkey empty-stream regression verifies bounded timeout/cleanup and an independent inspector `PONG`; the prior four restart assertions remain unchanged. This changes only the disposable proof, not any runtime consumer or timeout policy.
