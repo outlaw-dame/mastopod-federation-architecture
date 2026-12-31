@@ -1,0 +1,40 @@
+name: Valkey bounded capacity observation proof
+on:
+  pull_request:
+    paths:
+      - 'fedify-sidecar/scripts/observe-valkey-capacity.ts'
+      - 'fedify-sidecar/scripts/proofObserveValkeyCapacity.ts'
+      - '.github/workflows/valkey-capacity-observation-proof.yml'
+permissions:
+  contents: read
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      valkey:
+        image: valkey/valkey:9.1.4-alpine
+        ports:
+          - 16400:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: fedify-sidecar
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: fedify-sidecar/package-lock.json
+      - run: npm ci
+      - name: Qualify actual aggregate-only observation
+        env:
+          VALKEY_DIAGNOSTIC_URL: redis://127.0.0.1:16400/4
+        run: npx tsx scripts/proofObserveValkeyCapacity.ts
