@@ -88,6 +88,8 @@ export interface CommunityAnswer {
   posts: Array<{ uri: string; at: string }>;
   /** False when its server didn't say, or it is no community. */
   read: boolean;
+  /** Its outbox has nothing in it at all, so whatever it passed on before is gone; not said when it only has other things than posts. */
+  empty?: true;
 }
 
 type Page = { uris: string[]; through: string | null; next: string | null };
@@ -194,7 +196,8 @@ export class AuthorPosts {
     if (!asArray(actor["type"]).includes("Group")) throw new Error("not a community");
     const page = await this.outbox(actorUri, actor);
     const posts = new Map<string, string>();
-    for (const item of asArray(page["orderedItems"] ?? page["items"])) {
+    const items = page["orderedItems"] ?? page["items"];
+    for (const item of asArray(items)) {
       const announce = record(item);
       if (announce?.["type"] !== "Announce" || httpsUrl(announce["actor"]) !== httpsUrl(actorUri)) continue;
       // Lemmy announces the author's Create, others the post itself or its address.
@@ -210,6 +213,8 @@ export class AuthorPosts {
       if (posts.size === MAX_COMMUNITY) break;
     }
     answer = { posts: [...posts].map(([uri, at]) => ({ uri, at })), read: true };
+    // One that says it has more than it shows is not empty.
+    if (Array.isArray(items) && !items.length && !page["next"] && !(Number(page["totalItems"]) > 0)) answer.empty = true;
     await this.deps.redis.set(key, JSON.stringify(answer), "EX", COOLDOWN_SECONDS);
     void this.take(actorUri, answer.posts.map(({ uri }) => uri));
     return answer;
@@ -375,7 +380,8 @@ export class AuthorPosts {
     if (httpsUrl(actor["id"]) !== httpsUrl(actorUri) || !outbox || !sameOrigin(outbox, actorUri)) throw new Error("the actor has no outbox");
     const collection = await this.document(outbox);
     const first = collection["first"];
-    return !first ? collection : record(first) ?? await this.document(this.own(first, actorUri));
+    if (!first) return collection;
+    return { totalItems: collection["totalItems"], ...(record(first) ?? await this.document(this.own(first, actorUri))) };
   }
 
   private own(value: unknown, actorUri: string): string {
