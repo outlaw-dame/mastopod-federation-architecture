@@ -133,8 +133,12 @@ async function verify(): Promise<void> {
   resolveRedpandaCompression("zstd");
   resolveRedpandaCompression("gzip");
 
-  const wanted = new Set<string>(Object.values(manifest).filter((value) => value.startsWith("https://")));
+  // Disposable fixture topic: collect all Create candidates, so the evaluator
+  // can find unexpected descendants instead of filtering them out in advance.
+  const MAX_PROOF_EVENTS = 20_000;
   const events: Stream2Event[] = [];
+  let proofOverflow = false;
+  const verificationStartedAt = Date.now();
   const kafka = new Kafka({ clientId: "conversation-backfill-proof", brokers: BROKERS, logLevel: logLevel.WARN });
   const consumer = kafka.consumer({ groupId: `conversation-backfill-proof-${randomUUID()}` });
   await consumer.connect();
@@ -145,7 +149,10 @@ async function verify(): Promise<void> {
       try {
         const event = JSON.parse(message.value.toString("utf8")) as Stream2Event;
         const objectId = eventObjectId(event);
-        if (objectId && wanted.has(objectId)) events.push(event);
+        if (objectId && event.activity?.type === "Create") {
+          if (events.length >= MAX_PROOF_EVENTS) proofOverflow = true;
+          else events.push(event);
+        }
       } catch {
         // not ours
       }
@@ -168,7 +175,16 @@ async function verify(): Promise<void> {
     return "";
   });
   const verdict = evaluateConversationBackfill(manifest, events, metricsText);
-  const result = { ...verdict, manifest, eventsSeen: events.length, checkedAt: new Date().toISOString() };
+  if (proofOverflow) {
+    verdict.failures.push("fixture observation limit exceeded; membership precision is not qualified");
+    verdict.ok = false;
+    verdict.quality.grade = "F";
+  }
+  const result = {
+    ...verdict, manifest, eventsSeen: verdict.quality.observedCreateEvents,
+    streamCreateEventsInspected: events.length, verificationWallMs: Date.now() - verificationStartedAt,
+    checkedAt: new Date().toISOString(),
+  };
   await writeJson(RESULT_PATH, result);
   console.log(JSON.stringify(result, null, 2));
   if (!verdict.ok) {

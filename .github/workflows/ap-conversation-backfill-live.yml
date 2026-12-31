@@ -65,6 +65,7 @@ jobs:
               echo
               jq -r '"- ok: \(.ok)", "- Stream2 events for this thread: \(.eventsSeen)", "- metrics: \(.metrics | tojson)", "- delivered reply seen: \(.delivered.seen)", "- blocked post published: \(.blockedPublished)"' "${result}"
               echo
+              jq -r '"- fixture correctness grade: \(.quality.grade) (performance grade: \(.quality.performanceGrade))", "- expected/observed members: \(.quality.expectedMembers)/\(.quality.observedMembers)", "- precision / recall: \(.quality.precision)/\(.quality.recall)", "- duplicate Creates: \(.quality.duplicateCreateEvents)", "- sibling origin likes expected/observed: \(.quality.siblingLikes.expected)/\(.quality.siblingLikes.observed)"' "${result}"
               echo '| post | read from | route | likes |'
               echo '|---|---|---|---|'
               jq -r '.backfilled[] | "| \(.role) | \(.authorUri) | \(.route) | \(.counts.likeCount // "n/a") |"' "${result}"
