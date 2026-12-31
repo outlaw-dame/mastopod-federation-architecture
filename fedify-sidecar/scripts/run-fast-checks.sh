@@ -37,6 +37,7 @@ npm exec -- vitest run \
   src/delivery/tests/DurableHandoffIdempotency.test.ts \
   src/delivery/tests/OutboundDeliveryClaimRetention.test.ts \
   src/delivery/tests/OutboundNotBeforeScheduling.test.ts \
+  src/delivery/tests/OutboundWorkerSecurityAndRetry.test.ts \
   src/delivery/tests/OutboxIntentWorker.test.ts \
   src/delivery/tests/OutboundWebhook.test.ts \
   src/delivery/tests/RelayLdSignatureInterop.test.ts \
@@ -170,6 +171,7 @@ npm exec -- vitest run \
   src/signing/tests/ActivityPubHttpSignatureGoldenVectors.test.ts \
   src/core-domain/identity/RedisIdentityBindingRepository.test.ts \
   src/interop/ap/FixtureMetadata.test.ts \
+  src/interop/ap/PieFedSourceAcquisition.test.ts \
   src/interop/ap/FixtureBoundaryRunner.test.ts \
   src/interop/ap/FixtureCorpus.test.ts \
   src/interop/ap/conversationBackfillEvidence.test.ts \
