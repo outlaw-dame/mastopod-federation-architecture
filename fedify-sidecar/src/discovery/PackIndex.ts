@@ -5,7 +5,8 @@
  * What comes in, on both protocols equally:
  *  - ActivityPub: a FEP-7aa9 `FeaturedCollection` (Mastodon's Collections, Pixelfed's starter kits, and the packs our
  *    own Pods publish) in a public Create, Add or Update that the search indexer reads; a Delete, a Remove, or an
- *    Update that makes it private or undiscoverable, takes it out.
+ *    Update that makes it private or undiscoverable, takes it out. Those nobody announces to us, Loops' starter kits
+ *    among them, come in through the links people share (PackLinks).
  *  - ATProto: an `app.bsky.graph.starterpack` record create, update or delete from the relays we read
  *    (AtIngressRelevancePolicy admits them from any repo, on a per-repo budget).
  * Only what a pack says about itself is kept: its address, its curator, its name, a short description and the words
@@ -111,6 +112,12 @@ export function packTerms(input: { name: string; description: string; topic?: st
     });
   }
   return Object.fromEntries([...terms.entries()].sort((a, b) => b[1] - a[1]).slice(0, MAX_TERMS_PER_PACK));
+}
+
+/** The words of a typed search that packs can be found by, as they are indexed. */
+export function packSearchTerms(query: string): string[] {
+  const words = query.slice(0, 200).split(/[^\p{L}\p{N}_]+/u).map((word) => normalizeTerm(word)).filter((word): word is string => word !== null);
+  return [...new Set(words.filter((word) => !STOPWORDS.has(word)))].slice(0, 8);
 }
 
 function idOf(value: unknown): string | null {

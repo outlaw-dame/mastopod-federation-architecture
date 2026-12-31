@@ -102,6 +102,8 @@ export interface SearchIndexerServiceConfig extends OpenSearchTransportConfig {
    * Null leaves packs out.
    */
   packIndex?: { apply(change: PackChange): Promise<void> } | null;
+  /** Looks at public posts for links to packs nobody announces (discovery/PackLinks). Never throws or waits. */
+  packLinks?: { observeActivity(activity: unknown): void } | null;
 }
 
 class PassThroughIdentityAliasResolver implements IdentityAliasResolver {
@@ -632,6 +634,7 @@ export class SearchIndexerService {
         // event is not indexable: they may remove prior public documents.
         await this.projector.onApFirehoseEvent(event);
         await this.indexPack(packChangeFromActivity(event['activity'], Date.now()));
+        this.config.packLinks?.observeActivity(event['activity']);
       }
 
       await this.markCompleted(batch.topic, outboxIntentId);

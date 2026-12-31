@@ -155,3 +155,27 @@ describe("pack suggestions", () => {
     expect(await service.suggest(["ai"], 10)).toEqual([]);
   });
 });
+
+describe("pack search and packs whose maker's profile is silent", () => {
+  const kit = (n: number, name: string, terms: Record<string, number>) => pack({ uri: `https://loops.example/ap/kit/${n}`, curator: `https://loops.example/ap/users/${n}`, name, terms });
+
+  it("finds packs of every network that have all the typed words", async () => {
+    const at = pack({ uri: "at://did:plc:a/app.bsky.graph.starterpack/1", protocol: "at", curator: "did:plc:a", name: "Rust game devs", terms: { rust: 1, game: 1, devs: 1 } });
+    const { service } = await setup([kit(1, "Rust game makers", { rust: 1, game: 1, makers: 1 }), kit(2, "Rust birds", { rust: 1, birds: 1 }), at], {
+      appView: async () => ({ starterPacks: [{ uri: at.uri, creator: { did: "did:plc:a", handle: "a.example" }, listItemCount: 9 }] }),
+    });
+    expect((await service.search("the Rust, game", 10)).map((p) => p.protocol).sort()).toEqual(["ap", "at"]);
+    expect(await service.search("of the", 10)).toEqual([]);
+  });
+
+  it("lets a silent profile pass only for a pack that says it is discoverable", async () => {
+    const packs = [kit(1, "Stated", { art: 3 }), kit(2, "Unstated", { art: 3 })];
+    const asked: Record<string, unknown> = {};
+    const { service } = await setup(packs, { originAnswers: { [packs[0]!.uri]: { ok: true, body: origin(packs[0]!, { discoverable: true }) } } });
+    const consent = (service as unknown as { deps: { consent: { checkActor: (id: string, options?: unknown) => Promise<ConsentAnswer> } } }).deps.consent;
+    const check = consent.checkActor;
+    consent.checkActor = async (id, options) => { asked[id] = options; return check(id); };
+    await service.suggest(["art"], 10);
+    expect(asked).toEqual({ [packs[0]!.curator]: { allowUnstated: true }, [packs[1]!.curator]: { allowUnstated: false } });
+  });
+});
