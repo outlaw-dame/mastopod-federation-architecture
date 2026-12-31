@@ -60,6 +60,24 @@ export interface ConversationBackfillVerdict {
   backfilled: BackfilledPostEvidence[];
   delivered: { seen: boolean; backfilledToo: boolean };
   blockedPublished: boolean;
+  /** Grading refers to this one disposable conversation, not a scale or privacy certification. */
+  quality: {
+    grade: "A" | "F";
+    scope: "disposable-public-fixture-correctness";
+    performanceGrade: "U";
+    expectedMembers: number;
+    observedMembers: number;
+    observedCreateEvents: number;
+    truePositives: number;
+    falsePositives: number;
+    falseNegatives: number;
+    precision: number | null;
+    recall: number;
+    duplicateCreateEvents: number;
+    unexpectedObjectIds: string[];
+    missingObjectIds: string[];
+    siblingLikes: { expected: number; observed: number | null; absoluteError: number | null };
+  };
   metrics: Record<string, number>;
 }
 
@@ -100,6 +118,33 @@ export function eventObjectId(event: Stream2Event): string | null {
   return idOf(event.activity?.object) ?? null;
 }
 
+/** Identify the fixture's Create events, including unexpected descendants, rather than prefiltering by expected IDs. */
+function scopedCreates(manifest: ConversationThreadManifest, events: Stream2Event[]): Stream2Event[] {
+  const scope = new Set<string>(Object.values(manifest).filter(value => value.startsWith("https://")));
+  const children = new Map<string, Set<string>>();
+  const creates = events.filter(event => event.activity?.type === "Create" && eventObjectId(event) !== null);
+  for (const event of creates) {
+    const id = eventObjectId(event)!;
+    const object = event.activity?.object;
+    const parent = object && typeof object === "object" ? idOf((object as Record<string, unknown>)["inReplyTo"]) : null;
+    if (event.meta?.originFetch?.threadKey === manifest.root) scope.add(id);
+    if (parent) {
+      const direct = children.get(parent) ?? new Set<string>();
+      direct.add(id);
+      children.set(parent, direct);
+    }
+  }
+  const queue = [...scope];
+  for (let i = 0; i < queue.length; i++) {
+    for (const child of children.get(queue[i]!) ?? []) {
+      if (scope.has(child)) continue;
+      scope.add(child);
+      queue.push(child);
+    }
+  }
+  return creates.filter(event => scope.has(eventObjectId(event)!));
+}
+
 /** Sums Prometheus samples of one metric by a label filter (text exposition format). */
 export function sumMetric(text: string, name: string, labels: Record<string, string> = {}): number {
   let total = 0;
@@ -129,7 +174,8 @@ export function evaluateConversationBackfill(
   const backfilled: BackfilledPostEvidence[] = [];
 
   const byObject = new Map<string, Stream2Event[]>();
-  for (const event of events) {
+  const scoped = scopedCreates(manifest, events);
+  for (const event of scoped) {
     const objectId = eventObjectId(event);
     if (!objectId) continue;
     const list = byObject.get(objectId) ?? [];
@@ -175,11 +221,12 @@ export function evaluateConversationBackfill(
     }
   }
 
-  // Counts come from the origin: the sibling was liked once on Mastodon.
+  // The fixture creates exactly one favorite; overcount and undercount both fail.
   const sibling = backfilled.find((post) => post.role === "sibling");
-  const siblingLikes = Number(sibling?.counts?.["likeCount"] ?? Number.NaN);
-  if (sibling && !(siblingLikes >= 1)) {
-    failures.push(`sibling: expected the like count its own server states (at least 1), got ${JSON.stringify(sibling.counts)}`);
+  const rawLikes = sibling?.counts?.["likeCount"];
+  const siblingLikes = typeof rawLikes === "number" && Number.isSafeInteger(rawLikes) && rawLikes >= 0 ? rawLikes : null;
+  if (sibling && siblingLikes !== 1) {
+    failures.push(`sibling: expected the like count its own server states (exactly 1), got ${JSON.stringify(sibling.counts)}`);
   }
 
   const deliveredEvents = byObject.get(manifest.delivered) ?? [];
@@ -192,17 +239,42 @@ export function evaluateConversationBackfill(
   const blockedPublished = (byObject.get(manifest.blocked) ?? []).length > 0;
   if (blockedPublished) failures.push(`the blocked account's post (${manifest.blocked}) was published`);
 
+  // Ground truth: six discovered posts and the one explicitly delivered reply.
+  // The blocked post is not an expected member; unrelated events are excluded
+  // only by relationship, not by a whitelist of expected outcomes.
+  const expected = new Set([...BACKFILL_EXPECTATIONS.map(expectation => manifest[expectation.role]), manifest.delivered]);
+  const observed = new Set(byObject.keys());
+  const missingObjectIds = [...expected].filter(id => !observed.has(id)).sort();
+  const unexpectedObjectIds = [...observed].filter(id => !expected.has(id)).sort();
+  const truePositives = expected.size - missingObjectIds.length;
+  const duplicateCreateEvents = scoped.length - observed.size;
+  if (unexpectedObjectIds.length) failures.push(`unexpected conversation Create objects: ${unexpectedObjectIds.join(", ")}`);
+  if (duplicateCreateEvents) failures.push(`duplicate conversation Create events: ${duplicateCreateEvents}`);
+  const quality: ConversationBackfillVerdict["quality"] = {
+    grade: "F", scope: "disposable-public-fixture-correctness", performanceGrade: "U",
+    expectedMembers: expected.size, observedMembers: observed.size, observedCreateEvents: scoped.length,
+    truePositives, falsePositives: unexpectedObjectIds.length, falseNegatives: missingObjectIds.length,
+    precision: observed.size ? truePositives / observed.size : null, recall: truePositives / expected.size,
+    duplicateCreateEvents, unexpectedObjectIds, missingObjectIds,
+    siblingLikes: { expected: 1, observed: siblingLikes, absoluteError: siblingLikes === null ? null : Math.abs(siblingLikes - 1) },
+  };
+
+  // These are process-wide metrics, not the fixture's member totals.
   const metrics = {
     published: sumMetric(metricsText, "fedify_ap_conversation_backfill_posts_total", { outcome: "published" }),
     screened: sumMetric(metricsText, "fedify_ap_conversation_backfill_posts_total", { outcome: "screened" }),
     fetchFailed: sumMetric(metricsText, "fedify_ap_conversation_backfill_posts_total", { outcome: "fetch-failed" }),
     rejected: sumMetric(metricsText, "fedify_ap_conversation_backfill_posts_total", { outcome: "rejected" }),
     passesDone: sumMetric(metricsText, "fedify_ap_conversation_backfill_passes_total", { outcome: "done" }),
+    passesTruncated: sumMetric(metricsText, "fedify_ap_conversation_backfill_passes_total", { outcome: "truncated" }),
+    passesIncomplete: sumMetric(metricsText, "fedify_ap_conversation_backfill_passes_total", { outcome: "incomplete" }),
+    historyRoute: sumMetric(metricsText, "fedify_ap_conversation_backfill_routes_total", { route: "history" }),
     contextRoute: sumMetric(metricsText, "fedify_ap_conversation_backfill_routes_total", { route: "context" }),
     repliesRoute: sumMetric(metricsText, "fedify_ap_conversation_backfill_routes_total", { route: "replies" }),
   };
   if (metrics.screened < 1) failures.push("the backfill screened no post, so the blocked account's post was never read and refused");
   if (metrics.passesDone < 1) failures.push("no backfill pass finished");
 
-  return { ok: failures.length === 0, failures, backfilled, delivered, blockedPublished, metrics };
+  quality.grade = failures.length === 0 ? "A" : "F";
+  return { ok: failures.length === 0, failures, backfilled, delivered, blockedPublished, quality, metrics };
 }
