@@ -39,7 +39,12 @@ printf '%s' "${password}" > password
 answer=$(compose exec -T mitra-app mitra generate-invite-code 2>&1) || { echo "${answer}" >&2; exit 1; }
 invite=$(printf '%s\n' "${answer}" | grep -v DEBUG | tail -n 1 | grep -Eo '[A-Za-z0-9_-]{8,}$' || true)
 [ -n "${invite}" ] || { echo "Mitra made no invite code:" >&2; printf '%s\n' "${answer}" | grep -v DEBUG | tail -n 15 >&2; exit 1; }
-./minimitra account create "${USERNAME}" "${password}" admin
+# Its own small database can refuse the first connection while it is being set up.
+for attempt in 1 2 3; do
+  ./minimitra account create "${USERNAME}" "${password}" admin && break
+  [ "${attempt}" -lt 3 ] || { grep -v '^#' config.default.toml | sed -E 's/(key|password|secret|token)(.*)=.*/\1\2= .../' >&2; node --version >&2; exit 1; }
+  sleep 3
+done
 ./minimitra gateway register "${USERNAME}" --invite-code "${invite}"
 nohup ./minimitra server > server.log 2>&1 &
 echo "$!" > server.pid
