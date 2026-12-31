@@ -165,10 +165,10 @@ jobs:
             remote_version: WAFRN main of 2026-12-26 (codeberg.org/wafrn/wafrn-backend sha256:8223bc91c926d2d8508fc0fec13ca47858e22fed28a00758bff8270ed0f94958)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      # ActivityPods of 2026-12-31, the head of activity-pods #892: with #884 and #886 (Mitra and other strict servers can
+      # ActivityPods of 2026-12-31, the head of activity-pods #893: with #884 and #886 (Mitra and other strict servers can
       # read a Pod's actor), #889 (sign-up without w3id.org), #890 (new threads reach Akkoma), #891 (pictures of old posts)
-      # and #892 (WebFinger for an account's permanent address, which Iceshrimp needs).
-      ACTIVITYPODS_SHA: '104fe63d5c72434a85ef55dcc25f88873ffd2fa5'
+      # #892 (WebFinger for an account's permanent address, which Iceshrimp needs) and #893 (many posts at a good pace).
+      ACTIVITYPODS_SHA: 'fb22d960653ae536b763c34760c0f9b4477d909a'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
@@ -684,6 +684,8 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${OLD_POSTS_TARGETS}" == *"\"${TARGET}\""* ]]; then export AP_INTEROP_OLD_POSTS=1; fi
+          # Once is enough to see how fast they come in.
+          if [[ "${TARGET}" == mastodon ]]; then export AP_INTEROP_OLD_POSTS_MANY=100; fi
           if [[ "${OWN_DOMAIN_TARGETS}" == *"\"${TARGET}\""* ]]; then export AP_INTEROP_OWN_DOMAIN="${OWN_DOMAIN}"; fi
           origin="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-origin.json"
           actor_uri="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).actorUri")"

@@ -207,6 +207,50 @@ async function runOldPosts({ step, needs, state, pod, remote, marker, until, pod
     const sent = await remote.findPost(state.podAccount, tag);
     if (sent) throw new Error(`the server received a copy: ${sent.uri || sent.id}`);
   });
+
+  const many = Number(process.env.AP_INTEROP_OLD_POSTS_MANY || 0);
+  if (many > 0) {
+    // A well-used account: how fast its posts come in, and what that costs the others on the same server meanwhile.
+    await step('old-posts-many', async () => {
+      const bulk = marker('many');
+      let previous = null;
+      for (let n = 0; n < many; n += 1) {
+        // Every fifth goes on with the one before, as people do.
+        previous = await remote.post(`${bulk} ${n}`, n % 5 === 4 ? { replyTo: previous.id } : {});
+      }
+      const sample = async (times, more) => {
+        const reads = [];
+        const writes = [];
+        for (let n = 0; n < times || (more && (await more())); n += 1) {
+          let at = Date.now();
+          await podRequest('GET', copies.first, { accept: AP_ACCEPT });
+          reads.push(Date.now() - at);
+          if (n % 5 === 0) {
+            at = Date.now();
+            await pod.post(`<p>Pod post ${marker('meanwhile')}</p>`);
+            writes.push(Date.now() - at);
+          }
+          await sleep(500);
+        }
+        const middle = list => [...list].sort((x, y) => x - y)[Math.floor(list.length / 2)];
+        return { read: middle(reads), slowestRead: Math.max(...reads), write: middle(writes), slowestWrite: Math.max(...writes) };
+      };
+      const before = await sample(20);
+      const at = Date.now();
+      const again = await start();
+      if (again.status !== 200) throw new Error(`HTTP ${again.status}`);
+      let now;
+      const meanwhile = await sample(1, async () => {
+        now = await importNow();
+        if (Date.now() - at > 10 * 60_000) throw new Error(`still ${JSON.stringify(now)}`);
+        return ['reading', 'adding'].includes(now?.state);
+      });
+      const seconds = Math.round((Date.now() - at) / 1000);
+      const added = now.added - state.imported.added;
+      if (now.state !== 'done' || added !== many) throw new Error(`${added} of ${many} posts, ${JSON.stringify(now)}`);
+      return { many, seconds, aMinute: Math.round((many * 60) / seconds), msBefore: before, msMeanwhile: meanwhile };
+    });
+  }
 }
 
 module.exports = { runOldPosts, podRequest };
