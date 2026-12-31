@@ -127,6 +127,7 @@ import { AtChatProxy, createAppViewProxy, readAppViewAs, sendFeedInteractionsAs 
 import { AtNotificationXrpc, HttpAtPodNotificationClient } from "./at-adapter/notifications/AtNotificationXrpc.js";
 import { AtViewerMutes } from "./at-adapter/blocks/AtViewerMutes.js";
 import { registerAtPostMediaRoute } from "./at-adapter/xrpc/AtPostMediaRoute.js";
+import { registerAtMoveInRoutes } from "./at-adapter/xrpc/AtMoveInRoutes.js";
 import { registerAtChatInternalRoute } from "./at-adapter/xrpc/AtChatInternalRoute.js";
 import { registerAtAdminSubjectStatusRoutes } from "./at-adapter/xrpc/AtAdminSubjectStatusRoutes.js";
 import { registerOAuthRoutes } from "./at-adapter/oauth/OAuthFastifyBridge.js";
@@ -5195,6 +5196,16 @@ async function main() {
           token: process.env['ACTIVITYPODS_TOKEN'] ?? '',
           uploads: blobUploadService,
           getIdentity: async (canonicalAccountId) => identityRepo ? identityRepo.getByCanonicalAccountId(canonicalAccountId) : null,
+          logger: { error: (meta, message) => logger.error(meta, message) },
+        });
+
+        // The pictures, videos and preferences of an account that moves here from another server, sent by its Pod.
+        registerAtMoveInRoutes(app, {
+          token: process.env['ACTIVITYPODS_TOKEN'] ?? '',
+          blobs: blobLifecycle,
+          preferences: atPreferencesService,
+          repoStatus: (did) => podRepo.getRepoStatus(did),
+          maxBlobBytes: AT_BLOB_MAX_BYTES,
           logger: { error: (meta, message) => logger.error(meta, message) },
         });
 

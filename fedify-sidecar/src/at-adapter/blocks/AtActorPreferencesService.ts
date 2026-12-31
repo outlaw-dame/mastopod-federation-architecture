@@ -373,6 +373,23 @@ export class AtActorPreferencesService {
     await this.announce(binding);
   }
 
+  /**
+   * Internal (ActivityPods): the preferences an account that moves here had on its old server, before it is active.
+   * As with a put from an app, adult content is not turned on past the Pod's own setting. The Pod is told once the
+   * account is active (announceImported), since it reads them by the account's binding.
+   */
+  async importPreferences(did: string, input: unknown): Promise<{ count: number }> {
+    if (!isValidDid(did)) throw new AtPreferencesError(400, 'InvalidRequest', 'did must be a DID');
+    const next = validatePreferences(input);
+    await this.serialized(did, async () => this.deps.store.put(did, await this.guardAdultContent(did, next)));
+    return { count: next.length };
+  }
+
+  /** Internal (ActivityPods): the account that moved here is active, so the Pod may read what it brought. */
+  async announceImported(canonicalAccountId: string): Promise<void> {
+    await this.announce(await this.requireHostedAccount(canonicalAccountId));
+  }
+
   /** Internal (ActivityPods): the full preferences of an account. */
   async getForAccount(canonicalAccountId: string): Promise<{ did: string; preferences: AtPreferences; labelers: string[] }> {
     const binding = await this.requireHostedAccount(canonicalAccountId);
