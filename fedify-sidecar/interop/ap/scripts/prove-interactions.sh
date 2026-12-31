@@ -61,9 +61,9 @@ token_for() {
 }
 
 REMOTE_ACTOR="${TARGET_ACTOR_URI:?TARGET_ACTOR_URI}"
-LOGIN=""; PASSWORD=""; SIGN_IN=""; STEP_SECONDS=""; DELETE_SEEN=""
+LOGIN=""; PASSWORD=""; NAME_ACCOUNT=""; SIGN_IN=""; STEP_SECONDS=""; DELETE_SEEN=""
 case "${TARGET}" in
-  mastodon) FAMILY=mastodon-api; BASE=https://mastodon; SKIP="" ;;
+  mastodon) FAMILY=mastodon-api; BASE=https://mastodon; SKIP=""; NAME_ACCOUNT="${SCRIPT_DIR}/name-mastodon-account.sh" ;;
   # Friendica sends and takes in activities from a worker queue that runs each minute (bootstrap sets it).
   # Its API serves a deleted post until a later job removes it, so a delete is read from the account's timeline.
   # Its Mastodon API edits a post without setting its `edited` time, and Friendica sends an edit only when that
@@ -114,4 +114,8 @@ AP_INTEROP_STEP_SECONDS="${AP_INTEROP_STEP_SECONDS:-${STEP_SECONDS:-90}}" \
 AP_INTEROP_CA="${WORKSPACE}/fedify-sidecar/interop/ap/runtime/certs/rootCA.crt" \
 AP_INTEROP_SKIP="${SKIP}" \
 AP_INTEROP_DELETE_SEEN="${DELETE_SEEN}" \
+AP_INTEROP_REMOTE_USERNAME="${USERNAME}" \
+AP_INTEROP_OLD_POSTS="${AP_INTEROP_OLD_POSTS:-}" \
+AP_INTEROP_OWN_DOMAIN="${AP_INTEROP_OWN_DOMAIN:-}" \
+AP_INTEROP_NAME_ACCOUNT="${NAME_ACCOUNT}" \
   node "${SCRIPT_DIR}/prove-interactions.cjs" "${FAMILY}" "${BASE}" "${REMOTE_ACTOR}" "${POD_ACTOR}" "${POD_DATASET}"

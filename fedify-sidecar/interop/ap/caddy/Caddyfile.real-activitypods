@@ -123,3 +123,11 @@ https://activitypods.internal {
   tls /certs/activitypods.internal.crt /certs/activitypods.internal.key
   reverse_proxy host.docker.internal:3000
 }
+
+# A person's own domain, set up as Settings > Your own domain says: only WebFinger is sent on to their Pod. The name
+# exists inside this fixture alone; a Pod takes no .test or .internal name for one.
+https://person.interop-own-domain.org {
+  tls /certs/person.interop-own-domain.org.crt /certs/person.interop-own-domain.org.key
+  redir /.well-known/webfinger https://{$ACTIVITYPODS_HOST}{uri}
+  respond "My own site" 200
+}

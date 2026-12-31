@@ -12,6 +12,9 @@
 //               AP_INTEROP_CA             the fixture's root CA (runtime/certs/rootCA.crt)
 //               AP_INTEROP_ROUTER_HOST    where the proof router listens (default 127.0.0.1:443)
 //               AP_INTEROP_SKIP           comma-separated steps the server can't do (each is reported as unsupported)
+//               AP_INTEROP_OLD_POSTS      1 to also bring the server's posts into the Pod (prove-old-posts.cjs)
+//               AP_INTEROP_OWN_DOMAIN     a domain to use as the Pod account's own (prove-own-domain.cjs)
+//               AP_INTEROP_NAME_ACCOUNT   a script that adds an account to those the server's user has (Mastodon)
 //               AP_INTEROP_STEP_SECONDS   how long one step may wait (default 90)
 //
 // Each step prints one JSON line ({step, ok, ms, ...}); the last line is the summary. A step the
@@ -21,7 +24,10 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const https = require('https');
+const { execFileSync } = require('child_process');
 const { AS_PUBLIC, idOf, asArray, httpsUrl, fetchActor, TRANSPORTER_URL, TIMEOUT_MS, localRequire } = require('./pod-exchange.cjs');
+const { runOldPosts } = require('./prove-old-posts.cjs');
+const { runOwnDomain } = require('./prove-own-domain.cjs');
 
 const { ServiceBroker } = localRequire('moleculer');
 
@@ -57,14 +63,14 @@ function remoteHttp(baseUrl) {
   const [routerHost, routerPort] = (process.env.AP_INTEROP_ROUTER_HOST || '127.0.0.1:443').split(':');
   const ca = process.env.AP_INTEROP_CA ? fs.readFileSync(process.env.AP_INTEROP_CA) : undefined;
   let token = process.env.AP_INTEROP_REMOTE_TOKEN || '';
-  const call = function call(method, path, body, { form = false, authInBody = false, accept = 'application/json', cookie = '', noAuth = false } = {}) {
+  const call = function call(method, path, body, { form = false, authInBody = false, accept = 'application/json', cookie = '', noAuth = false, contentType = '' } = {}) {
     return new Promise((resolve, reject) => {
       let payload;
       const headers = { host: base.host, accept, 'user-agent': 'ap-interop-proof/1.0' };
       if (body !== undefined) {
         const value = authInBody ? { ...body, i: token } : body;
-        payload = Buffer.from(form ? new URLSearchParams(value).toString() : JSON.stringify(value));
-        headers['content-type'] = form ? 'application/x-www-form-urlencoded' : 'application/json';
+        payload = Buffer.isBuffer(value) ? value : Buffer.from(form ? new URLSearchParams(value).toString() : JSON.stringify(value));
+        headers['content-type'] = contentType || (form ? 'application/x-www-form-urlencoded' : 'application/json');
         headers['content-length'] = payload.length;
       }
       // A token of the form basic:<user>:<password> is sent as HTTP Basic (Friendica's API takes it).
@@ -92,6 +98,14 @@ function remoteHttp(baseUrl) {
     });
   };
   call.setToken = value => { token = value; };
+  // A PNG with other fields, as a web form sends it. Misskey takes its token as one of the fields.
+  call.upload = async (path, png, fields, { tokenField = '' } = {}) => {
+    const form = new FormData();
+    for (const [name, value] of Object.entries({ ...fields, ...(tokenField ? { [tokenField]: token } : {}) })) form.append(name, value);
+    form.append('file', new Blob([png], { type: 'image/png' }), 'picture.png');
+    const request = new Response(form);
+    return call('POST', path, Buffer.from(await request.arrayBuffer()), { contentType: request.headers.get('content-type'), noAuth: Boolean(tokenField) });
+  };
   return call;
 }
 
@@ -223,6 +237,13 @@ function mastodonApi(call) {
       if (!account) throw new Error(`the server could not find ${uri}`);
       return account.id;
     },
+    async findByHandle(handle) {
+      const res = ok2xx(await call('GET', `/api/v2/search?type=accounts&resolve=true&limit=5&q=${encodeURIComponent(handle)}`), 'account search');
+      return asArray(res?.accounts).map(a => ({ id: a.id, uri: a.uri || a.url, shown: a.acct }));
+    },
+    async shownAs(accountId) {
+      return ok2xx(await call('GET', `/api/v1/accounts/${accountId}`), 'account').acct;
+    },
     async follow(accountId) {
       ok2xx(await call('POST', `/api/v1/accounts/${accountId}/follow`, {}), 'follow');
     },
@@ -247,10 +268,28 @@ function mastodonApi(call) {
       const status = ok2xx(res, 'status');
       return { id: status.id, uri: status.uri, text: textOf(status.content), quote: quoteOf(status), quoteState: status.quote?.state };
     },
-    async post(text, { quoteId } = {}) {
-      const body = { status: text, visibility: 'public', ...(quoteId ? { quoted_status_id: quoteId, quote_id: quoteId } : {}) };
+    async post(text, { quoteId, replyTo, mediaId, followersOnly } = {}) {
+      const body = {
+        status: text,
+        visibility: followersOnly ? 'private' : 'public',
+        ...(replyTo ? { in_reply_to_id: replyTo } : {}),
+        ...(mediaId ? { media_ids: [mediaId] } : {}),
+        ...(quoteId ? { quoted_status_id: quoteId, quote_id: quoteId } : {})
+      };
       const status = ok2xx(await call('POST', '/api/v1/statuses', body), 'post');
       return { id: status.id, uri: status.uri, quote: quoteOf(status), quoteState: status.quote?.state };
+    },
+    apId: post => post.uri,
+    async upload(png, description) {
+      return ok2xx(await call.upload('/api/v2/media', png, { description }), 'upload').id;
+    },
+    // "I also have that other account", as its owner says it. Mastodon has this only on its settings page.
+    async nameAccount(handle, uri) {
+      if (process.env.AP_INTEROP_NAME_ACCOUNT) {
+        execFileSync('sh', [process.env.AP_INTEROP_NAME_ACCOUNT, handle], { stdio: ['ignore', 'ignore', 'inherit'] });
+        return;
+      }
+      ok2xx(await call('POST', '/api/v1/accounts/alias', { also_known_as_uris: [uri] }), 'alias');
     },
     async edit(id, text) {
       ok2xx(await call('PUT', `/api/v1/statuses/${id}`, { status: text }), 'edit');
@@ -267,7 +306,7 @@ function mastodonApi(call) {
   };
 }
 
-function misskeyApi(call) {
+function misskeyApi(call, origin) {
   const api = async (endpoint, body = {}) => ok2xx(await call('POST', `/api/${endpoint}`, body, { authInBody: true }), endpoint);
   const quoteOf = note => (note?.renoteId && note?.text ? note.renoteId : null);
   const uriOf = note => note.uri || null;
@@ -276,6 +315,15 @@ function misskeyApi(call) {
       const res = await api('ap/show', { uri });
       if (res?.type !== 'User') throw new Error(`the server could not find ${uri}`);
       return res.object.id;
+    },
+    async findByHandle(handle) {
+      const [username, host] = handle.replace(/^@/, '').split('@');
+      const user = await api('users/show', { username, host });
+      return [{ id: user.id, uri: user.uri, shown: `${user.username}@${user.host}` }];
+    },
+    async shownAs(userId) {
+      const user = await api('users/show', { userId });
+      return `${user.username}@${user.host}`;
     },
     async follow(userId) { await api('following/create', { userId }); },
     async following(userId) {
@@ -293,8 +341,19 @@ function misskeyApi(call) {
       const note = ok2xx(res, 'notes/show');
       return { id: note.id, uri: uriOf(note), text: String(note.text || ''), quote: quoteOf(note) };
     },
-    async post(text, { quoteId } = {}) {
-      const res = await api('notes/create', { text, visibility: 'public', ...(quoteId ? { renoteId: quoteId } : {}) });
+    apId: post => `${origin}/notes/${post.id}`,
+    async upload(png, comment) {
+      return ok2xx(await call.upload('/api/drive/files/create', png, { comment }, { tokenField: 'i' }), 'upload').id;
+    },
+    async nameAccount(handle) { await api('i/update', { alsoKnownAs: [handle] }); },
+    async post(text, { quoteId, replyTo, mediaId, followersOnly } = {}) {
+      const res = await api('notes/create', {
+        text,
+        visibility: followersOnly ? 'followers' : 'public',
+        ...(quoteId ? { renoteId: quoteId } : {}),
+        ...(replyTo ? { replyId: replyTo } : {}),
+        ...(mediaId ? { fileIds: [mediaId] } : {})
+      });
       return { id: res.createdNote.id, uri: null, quote: quoteOf(res.createdNote) };
     },
     // Sharkey and Catodon name it notes/edit; a Misskey build that has edits, notes/update.
@@ -513,6 +572,17 @@ async function startPod(webId, dataset, remoteActors) {
   return {
     actor,
     received,
+    // What the owner's browser holds after they sign in.
+    async ownerToken() {
+      return broker.call('auth.jwt.generateServerSignedToken', { payload: { webId } });
+    },
+    // A document of another server, as the Pod reads it for its owner.
+    async read(url) {
+      return broker.call('fediverse-move.fetchDocument', { url, signAs: webId });
+    },
+    async query(query) {
+      return broker.call('triplestore.query', { query, accept: 'application/json', dataset, webId: 'system' });
+    },
     stop: () => broker.stop(),
     awaitInbox(label, match) {
       return until(label, async () => received.find(match) || null);
@@ -608,7 +678,7 @@ async function main(argv) {
     else await passwordGrant(call);
   }
   const remote =
-    family === 'misskey-api' ? misskeyApi(call)
+    family === 'misskey-api' ? misskeyApi(call, new URL(remoteBase).origin)
       : family === 'lemmy-api' ? lemmyApi(call)
         : family === 'piefed-api' ? lemmyApi(call, 'piefed')
           : mastodonApi(call);
@@ -773,6 +843,20 @@ async function main(argv) {
             (await remote.getPost(state.podNoteRemoteId)).gone === true ||
             (DELETE_SEEN_IN_ACCOUNT_LIST && state.podAccount && await remote.goneFromAccount(state.podAccount, state.podNoteRemoteId)));
         });
+      }
+
+      if (process.env.AP_INTEROP_OLD_POSTS === '1') {
+        const handleOf = (uri, name) => `@${name}@${new URL(uri).host}`;
+        await runOldPosts({
+          step, needs, state, pod, remote, marker, until, webId, dataset,
+          podHandle: handleOf(webId, dataset),
+          serverHandle: handleOf(remoteActor, process.env.AP_INTEROP_REMOTE_USERNAME)
+        });
+      }
+
+      // Last, because it changes the address the server knows the Pod account by.
+      if (process.env.AP_INTEROP_OWN_DOMAIN && !SKIP.has('server-follow-accepted-by-pod')) {
+        await runOwnDomain({ step, needs, state, pod, remote, marker, until, webId, username: dataset, domain: process.env.AP_INTEROP_OWN_DOMAIN });
       }
     }
   } finally {

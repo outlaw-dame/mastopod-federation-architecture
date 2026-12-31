@@ -165,9 +165,10 @@ jobs:
             remote_version: WAFRN main of 2026-12-26 (codeberg.org/wafrn/wafrn-backend sha256:8223bc91c926d2d8508fc0fec13ca47858e22fed28a00758bff8270ed0f94958)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      # ActivityPods of 2026-12-31, the head of activity-pods #890: with #884 and #886 (Mitra and other strict servers can
-      # read a Pod's actor), #889 (sign-up without w3id.org) and #890 (new threads reach Akkoma).
-      ACTIVITYPODS_SHA: 'ebd16a024c8e1cfe80500f62d8dcc99b2f6f463f'
+      # ActivityPods of 2026-12-31, the head of activity-pods #892: with #884 and #886 (Mitra and other strict servers can
+      # read a Pod's actor), #889 (sign-up without w3id.org), #890 (new threads reach Akkoma), #891 (pictures of old posts)
+      # and #892 (WebFinger for an account's permanent address, which Iceshrimp needs).
+      ACTIVITYPODS_SHA: '104fe63d5c72434a85ef55dcc25f88873ffd2fa5'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
@@ -191,6 +192,11 @@ jobs:
       PIEFED_IMAGE: ap-piefed:786a342f6a76ef3d1c4a32b64d6f3911ea9bc6f7
       # Targets whose lane also proves posts, edits, deletes, likes, reposts and quotes both ways.
       INTERACTION_TARGETS: '["mastodon","akkoma","pleroma","misskey","catodon","sharkey","iceshrimp","lemmy","piefed","gotosocial","friendica"]'
+      # Targets whose native lane also brings the server's posts into the Pod, as someone moving here does.
+      OLD_POSTS_TARGETS: '["mastodon","sharkey","gotosocial"]'
+      # Targets whose native lane also gives the Pod account an address on a domain of its owner's.
+      OWN_DOMAIN_TARGETS: '["mastodon","akkoma","pleroma","misskey","catodon","sharkey","iceshrimp","gotosocial","friendica"]'
+      OWN_DOMAIN: person.interop-own-domain.org
       # Lanes whose interaction steps still have known gaps: they run and record every step, but don't fail
       # the lane. Friendica: deliveries both ways arrive for some steps and never for others, and it answers
       # 500 to a Pod's Delete (under study).
@@ -531,7 +537,7 @@ jobs:
           fi
           docker compose "${router_overlays[@]}" --profile real-activitypods up -d ap-proof-router
           AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_REAL_OVERLAY="${REAL_OVERLAY}" \
-            fedify-sidecar/interop/ap/scripts/configure-proof-router-hosts.sh "${TARGET_HOST}" "${ACTIVITYPODS_HOST}" \
+            fedify-sidecar/interop/ap/scripts/configure-proof-router-hosts.sh "${TARGET_HOST}" "${ACTIVITYPODS_HOST}" "${OWN_DOMAIN}" \
             | tee "${EVIDENCE_DIR}/proof-router-hosts.json"
           if [[ "${TARGET}" == mitra ]]; then
             # The nomadic account registers over TLS, so only once the router is up.
@@ -597,6 +603,16 @@ jobs:
           set -euo pipefail
           if curl -fsS --max-time 2 http://127.0.0.1:8080/health >/dev/null 2>&1; then exit 1; fi
           log="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/activitypods-native.log"
+          if [[ "${OLD_POSTS_TARGETS}${OWN_DOMAIN_TARGETS}" == *"\"${TARGET}\""* ]]; then
+            # Imports and own domains are kept in Postgres. The servers they lead to are on this machine's own network.
+            docker run -d --rm --name ap-old-posts-db -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:55432:5432 postgres:16-alpine > /dev/null
+            for attempt in $(seq 1 60); do
+              if docker exec ap-old-posts-db pg_isready -h 127.0.0.1 -U postgres > /dev/null 2>&1; then break; fi
+              sleep 1
+            done
+            export NOTIFICATIONS_PG_URL=postgres://postgres@127.0.0.1:55432/postgres
+            export FEDIVERSE_MOVE_ALLOW_INSECURE_TARGETS=true
+          fi
           "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/start-real-activitypods.sh" > "${log}" 2>&1 &
           echo "$!" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/activitypods-native.pid"
           pid="$(cat "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/activitypods-native.pid")"
@@ -667,6 +683,8 @@ jobs:
           SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379/12
         run: |
           set -euo pipefail
+          if [[ "${OLD_POSTS_TARGETS}" == *"\"${TARGET}\""* ]]; then export AP_INTEROP_OLD_POSTS=1; fi
+          if [[ "${OWN_DOMAIN_TARGETS}" == *"\"${TARGET}\""* ]]; then export AP_INTEROP_OWN_DOMAIN="${OWN_DOMAIN}"; fi
           origin="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-origin.json"
           actor_uri="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).actorUri")"
           sender="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).senderUsername")"
