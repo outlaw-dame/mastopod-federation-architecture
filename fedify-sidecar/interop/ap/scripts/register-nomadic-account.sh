@@ -1,7 +1,7 @@
 #!/bin/sh
 # Makes a nomadic account (FEP-ef61) and registers it at Mitra. Minimitra runs here, on the person's side: it makes the
 # did:key, keeps its secret and signs every activity; Mitra stores and passes them on. The account follows back nobody
-# and accepts every follower by itself.
+# and approves its followers by hand (count-nomadic-followers.mjs does that).
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
