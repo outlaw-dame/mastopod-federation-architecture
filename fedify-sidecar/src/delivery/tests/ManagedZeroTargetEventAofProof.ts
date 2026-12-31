@@ -13,6 +13,7 @@ import {OutboxIntentWorker} from "../outbox-intent-worker.js";
 import {RedPandaProducer,type ActivityEvent} from "../../streams/redpanda-producer.js";
 import {DEFAULT_ACTIVITYPUB_OUTBOUND_DELIVERY_POLICY} from "../../protocol-bridge/projectors/activitypub/ActivityPubDeliveryPolicy.js";
 import {DisposableManagedZeroTargetEventMarker} from "./ManagedZeroTargetEventMarkerFixture.js";
+import {OutboxIntentDeduper,extractOutboxIntentId} from "../../utils/OutboxIntentDeduper.js";
 
 assert.equal(process.env["NODE_ENV"],"development");
 assert.equal(process.env["MANAGED_OUTBOX_ADMISSION_DISPOSABLE"],"confirmed");
@@ -78,9 +79,11 @@ async function offsets(count:number){
 }
 async function verifyPhysicalAndLogical(){
   assert.ok(kafka);await offsets(2);
-  const consumer=kafka.consumer({groupId:"fixture-independent-"+randomUUID()}),records:Array<{topic:string;event:ActivityEvent}>=[];
+  const consumer=kafka.consumer({groupId:"fixture-independent-"+randomUUID()}),records:Array<{topic:string;event:ActivityEvent;header:string|Buffer|undefined}>=[];
   try{await consumer.connect();await consumer.subscribe({topics:[topics[0]!,topics[2]!],fromBeginning:true});
-    await consumer.run({eachMessage:async({topic,message})=>{records.push({topic,event:JSON.parse(message.value?.toString("utf8")??"null")});}});
+    await consumer.run({eachMessage:async({topic,message})=>{const header=message.headers?.["outbox-intent-id"];
+      assert.ok(typeof header==="string"||header instanceof Buffer);
+      records.push({topic,event:JSON.parse(message.value?.toString("utf8")??"null"),header});}});
     const deadline=Date.now()+15000;while(records.length<4&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,50));
   }finally{await consumer.disconnect();}
   assert.equal(records.length,4);
@@ -90,14 +93,25 @@ async function verifyPhysicalAndLogical(){
     // Independent consumer sees actual replay physically, but just one
     // canonical intent/body. This is NOT proof of every downstream app's dedupe.
     assert.deepEqual([...new Set(matching.map(r=>r.event.outboxIntentId))],[intent.intentId]);
-    for(const {event} of matching){
+    const deduper=new OutboxIntentDeduper({prefix:"fixture:managed-event:"+intent.intentId+":"+topic,ttlSeconds:3600,
+      store:{get:key=>client.get(key),set:(key,value,...args)=>client.sendCommand(["SET",key,value,...args.map(String)])}});
+    let logicalCompletions=0;
+    for(const {event,header} of matching){
+      assert.equal(typeof header==="string"?header:header?.toString("utf8"),intent.intentId);
+      assert.equal(extractOutboxIntentId(event,{"outbox-intent-id":header}),event.outboxIntentId);
       assert.deepEqual(event.activity,JSON.parse(intent.activity));assert.equal(event.actorUri,intent.actorUri);
       assert.equal(event.streamTimestamp,intent.createdAt);assert.equal(event.origin,"local");
       assert.ok(event.meta&&!Object.hasOwn(event.meta,"managedSourceBinding"));
       assert.equal(event.meta.visibility,"public");assert.equal(event.meta.isPublicActivity,true);
+      // Existing completion deduper operates only after this controlled
+      // consumer's exact record verification. It is not the app projector.
+      if(!await deduper.has(intent.intentId)){
+        assert.equal(await deduper.claim(intent.intentId),true);logicalCompletions++;
+      }
     }
+    assert.equal(logicalCompletions,verify?1:0);
   }
-  console.log("ok actual independent broker sees two physical replay records per Stream1/firehose, one stable logical intent/body per topic, private managed marker absent, no Stream2/tombstone");
+  console.log("ok actual independent broker sees two physical replay records per Stream1/firehose, matching header/body identity, one logical completion via existing real Redis deduper, private marker absent, no Stream2/tombstone");
 }
 try{
   if(prepare&&kafka){
