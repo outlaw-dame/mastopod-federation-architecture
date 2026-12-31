@@ -284,7 +284,7 @@ describe("popular posts", () => {
     const bring = vi.fn(async () => undefined);
     const cache = memoryCache();
     const popular = new PopularPosts({
-      content: { search }, cache, consent: { checkActor: check, checkDid: check }, appView, bring, now: () => NOW,
+      content: { search }, cache, consent: { checkActor: check, checkDid: (id: string) => check(id) }, appView, bring, now: () => NOW,
       fediverse: { posts: async () => options.served ?? [] },
       relayPosts: { top: async () => views.filter((v) => !Object.values(options.copies ?? {}).includes(v.uri)).map((v) => ({ uri: v.uri, people: v.likeCount })) },
       screen: { isDomainBlocked: async (host) => options.blocked?.includes(host) ?? false },

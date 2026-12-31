@@ -6,7 +6,8 @@
  *  - ActivityPub: the actor must set Mastodon's indexable flag (toot:indexable
  *    true) and must not have turned discoverable off.
  *  - ATProto: there is no indexable flag, so an account that hides from
- *    logged-out viewers (the !no-unauthenticated label) is never suggested.
+ *    logged-out viewers (the !no-unauthenticated label) is never suggested. It
+ *    may be put in a starter pack by hand, as Bluesky allows (`allowHiddenFromLoggedOut`).
  *  - Both: an account with a no-indexing tag such as #NoAI or #NoBots
  *    (SEARCH_OPTOUT_TAGS, any case) in its bio or its pinned posts is never
  *    suggested, even when it is indexable.
@@ -174,10 +175,13 @@ export class AccountConsentChecker {
     return this.cached(`${ours ? "ap-ours" : "ap"}:${actorUri}`, () => this.readActor(actorUri, ours));
   }
 
-  /** Checks an ATProto account by its DID. */
-  async checkDid(did: string): Promise<ConsentAnswer> {
+  /**
+   * Checks an ATProto account by its DID. `allowHiddenFromLoggedOut`: hiding from logged-out viewers alone is not a
+   * no. Kept apart, so that such a yes never counts for suggestions.
+   */
+  async checkDid(did: string, { allowHiddenFromLoggedOut = false }: { allowHiddenFromLoggedOut?: boolean } = {}): Promise<ConsentAnswer> {
     if (!DID_PATTERN.test(did)) return { ok: false, reason: "invalid_did" };
-    return this.cached(`at:${did}`, () => this.readAtProfile(did));
+    return this.cached(`${allowHiddenFromLoggedOut ? "at-any-viewer" : "at"}:${did}`, () => this.readAtProfile(did, allowHiddenFromLoggedOut));
   }
 
   /** The kept answer for an account, or a fresh read that is then kept (failures to read are not kept). */
@@ -284,7 +288,7 @@ export class AccountConsentChecker {
     return extractHashtagsFromActivityPubTags(items).slice(0, MAX_FEATURED_TAGS);
   }
 
-  private async readAtProfile(did: string): Promise<ConsentAnswer> {
+  private async readAtProfile(did: string, allowHiddenFromLoggedOut: boolean): Promise<ConsentAnswer> {
     let profile: Record<string, unknown> | null;
     try {
       profile = record(await this.deps.appView("app.bsky.actor.getProfile", { actor: did }));
@@ -295,7 +299,7 @@ export class AccountConsentChecker {
     }
     if (!profile || profile["did"] !== did) return { ok: false, reason: "unreadable" };
     const labels = asArray(profile["labels"]).map((label) => record(label)?.["val"]);
-    if (labels.includes(NO_UNAUTHENTICATED)) return { ok: false, reason: "hidden_from_logged_out" };
+    if (!allowHiddenFromLoggedOut && labels.includes(NO_UNAUTHENTICATED)) return { ok: false, reason: "hidden_from_logged_out" };
     const viewer = record(profile["viewer"]);
     if (viewer?.["blockedBy"] === true) return { ok: false, reason: "blocked" };
     if (textHasSearchOptOutTag(profile["description"])) return { ok: false, reason: "opt_out_tag" };
