@@ -132,6 +132,16 @@ it("lists what a community passed on: posts by anyone, not comments, each with i
   expect(await posts.community("https://blocked.example/c/games")).toEqual({ posts: [], read: false });
 });
 
+it("says that a community is empty only when its outbox has nothing at all", async () => {
+  const group = "https://c.example/c/games";
+  const read = (outbox: object) => setup({ docs: { [group]: { id: group, type: "Group", outbox: `${group}/outbox` }, [`${group}/outbox`]: outbox } }).posts.community(group);
+  const none = { posts: [], read: true };
+  expect(await read({ orderedItems: [] })).toEqual({ ...none, empty: true });
+  expect(await read({ totalItems: 0, first: { type: "OrderedCollectionPage", orderedItems: [] } })).toEqual({ ...none, empty: true });
+  const comment = { type: "Announce", actor: group, published: ago(1), object: { type: "Note", id: "https://b.example/2", inReplyTo: "https://b.example/1" } };
+  for (const outbox of [{ orderedItems: [comment] }, { orderedItems: [], next: `${group}/outbox?page=2` }, { totalItems: 4 }, { totalItems: 4, first: { orderedItems: [] } }]) expect(await read(outbox)).toEqual(none);
+});
+
 it("takes in no more than the hour allows", async () => {
   const { posts, bring, store } = setup({ feeds: { "": { feed: [entry(1), entry(2)] } } });
   store.set(`discovery:author-posts:hour:v1:${NOW / 3_600_000}`, "2000");
