@@ -119,7 +119,13 @@ docker exec -i -e "PGPASSWORD=$password" "$db" psql -h 127.0.0.1 -X -v ON_ERROR_
 step native-config-and-apache-start
 cat > "$work/htconfig.php" <<PHP
 <?php
-\$db_host='forte-db'; \$db_port=5432; \$db_user='forte_fixture'; \$db_pass='$password'; \$db_data='forte_fixture'; \$db_type=1; \$db_vrsn='18';
+\$db_host='forte-db';
+\$db_port=5432;
+\$db_user='forte_fixture';
+\$db_pass='$password';
+\$db_data='forte_fixture';
+\$db_type=1;
+\$db_vrsn='18';
 App::\$config['system']['baseurl']='https://forte-managed.test';
 App::\$config['system']['sitename']='Disposable Forte';
 App::\$config['system']['timezone']='UTC';
@@ -141,13 +147,18 @@ App::\$config['system']['transport_security_header']=1;
 App::\$config['system']['ssl_cookie_protection']=1;
 App::\$config['system']['loglevel']=0;
 PHP
+# Forte's incumbent .env documents this native URL option. Its discrete-field
+# PostgreSQL default driver label pdo_postgres is absent from locked DBAL 3.10.7;
+# the documented postgresql URL scheme maps to pdo_pgsql before driver lookup.
+printf 'DATABASE_URL="postgresql://forte_fixture:%s@forte-db:5432/forte_fixture?serverVersion=18"\n' "$password" > "$work/env.local"
 unset password
-chmod 644 "$work/htconfig.php" # container user needs read; enclosing directory remains 0700
+chmod 644 "$work/htconfig.php" "$work/env.local" # enclosing directory 0700; fixture-only dummy DB credentials
 # CA mounted independently; no global TLS verification disable.
 docker run -d --name "$app" --network "$network" --network-alias forte-managed.test \
   -v "$work/peer.key:/run/forte-tls/peer.key:ro" -v "$work/peer.crt:/run/forte-tls/peer.crt:ro" \
   -v "$work/ca.crt:/usr/local/share/ca-certificates/forte-fixture.crt:ro" \
   -v "$work/htconfig.php:/var/www/html/.htconfig.php:ro" \
+  -v "$work/env.local:/var/www/html/.env.local:ro" \
   -v "$work/apache.conf:/etc/apache2/sites-enabled/forte-fixture.conf:ro" \
   "$tag" sh -ec 'update-ca-certificates >/dev/null; apache2-foreground' >/dev/null
 step native-apache-trusted-https-transport-only
@@ -174,6 +185,10 @@ ready_https(){
 ready_https
 # Native schema starts empty, native helper creates only disposable identities/posts.
 # No direct account/key/item inserts and no outbound transport.
+step locked-native-doctrine-postgres-connectivity
+# Exercise the exact locked driver's documented URL mapping and authenticated
+# database before native bootstrap. Do not change the upstream code or print URL.
+docker exec --user www-data "$app" php -r 'try { require "vendor/autoload.php"; (new Symfony\Component\Dotenv\Dotenv())->bootEnv(".env"); $c=Doctrine\DBAL\DriverManager::getConnection(["url"=>$_ENV["DATABASE_URL"],"driver"=>"pdo_postgres"]); if (($c->getParams()["driver"]??null)!=="pdo_pgsql" || $c->fetchOne("SELECT current_database()")!=="forte_fixture") throw new RuntimeException(); echo "actual locked native Doctrine PostgreSQL URL mapping and authenticated DB passed\n"; } catch(Throwable $e) {fwrite(STDERR,"native Doctrine DB failure: ".get_class($e)."\n"); exit(1); }'
 step native-db-and-account-post-bootstrap
 # PHP emits only explicit fixture labels or sanitized exception class/file/line.
 # Preserve original stdout privately for exact JSON, never echo it on failure.
