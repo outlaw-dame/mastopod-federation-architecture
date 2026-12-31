@@ -180,6 +180,10 @@ npm exec -- vitest run \
   src/utils/tests/searchConsent.test.ts \
   src/discovery/discovery.test.ts \
   src/discovery/FollowedTags.test.ts \
+  src/discovery/CountsRefresh.test.ts \
+  src/discovery/ReactedPosts.test.ts \
+  src/federation/tests/apRefs.test.ts \
+  src/federation/tests/ConversationBackfillService.test.ts \
   src/discovery/TopicModel.test.ts \
   src/discovery/TopicClassifier.test.ts \
   src/at-adapter/tests/AtIngressFollowedTags.test.ts \
