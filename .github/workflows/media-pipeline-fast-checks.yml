@@ -23,7 +23,7 @@ jobs:
     # their tests skip without it.
     services:
       redis:
-        image: valkey/valkey:9.1.4-alpine
+        image: valkey/valkey:9.1.5-alpine
         ports:
           - 6379:6379
         options: >-
@@ -89,7 +89,7 @@ jobs:
       fail-fast: false
       matrix:
         store:
-          - { name: valkey-9.1.4, image: 'valkey/valkey:9.1.4-alpine', cli: valkey-cli }
+          - { name: valkey-9.1.5, image: 'valkey/valkey:9.1.5-alpine', cli: valkey-cli }
           - { name: redis-8.2, image: 'redis:8.2-alpine', cli: redis-cli }
           - { name: redis-7.4, image: 'redis:7.4-alpine', cli: redis-cli }
     name: end-to-end (${{ matrix.store.name }})
@@ -152,10 +152,10 @@ jobs:
       - name: Run real ingress and workers on candidate image
         run: |
           set -euo pipefail
-          docker pull valkey/valkey:9.1.4-alpine
+          docker pull valkey/valkey:9.1.5-alpine
           docker network create --internal media-runtime-proof
           trap 'docker rm -f media-runtime-valkey >/dev/null 2>&1 || true; docker network rm media-runtime-proof >/dev/null 2>&1 || true' EXIT
-          docker run -d --name media-runtime-valkey --network media-runtime-proof valkey/valkey:9.1.4-alpine valkey-server --save "" --appendonly no
+          docker run -d --name media-runtime-valkey --network media-runtime-proof valkey/valkey:9.1.5-alpine valkey-server --save "" --appendonly no
           ready=false
           for delay in 1 2 4 8; do
             if docker exec media-runtime-valkey valkey-cli ping | grep -qx PONG; then ready=true; break; fi

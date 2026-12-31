@@ -1,0 +1,81 @@
+name: Valkey patch persisted upgrade qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/valkey-patch-upgrade-proof.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  persisted-upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify persisted 9.1.4 to 9.1.5 upgrade and restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          volume=valkey-patch-proof-data
+          old=valkey/valkey:9.1.4-alpine
+          candidate=valkey/valkey:9.1.5-alpine
+          trap 'docker rm -f valkey-patch-proof >/dev/null 2>&1 || true; docker volume rm "$volume" >/dev/null 2>&1 || true' EXIT
+          docker pull "$old"
+          docker pull "$candidate"
+          docker image inspect --format '{{json .RepoDigests}}' "$old" "$candidate"
+          docker volume create "$volume"
+          start() {
+            docker run -d --name valkey-patch-proof --network none -v "$volume:/data" "$1" valkey-server --dir /data --appendonly yes --appendfsync everysec --maxmemory 64mb --maxmemory-policy noeviction
+            for i in $(seq 1 40); do
+              if cli ping 2>/dev/null | grep -qx PONG; then break; fi
+              sleep 1
+            done
+            test "$(cli ping)" = PONG
+          }
+          cli() { docker exec valkey-patch-proof valkey-cli --raw "$@"; }
+          json() { docker exec valkey-patch-proof valkey-cli --json "$@"; }
+          start "$old"
+          cli info server | tr -d '\r' | grep -qx 'valkey_version:9.1.4'
+          test "$(cli XADD work 1000-0 activity first)" = 1000-0
+          test "$(cli XADD work 1001-0 activity second)" = 1001-0
+          test "$(cli XADD work 1002-0 activity third)" = 1002-0
+          test "$(cli XGROUP CREATE work consumers 0)" = OK
+          json XREADGROUP GROUP consumers prior COUNT 2 STREAMS work '>' | jq -e 'tostring | contains("1000-0") and contains("1001-0")'
+          test "$(cli XACK work consumers 1000-0)" = 1
+          test "$(cli XDEL work 1000-0)" = 1
+          test "$(cli ZADD retry 123 delayed)" = 1
+          test "$(cli -n 2 SET session synthetic EX 3600)" = OK
+          docker stop --time 30 valkey-patch-proof
+          docker rm valkey-patch-proof
+          start "$candidate"
+          cli info server | tr -d '\r' | grep -qx 'valkey_version:9.1.5'
+          test "$(cli XLEN work)" = 2
+          json XPENDING work consumers | jq -e '.[0] == 1 and .[1] == "1001-0"'
+          test "$(cli ZSCORE retry delayed)" = 123
+          test "$(cli -n 2 GET session)" = synthetic
+          test "$(cli -n 2 TTL session)" -gt 0
+          cli BGREWRITEAOF
+          for i in $(seq 1 40); do
+            if cli info persistence | tr -d '\r' | grep -qx 'aof_rewrite_in_progress:0'; then break; fi
+            sleep 1
+          done
+          cli info persistence | tr -d '\r' | grep -qx 'aof_rewrite_in_progress:0'
+          cli info persistence | tr -d '\r' | grep -qx 'aof_last_bgrewrite_status:ok'
+          cli info persistence | tr -d '\r' | grep -qx 'aof_last_write_status:ok'
+          # Abrupt loss after the completed rewrite. This is not evidence of zero
+          # data loss for an arbitrary un-fsynced everysec write.
+          docker kill valkey-patch-proof
+          docker rm valkey-patch-proof
+          start "$candidate"
+          test "$(cli XLEN work)" = 2
+          json XPENDING work consumers | jq -e '.[0] == 1 and .[1] == "1001-0"'
+          json XAUTOCLAIM work consumers recovered 0 0-0 COUNT 10 | jq -e '.[1] | length == 1 and .[0][0] == "1001-0" and .[0][1][1] == "second"'
+          test "$(cli XACK work consumers 1001-0)" = 1
+          test "$(cli XDEL work 1001-0)" = 1
+          json XREADGROUP GROUP consumers recovered COUNT 1 STREAMS work '>' | jq -e 'tostring | contains("1002-0") and contains("third")'
+          test "$(cli XACK work consumers 1002-0)" = 1
+          test "$(cli XDEL work 1002-0)" = 1
+          test "$(cli XLEN work)" = 0
+          json XPENDING work consumers | jq -e '.[0] == 0'
+          test "$(cli ZSCORE retry delayed)" = 123
+          test "$(cli -n 2 GET session)" = synthetic
+          echo 'PASS: persisted patch upgrade, AOF rewrite, abrupt restart, exact pending/unread recovery, acknowledged deletion, delayed work and expiring separate-DB key'
