@@ -122,7 +122,7 @@ import type { LoopsCreators } from "./discovery/LoopsCreators.js";
 import { ConversationRecheck } from "./federation/conversation-backfill/ConversationRecheck.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
-import { AtChatProxy, createAppViewProxy, readAppViewAs, sendFeedInteractionsAs } from "./at-adapter/xrpc/AtChatProxy.js";
+import { AtChatProxy, createAppViewProxy, createReportProxy, readAppViewAs, sendFeedInteractionsAs } from "./at-adapter/xrpc/AtChatProxy.js";
 import { AtNotificationXrpc, HttpAtPodNotificationClient } from "./at-adapter/notifications/AtNotificationXrpc.js";
 import { AtViewerMutes } from "./at-adapter/blocks/AtViewerMutes.js";
 import { registerAtPostMediaRoute } from "./at-adapter/xrpc/AtPostMediaRoute.js";
@@ -1759,6 +1759,16 @@ async function main() {
             process.env["ACTIVITYPUB_REPORT_FETCH_RETRY_MAX_MS"] || "2500",
             10,
           ),
+          signFetch: async (url) => {
+            const result = await signingClient.signOne({
+              actorUri: config.apRelayLocalActorUri || `https://${config.domain}/users/relay`,
+              method: "GET",
+              targetUrl: url,
+            });
+            return result.ok
+              ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature }
+              : null;
+          },
         },
         {
           info: (message, meta) => logger.info(meta || {}, message),
@@ -5462,6 +5472,12 @@ async function main() {
                     : {}),
                 })),
               }),
+          // Reports made in the Bluesky app, and Paper's reports about Bluesky
+          // accounts and posts: passed on to the labeler they are for.
+          // On by default; AT_REPORT_PROXY_ENABLED=false turns it off.
+          ...(process.env["AT_REPORT_PROXY_ENABLED"] === "false"
+            ? {}
+            : { reportProxy: createReportProxy({ signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req) }) }),
           // The Bluesky app's reads (timeline, threads, profiles, search,
           // notifications): app.bsky.* goes to Bluesky's AppView with a
           // service-auth token, as a PDS does. Preferences, mutes and bookmarks
