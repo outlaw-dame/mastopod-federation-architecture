@@ -781,7 +781,10 @@ export class InboundWorker {
         const result = await backfill.trigger({ postId, includeNewThreads: true }, this.conversationBackfillSink(`recheck:${postId}`));
         // A reply in a conversation that starts here, whose first pass had to wait, gets its later look as well.
         if (result?.threadKey && result.threadKey !== postId && backfill.isLocal(result.threadKey)) void recheck.schedule("ap", postId);
-        return result;
+        // Cooldown is a deferral rather than successful completion. Retry
+        // transient incomplete passes under the existing bounded recheck
+        // policy, but do not repeatedly restart budget-truncated page chains.
+        return result?.skippedCooldown || (result?.incomplete && !result.truncated) ? null : result;
       });
     }
   }
@@ -2610,6 +2613,7 @@ export class InboundWorker {
     const recheck = this.config.conversationRecheck;
     const id = input.postId ?? (input.deliveredPost!["id"] as string);
     service.trigger({ ...input, onBusy: () => void recheck?.scheduleSoon("ap", id) }, this.conversationBackfillSink(envelopeId)).then((result) => {
+      if (result?.incomplete && !result.truncated && !result.skippedCooldown) void recheck?.scheduleSoon("ap", id);
       // In a conversation that starts here, what others answer to this reply isn't delivered to us either.
       if (result?.threadKey && input!.deliveredPost && service.isLocal(result.threadKey)) void recheck?.schedule("ap", id);
     }).catch((err: unknown) => {
@@ -2680,7 +2684,9 @@ export class InboundWorker {
     if (url.protocol !== "https:" || postId.length > 3072 || url.username || url.password) return "invalid";
     url.hash = "";
     const id = url.href;
-    service.trigger({ postId: id, includeNewThreads: true, onBusy: () => void this.config.conversationRecheck?.scheduleSoon("ap", id) }, this.conversationBackfillSink(`open:${id}`)).catch((err: unknown) => {
+    service.trigger({ postId: id, includeNewThreads: true, onBusy: () => void this.config.conversationRecheck?.scheduleSoon("ap", id) }, this.conversationBackfillSink(`open:${id}`)).then((result) => {
+      if (result?.incomplete && !result.truncated && !result.skippedCooldown) void this.config.conversationRecheck?.scheduleSoon("ap", id);
+    }).catch((err: unknown) => {
       logger.warn("[conversation-backfill] thread refresh error (swallowed)", {
         postId: id,
         error: err instanceof Error ? err.message : String(err),

@@ -16,7 +16,7 @@
  * backfill for. When the backfill is busy, the post goes back on the queue a
  * little later, at most twice; a post whose first pass could not start waits
  * there too, for a few minutes (`scheduleSoon`). Kept in Valkey (a sorted set by due time), so a
- * restart loses only the batch being worked on, and replicas share the work.
+ * restart preserves in-flight work until its bounded lease expires, and replicas share the work.
  */
 import { createHash } from "node:crypto";
 
@@ -25,7 +25,6 @@ export type RecheckProtocol = "ap" | "at";
 export type RecheckHandler = (id: string) => Promise<unknown>;
 
 export interface ConversationRecheckRedis {
-  zadd(key: string, score: number, member: string): Promise<unknown>;
   eval(script: string, numKeys: number, ...args: (string | number)[]): Promise<unknown>;
 }
 
@@ -34,15 +33,22 @@ const SEEN_PREFIX = "conversation-recheck:v1:seen:";
 const RATE_PREFIX = "conversation-recheck:v1:rate:";
 const MAX_ID_LENGTH = 2048;
 const MAX_TRIES = 3;
+const LEASE_MS = 120_000;
 
 /**
  * KEYS[1] queue, KEYS[2] seen, KEYS[3] this minute's count.
- * ARGV[1] due time, ARGV[2] member, ARGV[3] per-minute cap, ARGV[4] backlog cap, ARGV[5] seen ttl.
+ * ARGV[1] due time, ARGV[2] member, ARGV[3] per-minute cap, ARGV[4] backlog cap, ARGV[5] seen ttl, ARGV[6] attempt cap.
  * 1 scheduled, 0 already seen, -1 over the minute's cap, -2 queue full. Only a scheduled post is marked
  * seen, so one refused for rate or a full queue can be scheduled later.
  */
 const SCHEDULE = `
 if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+local prefix, id = string.match(ARGV[2], '^([^ ]+) (.+)$')
+local soon = string.find(prefix, 's', 1, true) and 's' or ''
+for i = 1, tonumber(ARGV[6]) do
+  if redis.call('ZSCORE', KEYS[1], tostring(i) .. soon .. ' ' .. id)
+    or redis.call('ZSCORE', KEYS[1], tostring(i) .. 'l' .. soon .. ' ' .. id) then return 0 end
+end
 if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[4]) then return -2 end
 local count = redis.call('INCR', KEYS[3])
 if count == 1 then redis.call('EXPIRE', KEYS[3], 120) end
@@ -52,11 +58,61 @@ redis.call('ZADD', KEYS[1], tonumber(ARGV[1]), ARGV[2])
 return 1
 `;
 
-/** Takes up to ARGV[2] members due by ARGV[1] and removes them, in one step (replicas never take the same one). */
-const POP_DUE = `
-local items = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[2]))
-if #items > 0 then redis.call('ZREM', KEYS[1], unpack(items)) end
-return items
+/**
+ * One due item becomes a leased member in the same bounded sorted set. Score
+ * is the lease expiry; a reclaimed lease consumes another attempt. Existing
+ * unleased members remain readable, and the last prefix character still
+ * denotes the "soon" kind for compatibility with the old queue format.
+ */
+const CLAIM_DUE = `
+local items = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, 1)
+if #items == 0 then return {} end
+local member = items[1]
+local prefix, id = string.match(member, '^([^ ]+) (.+)$')
+local tries = prefix and tonumber(string.match(prefix, '^%d+')) or nil
+if not tries or tries < 1 then
+  redis.call('ZREM', KEYS[1], member)
+  return {'discarded'}
+end
+if string.find(prefix, 'l', 1, true) then tries = tries + 1 end
+if tries > tonumber(ARGV[3]) then
+  redis.call('ZREM', KEYS[1], member)
+  return {'discarded'}
+end
+local soon = string.find(prefix, 's', 1, true) and 's' or ''
+local leased = tostring(tries) .. 'l' .. soon .. ' ' .. id
+-- Older releases could have queued two attempts for a single logical job.
+-- Never overwrite another replica's current lease during that migration.
+for i = 1, tonumber(ARGV[3]) do
+  local other = tostring(i) .. 'l' .. soon .. ' ' .. id
+  if other ~= member then
+    local score = tonumber(redis.call('ZSCORE', KEYS[1], other))
+    if score and score > tonumber(ARGV[1]) then
+      redis.call('ZREM', KEYS[1], member)
+      return {'discarded'}
+    end
+  end
+end
+redis.call('ZREM', KEYS[1], member)
+redis.call('ZADD', KEYS[1], ARGV[2], leased)
+return {leased, ARGV[2]}
+`;
+
+/** A lease can be renewed only by its current, unexpired owner. */
+const RENEW = `
+local score = tonumber(redis.call('ZSCORE', KEYS[1], ARGV[1]))
+if not score or score ~= tonumber(ARGV[2]) or score <= tonumber(ARGV[3]) then return 0 end
+redis.call('ZADD', KEYS[1], ARGV[4], ARGV[1])
+return 1
+`;
+
+/** Ack or retry atomically and only while the same lease is current. */
+const SETTLE = `
+local score = tonumber(redis.call('ZSCORE', KEYS[1], ARGV[1]))
+if not score or score ~= tonumber(ARGV[2]) or score <= tonumber(ARGV[3]) then return 0 end
+redis.call('ZREM', KEYS[1], ARGV[1])
+if ARGV[4] ~= '' then redis.call('ZADD', KEYS[1], 'NX', ARGV[5], ARGV[4]) end
+return 1
 `;
 
 export interface ConversationRecheckOptions {
@@ -106,7 +162,7 @@ export class ConversationRecheck {
       const rateKey = `${RATE_PREFIX}${Math.floor(now / 60_000)}${kind.trim()}`;
       const result = Number(await this.redis.eval(SCHEDULE, 3, `${QUEUE_PREFIX}${protocol}`, seenKey, rateKey,
         now + delaySeconds * 1000, `1${kind ? "s" : ""} ${id}`,
-        this.options.maxPerMinute ?? 30, this.options.maxBacklog ?? 5000, seenSeconds));
+        this.options.maxPerMinute ?? 30, this.options.maxBacklog ?? 5000, seenSeconds, MAX_TRIES));
       const event = result === 1 ? "scheduled" : result === 0 ? "duplicate" : result === -1 ? "over_rate" : "full";
       this.options.onEvent?.(event);
       return result === 1;
@@ -116,37 +172,60 @@ export class ConversationRecheck {
     }
   }
 
-  /** Runs the second looks that are due, for the protocols this replica has a backfill for. Exported for tests. */
+  /** Runs due work for the protocols this replica implements, one leased item at a time. */
   async pollOnce(): Promise<number> {
     if (this.polling) return 0;
     this.polling = true;
     let taken = 0;
     try {
-      const now = (this.options.now ?? Date.now)();
       for (const [protocol, handler] of this.handlers) {
         const queue = `${QUEUE_PREFIX}${protocol}`;
-        const due = await this.redis.eval(POP_DUE, 1, queue, now, this.options.batch ?? 20) as string[];
-        for (const member of Array.isArray(due) ? due : []) {
+        for (let i = 0; i < (this.options.batch ?? 20); i++) {
+          const now = this.now();
+          const due = await this.redis.eval(CLAIM_DUE, 1, queue, now, now + LEASE_MS, MAX_TRIES) as string[];
+          if (!Array.isArray(due) || !due.length) break;
           taken++;
+          if (due[0] === "discarded") {
+            this.options.onEvent?.("failed");
+            this.options.logger?.warn("conversation recheck: discarded exhausted, malformed or duplicate member");
+            continue;
+          }
+          const member = due[0]!;
+          let expires = Number(due[1]);
           const space = member.indexOf(" ");
-          const tries = Number.parseInt(member, 10) || 1;
+          const tries = Number.parseInt(member, 10);
           const soon = member[space - 1] === "s" ? "s" : "";
           const id = member.slice(space + 1);
+
+          // Long backfills are renewed while running, but never after the
+          // lease was lost. Await any in-flight heartbeat before settlement.
+          let renewal: Promise<void> | null = null;
+          let lost = false;
+          const heartbeat = setInterval(() => {
+            if (renewal || lost) return;
+            const now = this.now();
+            const next = now + LEASE_MS;
+            renewal = this.redis.eval(RENEW, 1, queue, member, expires, now, next)
+              .then(result => { if (Number(result) === 1) expires = next; else lost = true; })
+              .catch(() => { lost = true; })
+              .finally(() => { renewal = null; });
+          }, LEASE_MS / 3);
+          heartbeat.unref?.();
+          let outcome: "busy" | "run" | "failed" = "failed";
           try {
-            if ((await handler(id)) === null) {
-              // The backfill was busy: back on the queue a little later, a few times at most.
-              this.options.onEvent?.("busy");
-              if (tries < MAX_TRIES) {
-                await this.redis.zadd(queue, now + (this.options.retryDelaySeconds ?? 600) * 1000, `${tries + 1}${soon} ${id}`);
-              }
-            } else {
-              this.options.onEvent?.("run");
-            }
+            outcome = (await handler(id)) === null ? "busy" : "run";
           } catch (error) {
-            // Not tried again: the backfill has its own retries and cooldowns, and a later reply starts it anyway.
-            this.options.onEvent?.("failed");
             this.options.logger?.warn("conversation recheck: backfill failed", { error: error instanceof Error ? error.message : String(error) });
+          } finally {
+            clearInterval(heartbeat);
+            await renewal;
           }
+          if (lost) continue;
+          const settledAt = this.now();
+          const retry = outcome === "busy" && tries < MAX_TRIES ? `${tries + 1}${soon} ${id}` : "";
+          const settled = await this.redis.eval(SETTLE, 1, queue, member, expires, settledAt,
+            retry, settledAt + (this.options.retryDelaySeconds ?? 600) * 1000);
+          if (Number(settled) === 1) this.options.onEvent?.(outcome);
         }
       }
       return taken;
@@ -157,6 +236,8 @@ export class ConversationRecheck {
       this.polling = false;
     }
   }
+
+  private now(): number { return (this.options.now ?? Date.now)(); }
 
   start(): void {
     if (this.timer) return;

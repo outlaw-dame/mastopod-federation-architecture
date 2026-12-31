@@ -243,7 +243,7 @@ describe("ConversationBackfillService", () => {
 
     await service.trigger({ postId: ROOT, includeNewThreads: true }, sink);
     const first = requests.length;
-    expect(await service.trigger({ postId: ROOT, includeNewThreads: true }, sink)).toMatchObject({ published: 0 });
+    expect(await service.trigger({ postId: ROOT, includeNewThreads: true }, sink)).toMatchObject({ published: 0, skippedCooldown: true });
     // Second trigger: the root is known (no request) and the thread is in cooldown.
     expect(requests.length).toBe(first);
 
@@ -481,7 +481,9 @@ describe("ConversationBackfillService", () => {
 
   it("reports a transient seed fetch as incomplete, not no-thread", async () => {
     const fixture = harness({ [ROOT]: { status: 503 } });
-    expect(await fixture.service.trigger({ postId: ROOT, includeNewThreads: true }, fixture.sink)).toBeNull();
+    let deferred = 0;
+    expect(await fixture.service.trigger({ postId: ROOT, includeNewThreads: true, onBusy: () => { deferred++; } }, fixture.sink)).toBeNull();
+    expect(deferred).toBe(1);
     expect(fixture.events.filter((event) => event.kind === "pass")).toEqual([{ kind: "pass", outcome: "incomplete" }]);
   });
 
