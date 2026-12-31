@@ -30,7 +30,7 @@ import { Create, Multikey, Note } from "@fedify/fedify/vocab";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import stable from "fast-json-stable-stringify";
 import { base58btc } from "multiformats/bases/base58";
-import { classifyManagedOriginalCreateProof, verifyManagedOriginalCreate } from "../../delivery/managed-original-create-proof.js";
+import { classifyManagedOriginalCreateProof, verifyManagedOriginalCreate, verifyPublishedManagedOriginalCreate } from "../../delivery/managed-original-create-proof.js";
 import { registerFedifyRoutes } from "../FedifyFastifyBridge.js";
 import { createFedifyAdapter, type VerifiedInboxDelivery } from "../FedifyFederationAdapter.js";
 
@@ -303,6 +303,38 @@ describe("Fedify shared inbox: only authenticated content is queued", () => {
     expect(await classifyManagedOriginalCreateProof({ ...input, rawBody: exactAliasBody,
       normalizedBody: aliasDelivery.deliveries[0]!.body, transportActorUri: aliasDelivery.deliveries[0]!.verifiedActorUri }, fresh))
       .toMatchObject({ grade: "exact-original-jcs" });
+    // Distinct versioned provider-published scope, exact copied audience.
+    const publishedScope={...scope,version:"published-managed-v2" as const,rootCreateUri:ownerUri+"/activities/root-create",
+      historyUri:rootUri+"/context/managed-history",epoch:"1".repeat(64),rootRawSha:"2".repeat(64),
+      audienceMode:"public-followers" as const,followersUri:ownerUri+"/followers"};
+    const published={...compact,context:publishedScope.historyUri,cc:publishedScope.followersUri,object:{...compact.object,cc:publishedScope.followersUri}};
+    const publishedSig=await webcrypto.subtle.sign("Ed25519",ed.privateKey,Buffer.concat([sha(options),sha(published)]));
+    const publishedBody=JSON.stringify({...published,proof:{...options,proofValue:base58btc.encode(new Uint8Array(publishedSig))}});
+    const publishedDelivery=await post(publishedBody);
+    expect(publishedDelivery.status).toBeLessThan(300);
+    expect(publishedDelivery.deliveries).toHaveLength(1);
+    const publishedInput={rawBody:publishedBody,normalizedBody:publishedDelivery.deliveries[0]!.body,
+      transportActorUri:publishedDelivery.deliveries[0]!.verifiedActorUri,scope:publishedScope};
+    expect(await verifyPublishedManagedOriginalCreate(publishedInput,fresh)).toMatchObject({
+      version:"published-managed-v2",rootRawSha:publishedScope.rootRawSha,epoch:publishedScope.epoch,
+      audienceMode:"public-followers",followersUri:publishedScope.followersUri,verificationMethod:ED_KEY});
+    expect(await verifyManagedOriginalCreate({...publishedInput,scope},fresh)).toBeNull();
+    expect(await verifyPublishedManagedOriginalCreate({...publishedInput,scope:{...publishedScope,historyUri}},fresh)).toBeNull();
+    expect(await verifyPublishedManagedOriginalCreate({...publishedInput,scope:{...publishedScope,followersUri:ownerUri+"/wrong"}},fresh)).toBeNull();
+    expect(await verifyPublishedManagedOriginalCreate({...publishedInput,scope:{...publishedScope,audienceMode:"public-only",followersUri:null}},fresh)).toBeNull();
+    expect(await verifyPublishedManagedOriginalCreate({...publishedInput,scope:{...publishedScope,epoch:"invalid"}},fresh)).toBeNull();
+    const changedAudience=JSON.stringify({...JSON.parse(publishedInput.normalizedBody),cc:ownerUri+"/unreviewed"});
+    expect(await verifyPublishedManagedOriginalCreate({...publishedInput,normalizedBody:changedAudience},fresh)).toBeNull();
+    const publishedPublicScope={...publishedScope,audienceMode:"public-only" as const,followersUri:null};
+    const publicPublished={...compact,context:publishedPublicScope.historyUri};
+    const publicPublishedSig=await webcrypto.subtle.sign("Ed25519",ed.privateKey,Buffer.concat([sha(options),sha(publicPublished)]));
+    const publicPublishedBody=JSON.stringify({...publicPublished,proof:{...options,proofValue:base58btc.encode(new Uint8Array(publicPublishedSig))}});
+    const publicPublishedDelivery=await post(publicPublishedBody);
+    expect(publicPublishedDelivery.deliveries).toHaveLength(1);
+    expect(await verifyPublishedManagedOriginalCreate({rawBody:publicPublishedBody,normalizedBody:publicPublishedDelivery.deliveries[0]!.body,
+      transportActorUri:publicPublishedDelivery.deliveries[0]!.verifiedActorUri,scope:publishedPublicScope},fresh)).not.toBeNull();
+    expect(await verifyPublishedManagedOriginalCreate({...input,scope:publishedPublicScope},fresh)).toBeNull();
+
     expect(await verifyManagedOriginalCreate(input, async url => ({
       document: structuredClone(actor), resolvedUrl: url.replace("remote.example", "wrong.example"),
     }))).toBeNull();

@@ -1273,6 +1273,14 @@ export class InboundWorker {
     this.activeJobs++;
 
     try {
+      // The managed receiver is not qualified/connected. Even a well-shaped
+      // candidate is not ordinary preverified forwarding authority; quarantine
+      // it via the incumbent DLQ until the explicit managed receiver exists.
+      if(Object.hasOwn(envelope,"managedOriginal")){
+        await this.queue.moveToDlq("inbound",envelope,"Managed original receiver not enabled");
+        await this.queue.ack("inbound",messageId);
+        return;
+      }
       // Step 0: Honour delayed retry — re-enqueue and ack if not yet due.
       if (envelope.notBeforeMs > 0 && Date.now() < envelope.notBeforeMs) {
         await this.queue.enqueueInbound(envelope);

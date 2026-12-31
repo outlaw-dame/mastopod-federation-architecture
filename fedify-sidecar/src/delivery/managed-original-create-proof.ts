@@ -39,9 +39,15 @@ function publicOnly(value: Json) {
     ["cc", "bto", "bcc", "audience"].every(key => value[key] === undefined);
 }
 const exactFields = (value: Json, allowed: string[]) => Object.keys(value).every(key => allowed.includes(key));
-function comparisonMap(value: Json): Json | null {
+function copiedPublicAudience(value:Json,followers:string|null):boolean {
+  if(followers===null)return publicOnly(value);
+  const to=Array.isArray(value["to"])?value["to"]:[value["to"]],cc=Array.isArray(value["cc"])?value["cc"]:[value["cc"]];
+  return to.length===1&&typeof to[0]==="string"&&[PUBLIC,"as:Public","Public"].includes(to[0])&&cc.length===1&&cc[0]===followers&&
+    ["bto","bcc","audience"].every(name=>!Object.hasOwn(value,name));
+}
+function comparisonMap(value: Json,followers:string|null=null): Json | null {
   const object = record(value["object"]);
-  if (!object || !publicOnly(value) || !publicOnly(object)) return null;
+  if (!object || !copiedPublicAudience(value,followers) || !copiedPublicAudience(object,followers)) return null;
   // Fedify 2.4.7's verified inbox reserializes Public alias to its full
   // IRI. Only this exact semantic change is allowed for the ordinary copy;
   // all content/proof/context fields remain exact. Verify the original map.
@@ -123,33 +129,38 @@ async function verifyExactJcsDocument(document: Json, proof: Json, publicKey: Ui
 /** No raw caller proof verdict is accepted. The supplied scope must eventually
  * come from the provider's exact current owner/root/parent decision. Testable
  * narrow helper only; does not admit, emit Add, persist or authorize delivery. */
-export async function classifyManagedOriginalCreateProof(input: {
-  rawBody: string; normalizedBody: string; transportActorUri: string; scope: ManagedCreateScope;
-}, fetchFresh: FetchManagedProofDocument): Promise<ManagedCreateProofClassification | null> {
+interface OriginalProofInput {rawBody:string;normalizedBody:string;transportActorUri:string;scope:ManagedCreateScope}
+export async function classifyManagedOriginalCreateProof(input:OriginalProofInput,fetchFresh:FetchManagedProofDocument):Promise<ManagedCreateProofClassification|null>{
+  // Keep existing bootstrap scope/diagnostic behavior separate.
+  return classifyManagedOriginalCreateProofInternal(input,fetchFresh);
+}
+async function classifyManagedOriginalCreateProofInternal(input:OriginalProofInput,fetchFresh:FetchManagedProofDocument,
+  publishedScope?:{followers:string|null}):Promise<ManagedCreateProofClassification|null>{
   try {
     const { scope, rawBody, normalizedBody, transportActorUri } = input;
     const owner = uri(scope.ownerUri), author = uri(scope.authorUri), root = uri(scope.rootUri),
       parent = uri(scope.parentUri), history = uri(scope.historyUri), create = uri(scope.activityUri), object = uri(scope.objectUri);
     if (!owner || !author || !root || !parent || !history || !create || !object ||
-        root.origin !== owner.origin || history.href !== root.href + "/context/history" ||
+        root.origin !== owner.origin || history.href !== root.href + (publishedScope?"/context/managed-history":"/context/history") ||
         create.origin !== author.origin || object.origin !== author.origin || transportActorUri !== author.href) return null;
     const original = compactOriginal(rawBody), normalized = compactOriginal(normalizedBody);
     if (!original || !normalized) return null;
-    const originalComparison = comparisonMap(original), normalizedComparison = comparisonMap(normalized);
+    const followers=publishedScope?.followers??null;
+    const originalComparison = comparisonMap(original,followers), normalizedComparison = comparisonMap(normalized,followers);
     if (!originalComparison || !normalizedComparison || stable(originalComparison) !== stable(normalizedComparison)) return null;
     const contexts = original["@context"];
     const pinnedContext = await (defaultContextFingerprint ??= new Create({}).toJsonLd().then(value => stable((value as Json)["@context"])));
     if (stable(contexts) !== stable([AS, DI]) && stable(contexts) !== pinnedContext) return null;
-    if (!exactFields(original, ["@context", "id", "type", "actor", "context", "to", "object", "proof", "published", "updated"]) ||
+    if (!exactFields(original, ["@context", "id", "type", "actor", "context", "to", "object", "proof", "published", "updated",...(followers?["cc"]:[])]) ||
         original["type"] !== "Create" || original["id"] !== create.href || bareRef(original["actor"]) !== author.href ||
-        bareRef(original["context"]) !== history.href || !publicOnly(original) ||
+        bareRef(original["context"]) !== history.href || !copiedPublicAudience(original,followers) ||
         ["published", "updated"].some(name => original[name] !== undefined && typeof original[name] !== "string")) return null;
     const note = record(original["object"]), proof = record(original["proof"]);
-    if (!note || !exactFields(note, ["id", "type", "attributedTo", "inReplyTo", "content", "to", "published", "updated", "summary", "name", "mediaType", "sensitive"]) ||
+    if (!note || !exactFields(note, ["id", "type", "attributedTo", "inReplyTo", "content", "to", "published", "updated", "summary", "name", "mediaType", "sensitive",...(followers?["cc"]:[])]) ||
         typeof note["content"] !== "string" ||
         ["published", "updated", "summary", "name", "mediaType"].some(name => note[name] !== undefined && typeof note[name] !== "string") ||
         (note["sensitive"] !== undefined && typeof note["sensitive"] !== "boolean") || note["type"] !== "Note" || note["id"] !== object.href ||
-        bareRef(note["attributedTo"]) !== author.href || bareRef(note["inReplyTo"]) !== parent.href || !publicOnly(note) ||
+        bareRef(note["attributedTo"]) !== author.href || bareRef(note["inReplyTo"]) !== parent.href || !copiedPublicAudience(note,followers) ||
         !proof || !exactFields(proof, ["@context", "type", "created", "cryptosuite", "proofPurpose", "proofValue", "verificationMethod"]) ||
         (proof["@context"] !== undefined && stable(proof["@context"]) !== stable(contexts)) || proof["type"] !== "DataIntegrityProof" || proof["cryptosuite"] !== "eddsa-jcs-2022" ||
         proof["proofPurpose"] !== "assertionMethod" || typeof proof["proofValue"] !== "string" || proof["proofValue"].length > 128 ||
@@ -219,4 +230,35 @@ export async function verifyManagedOriginalCreate(input: {
 }, fetchFresh: FetchManagedProofDocument): Promise<ManagedCreateProofEvidence | null> {
   const classified = await classifyManagedOriginalCreateProof(input, fetchFresh);
   return classified?.grade === "exact-original-jcs" ? classified.evidence : null;
+}
+
+
+// This explicit version is obtained only from the provider's current routed
+// published-scope observation. It cannot be inferred from an incoming
+// context pointer, an unchecked flag, or the bootstrap f228 receipt.
+export interface PublishedManagedCreateScope extends ManagedCreateScope {
+  version:"published-managed-v2";rootCreateUri:string;epoch:string;rootRawSha:string;
+  audienceMode:"public-only"|"public-followers";followersUri:string|null;
+}
+export interface PublishedManagedCreateProofEvidence extends ManagedCreateProofEvidence {
+  version:"published-managed-v2";rootCreateUri:string;epoch:string;rootRawSha:string;
+  audienceMode:"public-only"|"public-followers";followersUri:string|null;
+}
+export async function verifyPublishedManagedOriginalCreate(input:Omit<OriginalProofInput,"scope">&{scope:PublishedManagedCreateScope},fetchFresh:FetchManagedProofDocument):Promise<PublishedManagedCreateProofEvidence|null>{
+  try{
+    const scope=record(input.scope),hex=/^[0-9a-f]{64}$/u;
+    if(!scope||Object.keys(scope).length!==13||!exactFields(scope,["version","rootCreateUri","epoch","rootRawSha","audienceMode","followersUri",
+      "ownerUri","rootUri","historyUri","parentUri","activityUri","authorUri","objectUri"])||
+      scope["version"]!=="published-managed-v2"||typeof scope["epoch"]!=="string"||!hex.test(scope["epoch"])||
+      typeof scope["rootRawSha"]!=="string"||!hex.test(scope["rootRawSha"]))return null;
+    const owner=uri(scope["ownerUri"]),root=uri(scope["rootUri"]),rootCreate=uri(scope["rootCreateUri"]),author=uri(scope["authorUri"]);
+    if(!owner||!root||!rootCreate||!author||root.href===rootCreate.href||!root.href.startsWith(owner.href+"/")||
+      !rootCreate.href.startsWith(owner.href+"/")||root.origin!==owner.origin||author.origin===owner.origin||
+      scope["parentUri"]!==root.href||!["public-only","public-followers"].includes(String(scope["audienceMode"])))return null;
+    const followers=scope["audienceMode"]==="public-followers"?uri(scope["followersUri"]):null;
+    if(scope["audienceMode"]==="public-followers"?(!followers||followers.href!==owner.href+"/followers"):scope["followersUri"]!==null)return null;
+    const {version,rootCreateUri,epoch,rootRawSha,audienceMode,followersUri,...base}=input.scope;
+    const classified=await classifyManagedOriginalCreateProofInternal({...input,scope:base},fetchFresh,{followers:followers?.href??null});
+    return classified?.grade==="exact-original-jcs"?{...classified.evidence,version,rootCreateUri,epoch,rootRawSha,audienceMode,followersUri}:null;
+  }catch{return null;}
 }

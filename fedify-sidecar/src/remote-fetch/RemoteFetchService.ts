@@ -96,6 +96,15 @@ export interface RemoteFetchRequest {
   jsonLdContext?: string;
 }
 
+/** Narrow internal authority reader, not a caller-selected general bypass. */
+export interface ManagedAssertionRead {
+  actorUri: string;
+  verificationMethodUri?: string | null;
+}
+export type ManagedAssertionFetchResult =
+  | { ok: true; status: 200; contentType: string; body: Record<string, unknown>; finalUrl: string; cached: false }
+  | Extract<RemoteFetchResult, { ok: false }>;
+
 export interface RemoteFetchRequestOptions {
   method: "GET";
   headers: Record<string, string>;
@@ -165,6 +174,7 @@ const RDF_FIRST = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
 const RDF_REST = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
 const RDF_NIL = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil";
 const MAX_JSONLD_CONTEXT = 8192;
+const MAX_MANAGED_ASSERTION_BYTES = 240 * 1024;
 
 type Fetched = Extract<RemoteFetchResult, { ok: true }>;
 
@@ -174,6 +184,8 @@ interface HopContext {
   accept: string;
   jsonLdContext: string | undefined;
   deadline: number;
+  /** Internal managed assertion reads refuse all redirect hops. */
+  rejectRedirect?: true;
 }
 
 export class RemoteFetchService {
@@ -267,6 +279,54 @@ export class RemoteFetchService {
     return screened;
   }
 
+  /**
+   * Inactive managed authority reader. Reuse the exact ordinary egress
+   * policy, deadline, rate limit and instance signer, but never read/write
+   * shared cache, follow any redirect or fetch a claimed object's home.
+   * This returns only current document material, not JCS authorization.
+   */
+  async fetchManagedAssertionDocument(input: ManagedAssertionRead): Promise<ManagedAssertionFetchResult> {
+    const selected = parseManagedAssertionSelector(input);
+    if (!selected) return { ok: false, status: 400, reason: "invalid-request" };
+    const { actor, method, document, expectedId } = selected;
+    const deadline = Date.now() + this.timeoutMs;
+    const timedOut = { ok: false as const, status: 504, reason: "timeout" as const };
+    // Explicitly screen the selected actor for a separately located key and
+    // the exact key fragment, independently of ordinary screenAuthors config.
+    // The document itself is already screened by the guarded hop.
+    if (actor.href !== document.href) {
+      const denied = await withDeadline(this.screen(actor.href, false), deadline - Date.now());
+      if (denied === DEADLINE) return timedOut;
+      if (denied) return denied;
+    }
+    if (method && method.href !== document.href) {
+      const deniedKey = await withDeadline(this.screen(method.href, false), deadline - Date.now());
+      if (deniedKey === DEADLINE) return timedOut;
+      if (deniedKey) return deniedKey;
+    }
+    const result = await this.fetchFollowingRedirects(document.href, {
+      signer: this.deps.instanceActorUri, signedAsUser: false,
+      accept: "application/activity+json", jsonLdContext: undefined,
+      deadline, rejectRedirect: true
+    });
+    if (!result.ok) return result;
+    const body = result.body;
+    if (!body || typeof body !== "object" || Array.isArray(body) || result.text !== undefined ||
+        result.cached || result.finalUrl !== document.href ||
+        !["application/activity+json", "application/ld+json"].includes(result.contentType))
+      return { ok: false, status: 502, reason: "origin-mismatch" };
+    const node = body as Record<string, unknown>;
+    if (node["id"] !== expectedId || Object.hasOwn(node, "@id") || Object.hasOwn(node, "@graph"))
+      return { ok: false, status: 502, reason: "origin-mismatch" };
+    const screened = await withDeadline(this.screenDocument(result), deadline - Date.now());
+    if (screened === DEADLINE) return timedOut;
+    // No policy-filtered projection can become current signed authority.
+    if (!screened.ok) return screened;
+    if (screened.body !== body) return { ok: false, status: 403, reason: "policy" };
+    return { ok: true, status: 200, contentType: screened.contentType, body: node,
+      finalUrl: screened.finalUrl, cached: false };
+  }
+
   private async fetchFollowingRedirects(startUrl: string, ctx: HopContext): Promise<RemoteFetchResult> {
     let current: URL;
     try {
@@ -277,7 +337,10 @@ export class RemoteFetchService {
     if (current.hash) current.hash = "";
 
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-      const refused = await this.screen(current.href, true);
+      const refused = ctx.rejectRedirect
+        ? await withDeadline(this.screen(current.href, true), ctx.deadline - Date.now())
+        : await this.screen(current.href, true);
+      if (refused === DEADLINE) return { ok: false, status: 504, reason: "timeout" };
       if (refused) return refused;
 
       const remaining = ctx.deadline - Date.now();
@@ -361,6 +424,7 @@ export class RemoteFetchService {
 
       if (response.statusCode >= 300 && response.statusCode < 400 && response.statusCode !== 304) {
         await response.body.dump().catch(() => undefined);
+        if (ctx.rejectRedirect) return { ok: false, status: 502, reason: "origin-mismatch" };
         const location = headerValue(response.headers["location"]);
         if (!location) return { ok: false, status: 502, reason: "remote-status" };
         if (hop === MAX_REDIRECTS) return { ok: false, status: 502, reason: "too-many-redirects" };
@@ -392,17 +456,19 @@ export class RemoteFetchService {
         return { ok: false, status: 415, reason: "unsupported-type" };
       }
 
+      const maxBytes = ctx.rejectRedirect ? Math.min(this.maxBytes, MAX_MANAGED_ASSERTION_BYTES) : this.maxBytes;
       const declared = Number(headerValue(response.headers["content-length"]));
-      if (Number.isFinite(declared) && declared > this.maxBytes) {
+      if (Number.isFinite(declared) && declared > maxBytes) {
         await response.body.dump().catch(() => undefined);
         return { ok: false, status: 413, reason: "too-large" };
       }
 
       let text: string;
       try {
-        text = await readCapped(response.body, this.maxBytes, signal);
+        text = await readCapped(response.body, maxBytes, signal, ctx.rejectRedirect === true);
       } catch (error) {
         if ((error as Error).message === "too-large") return { ok: false, status: 413, reason: "too-large" };
+        if ((error as Error).message === "invalid-utf8") return { ok: false, status: 502, reason: "invalid-json" };
         if (isTimeout(error)) return { ok: false, status: 504, reason: "timeout" };
         return { ok: false, status: 502, reason: "network" };
       }
@@ -412,6 +478,7 @@ export class RemoteFetchService {
       let body: unknown;
       try {
         body = JSON.parse(text);
+        if (ctx.rejectRedirect && !unambiguousJsonKeys(text)) return { ok: false, status: 502, reason: "invalid-json" };
       } catch {
         return { ok: false, status: 502, reason: "invalid-json" };
       }
@@ -542,6 +609,59 @@ export class RemoteFetchService {
 
 function defaultRequest(url: string, options: RemoteFetchRequestOptions): Promise<Dispatcher.ResponseData> {
   return secureActivityPubRequest(url, options);
+}
+
+/** Derive the exact document URL from the selector; never accept an arbitrary URL. */
+export function parseManagedAssertionSelector(input: unknown): {
+  actor: URL; method: URL | null; document: URL; expectedId: string;
+} | null {
+  if (!input || typeof input !== "object" || Array.isArray(input) ||
+      !Object.hasOwn(input, "actorUri") ||
+      Object.keys(input).some(key => key !== "actorUri" && key !== "verificationMethodUri")) return null;
+  const record = input as Record<string, unknown>;
+  const actor = exactManagedHttpsIdentity(record["actorUri"]);
+  const suppliedMethod = record["verificationMethodUri"];
+  const method = suppliedMethod == null ? null : exactManagedHttpsIdentity(suppliedMethod, true);
+  if (!actor || (suppliedMethod != null && (!method || method.origin !== actor.origin))) return null;
+  const document = new URL(method?.href ?? actor.href);
+  document.hash = "";
+  const expectedId = document.href === actor.href ? actor.href : method?.href;
+  if (!expectedId) return null;
+  return { actor, method, document, expectedId };
+}
+
+/** JSON.parse establishes grammar first. This bounded lexical pass rejects
+ * duplicate decoded object names even in pretty-printed authority documents. */
+function unambiguousJsonKeys(text: string): boolean {
+  const stack: Array<Set<string> | null> = [];
+  const tokens = /"(?:[^"\\]|\\.)*"|[{}\[\]:]/gu;
+  let previousString: string | null = null;
+  for (const token of text.matchAll(tokens)) {
+    const raw = token[0];
+    if (raw === "{" || raw === "[") {
+      if (stack.length >= 64) return false;
+      stack.push(raw === "{" ? new Set() : null);
+    } else if (raw === "}" || raw === "]") stack.pop();
+    else if (raw === ":") {
+      const current = stack.at(-1);
+      if (!current || previousString === null || current.has(previousString)) return false;
+      current.add(previousString);
+    }
+    if (raw.startsWith('"')) {
+      previousString = JSON.parse(raw) as string;
+      if (/[\uD800-\uDFFF]/u.test(previousString)) return false;
+    } else previousString = null;
+  }
+  return stack.length === 0;
+}
+
+function exactManagedHttpsIdentity(value: unknown, fragment = false): URL | null {
+  if (typeof value !== "string" || value.length > 2048) return null;
+  try {
+    const url = new URL(value);
+    return url.href === value && url.protocol === "https:" &&
+      !url.username && !url.password && !url.search && (fragment || !url.hash) ? url : null;
+  } catch { return null; }
 }
 
 function normalizeAccept(value: string | undefined): string {
@@ -726,7 +846,7 @@ async function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T | typ
   }
 }
 
-export async function readCapped(body: Dispatcher.ResponseData["body"], maxBytes: number, signal: AbortSignal): Promise<string> {
+export async function readCapped(body: Dispatcher.ResponseData["body"], maxBytes: number, signal: AbortSignal, fatalUtf8 = false): Promise<string> {
   // Ends a body that keeps trickling in past the deadline (undici's bodyTimeout only measures gaps).
   const onAbort = () => body.destroy(signal.reason instanceof Error ? signal.reason : timeoutError());
   if (signal.aborted) onAbort();
@@ -743,7 +863,10 @@ export async function readCapped(body: Dispatcher.ResponseData["body"], maxBytes
       }
       chunks.push(buffer);
     }
-    return Buffer.concat(chunks).toString("utf8");
+    const bytes = Buffer.concat(chunks);
+    if (!fatalUtf8) return bytes.toString("utf8");
+    try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+    catch { throw Error("invalid-utf8"); }
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
