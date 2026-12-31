@@ -280,7 +280,7 @@ describe('internal blob API', () => {
     const { config } = await import('../src/config/config.ts');
     const before = { url: config.activityPodsMediaSourceBaseUrl, token: config.activityPodsMediaSourceToken };
     Object.assign(config, { activityPodsMediaSourceBaseUrl: `http://127.0.0.1:${(pod.address() as { port: number }).port}`, activityPodsMediaSourceToken: 'pod-token' });
-    const prepare = (sourceUrl: unknown) => fetch(`${baseUrl}/internal/blobs/prepare-source`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ sourceUrl }) });
+    const prepare = (sourceUrl: unknown, more = {}) => fetch(`${baseUrl}/internal/blobs/prepare-source`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ sourceUrl, ...more }) });
     const prepared = async (name: string) => (await prepare(`https://pod.example${name}`)).json() as Promise<Record<string, unknown>>;
     try {
       const picture = await prepared('/photo');
@@ -295,6 +295,13 @@ describe('internal blob API', () => {
       assert.deepEqual([video.mimeType, video.width, video.height, video.presentation], ['video/mp4', 180, 320, undefined]);
       const loop = await prepared('/gif');
       assert.deepEqual([loop.mimeType, loop.width, loop.height, loop.presentation], ['video/mp4', 120, 80, 'gif']);
+      // A feed's avatar: its lexicon takes no WebP, and no video.
+      for (const [name, mimeTypes] of [['/photo', ['image/jpeg']], ['/gif', ['image/jpeg', 'image/png']]] as const) {
+        const avatar = (await (await prepare(`https://pod.example${name}`, { avatar: true })).json()) as Record<string, unknown>;
+        assert.ok(mimeTypes.includes(avatar.mimeType as never), String(avatar.mimeType));
+        assert.deepEqual([avatar.presentation, avatar.temporary], [undefined, true]);
+      }
+      assert.equal((await prepare('https://pod.example/clip', { avatar: true })).status, 415);
       assert.equal((await prepare('https://pod.example/gone')).status, 404);
       assert.equal((await prepare(undefined)).status, 400);
       assert.equal((await prepare('https://pod.example/page')).status, 415);

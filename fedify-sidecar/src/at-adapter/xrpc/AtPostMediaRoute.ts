@@ -7,6 +7,9 @@
  * and makes the same rendition a fediverse post's media gets on Bluesky: no location or other metadata, within the
  * lexicon's limits, and a GIF as a video. The blob is temporary until a record holds it.
  *
+ * With `avatar: true` the file becomes a record's avatar, such as a feed's: a PNG or JPEG, which is all its lexicon
+ * takes, where a post's picture can be WebP.
+ *
  * A video's captions come as their text (`vtt` in place of `url`), and the answer is their blob.
  */
 import type { FastifyInstance } from 'fastify';
@@ -46,7 +49,7 @@ export function registerAtPostMediaRoute(app: FastifyInstance, deps: AtPostMedia
   app.post('/api/internal/atproto/media', async (request, reply) => {
     void reply.header('cache-control', 'no-store');
     if (!bearerAuthorized(request, deps.token)) return reply.status(401).send({ error: 'Unauthorized' });
-    const { canonicalAccountId, url, vtt } = bodyOf(request.body);
+    const { canonicalAccountId, url, vtt, avatar } = bodyOf(request.body);
     if (!isWebAddress(canonicalAccountId) || (typeof vtt === 'string' ? url !== undefined : !isWebAddress(url))) {
       return reply.status(400).send({ error: 'InvalidRequest', message: 'canonicalAccountId and either url or vtt are required' });
     }
@@ -61,7 +64,7 @@ export function registerAtPostMediaRoute(app: FastifyInstance, deps: AtPostMedia
           ? reply.status(200).send({ blob })
           : reply.status(422).send({ error: 'InvalidCaptions', message: 'The captions are not WebVTT, or are longer than Bluesky takes' });
       }
-      const media = await deps.uploads.ensurePodFile?.(binding.atprotoDid, url as string);
+      const media = await deps.uploads.ensurePodFile?.(binding.atprotoDid, url as string, avatar === true);
       return media
         ? reply.status(200).send(media)
         : reply.status(404).send({ error: 'NotFound', message: 'The file could not be read' });
