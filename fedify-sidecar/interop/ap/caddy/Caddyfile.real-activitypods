@@ -54,6 +54,11 @@ https://iceshrimp.test {
   reverse_proxy iceshrimp-app:3000
 }
 
+https://mitra.test {
+  tls /certs/mitra.test.crt /certs/mitra.test.key
+  reverse_proxy mitra-app:8383
+}
+
 https://piefed.test {
   tls /certs/piefed.test.crt /certs/piefed.test.key
   reverse_proxy piefed-app:5000

@@ -22,6 +22,7 @@ services:
           - catodon.test
           - sharkey.test
           - iceshrimp.test
+          - mitra.test
           - lemmy.test
           - piefed.test
           - friendica.test
