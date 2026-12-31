@@ -4,9 +4,15 @@
  * pending entry survives producer pressure, acknowledgement deletes, and due
  * retries are promoted atomically only while there is room.
  */
+import { config } from '../src/config/config';
+import { scheduleRetry } from '../src/queue/retryScheduler';
 import { initRedis, redis } from '../src/queue/redisClient';
 import {
   ackAndDelete,
+  ackOwnedAndDelete,
+  parkOwnedRetry,
+  moveOwnedToDlq,
+  ensureSingleWorkGroup,
   appendWithAdmission,
   isStreamCapacityError,
   promoteDueRetries
@@ -16,6 +22,9 @@ const suffix = `${process.pid}-${Date.now()}`;
 const stream = `proof:media:${suffix}`;
 const retrySet = `${stream}:retry`;
 const group = 'media';
+const owned = `${stream}:owned`;
+const scheduled = `${owned}:retry`;
+const dlq = `${owned}:dlq`;
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`PROOF FAILED: ${message}`);
@@ -81,9 +90,49 @@ try {
   assert(await redis.xLen(stream) === 3, 'stream exceeded capacity');
 
   console.log(JSON.stringify({ ok: true, capacity: 3, pendingSurvived: true, retryKeptWhenFull: true }));
+
+  await Promise.all([ensureSingleWorkGroup(owned, group), ensureSingleWorkGroup(owned, group)]);
+  let otherGroupDenied = false;
+  try { await ensureSingleWorkGroup(owned, 'wrong'); } catch { otherGroupDenied = true; }
+  assert(otherGroupDenied && (await redis.xInfoGroups(owned)).length === 1, 'second group created');
+  const id = await appendWithAdmission(owned, { n: 'retry-source' }, 10);
+  await redis.xReadGroup(group, 'old', [{ key: owned, id: '>' }], { COUNT: 1 });
+  await redis.xAutoClaim(owned, group, 'new', 0, '0-0', { COUNT: 1 });
+  const dueAt = Date.now() - 1;
+  const retryMember = JSON.stringify({ id: 'stable', message: { n: 'retry-source', _retryAttempt: '1' } });
+  assert(await ackOwnedAndDelete(owned, group, 'old', [id]) === 0, 'stale owner acknowledged');
+  assert(!await parkOwnedRetry(owned, group, 'old', id, scheduled, dueAt, retryMember), 'stale owner parked retry');
+  assert(!await moveOwnedToDlq(owned, group, 'old', id, dlq, 1, { n: 'wrong' }), 'stale owner moved to DLQ');
+  assert(await redis.xLen(owned) === 1 && await redis.zCard(scheduled) === 0 && await redis.xLen(dlq) === 0, 'stale transition changed state');
+
+  // Ignore the first response: server applied the transition, retrying the
+  // source with a different random serialization cannot enqueue twice.
+  const start = Date.now();
+  const scheduledResult = await scheduleRetry(owned, group, 'new', id, { n: 'retry-source' }, Error('transient'));
+  assert(scheduledResult && scheduledResult.attempt === 1 && scheduledResult.dueAtMs >= start &&
+    scheduledResult.dueAtMs <= Date.now() + Math.min(config.workerRetryBaseDelayMs, config.workerRetryMaxDelayMs),
+    'first retry not within configured jitter bounds');
+  assert(!await parkOwnedRetry(owned, group, 'new', id, scheduled, dueAt + 1,
+    JSON.stringify({ id: 'another', message: { n: 'duplicate' } })), 'repeated parking succeeded');
+  assert(await redis.xLen(owned) === 0 && await redis.zCard(scheduled) === 1, 'retry parking not atomic');
+  assert(await promoteDueRetries(scheduled, owned, 10, 10, scheduledResult.dueAtMs) === 1 && await redis.zCard(scheduled) === 0, 'retry promotion failed');
+  const retryRead = await redis.xReadGroup(group, 'new', [{ key: owned, id: '>' }], { COUNT: 1 });
+  const retryEntry = retryRead?.[0]?.messages[0];
+  assert(retryEntry && retryEntry.message.n === 'retry-source' && retryEntry.message._retryAttempt === '1', 'retry payload changed');
+
+  await appendWithAdmission(dlq, { n: 'full' }, 1);
+  assert(await refused(() => moveOwnedToDlq(owned, group, 'new', retryEntry.id, dlq, 1, { n: 'final' })), 'full DLQ accepted work');
+  assert(await redis.xLen(owned) === 1 && (await redis.xPending(owned, group)).pending === 1, 'full DLQ removed pending source');
+  await redis.del(dlq);
+  await moveOwnedToDlq(owned, group, 'new', retryEntry.id, dlq, 1, { n: 'final' });
+  assert(!await moveOwnedToDlq(owned, group, 'new', retryEntry.id, dlq, 1, { n: 'duplicate' }), 'repeated DLQ transition succeeded');
+  assert(await redis.xLen(owned) === 0 && await redis.xLen(dlq) === 1 && (await redis.xPending(owned, group)).pending === 0, 'DLQ transition not atomic');
+
+  console.log(JSON.stringify({ ownerFencing: true, duplicateParking: 0, duplicateDlq: 0, retainedAtCapacity: true,
+    retryPayloadExact: true, secondGroupDenied: true, remainingPending: 0 }));
 } finally {
   if (redis.isOpen) {
-    await redis.del([stream, retrySet]).catch(() => undefined);
+    await redis.del([stream, retrySet, owned, scheduled, dlq]).catch(() => undefined);
     await redis.quit().catch(() => undefined);
   }
 }
