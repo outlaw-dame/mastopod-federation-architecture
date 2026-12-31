@@ -32,8 +32,10 @@ umask 077
 password=$(openssl rand -hex 16)
 [ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::${password}"
 printf '%s' "${password}" > password
-invite=$(compose exec -T mitra-app mitra generate-invite-code 2>/dev/null | grep -Eo '[A-Za-z0-9_-]{16,}' | tail -n 1)
-[ -n "${invite}" ] || { echo "Mitra made no invite code" >&2; exit 1; }
+# Its log goes to the same place as its answer, so only the last line counts.
+answer=$(compose exec -T mitra-app mitra generate-invite-code 2>&1) || { echo "${answer}" >&2; exit 1; }
+invite=$(printf '%s\n' "${answer}" | grep -v DEBUG | tail -n 1 | grep -Eo '[A-Za-z0-9_-]{8,}$' || true)
+[ -n "${invite}" ] || { echo "Mitra made no invite code:" >&2; printf '%s\n' "${answer}" | grep -v DEBUG | tail -n 15 >&2; exit 1; }
 ./minimitra account create "${USERNAME}" "${password}" admin
 ./minimitra gateway register "${USERNAME}" --invite-code "${invite}"
 nohup ./minimitra server > server.log 2>&1 &
