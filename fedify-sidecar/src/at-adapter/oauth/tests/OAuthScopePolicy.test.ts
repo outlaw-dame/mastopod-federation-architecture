@@ -46,7 +46,6 @@ describe('resolveOAuthPdsAccess (atproto OAuth spec)', () => {
       'rpc:*?aud=*',
       'rpc:app.bsky.feed.getTimeline',
       'account:email',
-      'identity:handle',
       'include:app.example.authBasic',
     ]) {
       expect(resolveOAuthPdsAccess(['atproto', scope]), scope).toBeNull();
@@ -94,7 +93,17 @@ describe('identity-scoped OAuth tokens (identity:*)', () => {
     }
     expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.repo.createRecord')).toBe(false);
     expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.repo.uploadBlob')).toBe(false);
-    expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.identity.updateHandle')).toBe(false);
+    expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.identity.updateHandle')).toBe(true);
+  });
+
+  it('lets a token for the handle change the handle and nothing else', () => {
+    for (const scope of ['identity:handle', 'identity?attr=handle']) {
+      const scopes = ['atproto', scope];
+      expect(resolveOAuthPdsAccess(scopes)).toBe('app_password_restricted');
+      expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.identity.updateHandle')).toBe(true);
+      expect(oauthScopesAllowRoute(scopes, plc)).toBe(false);
+      expect(oauthScopesAllowRoute(scopes, '/xrpc/com.atproto.repo.createRecord')).toBe(false);
+    }
   });
 
   it('lets transition:generic reach every route and refuses the bare atproto scope everywhere', () => {

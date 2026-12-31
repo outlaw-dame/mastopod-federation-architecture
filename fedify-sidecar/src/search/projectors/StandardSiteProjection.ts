@@ -52,8 +52,8 @@ export interface StandardSitePublicationStore {
   isMarkedMissing?(uri: string): Promise<boolean>;
   /**
    * Which long-form collection last held this DID and rkey: STANDARD_SITE_DOCUMENT
-   * once a standard.site record was seen there (it then stays), else the
-   * legacy collection that was indexed.
+   * once a standard.site record was seen there (a legacy one doesn't replace
+   * it), else the legacy collection that was indexed.
    */
   longFormAt?(did: string, rkey: string): Promise<string | null>;
   noteLongForm?(did: string, rkey: string, collection: string): Promise<void>;
@@ -115,6 +115,11 @@ function longFormKey(did: string, rkey: string): string {
   return `${LONG_FORM_KEY_PREFIX}${did}/${rkey}`;
 }
 const PUBLICATION_TTL_SECONDS = 180 * 24 * 60 * 60;
+/**
+ * An app that writes a document twice, as standard.site and in its own older form, writes both together, so what a
+ * standard.site record leaves behind only has to last until the older copy arrives. Every document leaves one.
+ */
+const STANDARD_SITE_NOTE_TTL_SECONDS = 14 * 24 * 60 * 60;
 const MISSING = '-';
 
 export class RedisStandardSitePublicationStore implements StandardSitePublicationStore {
@@ -160,7 +165,9 @@ export class RedisStandardSitePublicationStore implements StandardSitePublicatio
   async noteLongForm(did: string, rkey: string, collection: string): Promise<void> {
     const key = longFormKey(did, rkey);
     if (collection !== STANDARD_SITE_DOCUMENT && (await this.redis.get(key)) === STANDARD_SITE_DOCUMENT) return;
-    await this.redis.set(key, collection, 'EX', PUBLICATION_TTL_SECONDS);
+    // An older form stays noted for long: its author may move it to standard.site much later.
+    const ttl = collection === STANDARD_SITE_DOCUMENT ? STANDARD_SITE_NOTE_TTL_SECONDS : PUBLICATION_TTL_SECONDS;
+    await this.redis.set(key, collection, 'EX', ttl);
   }
 
   private key(uri: string): string {

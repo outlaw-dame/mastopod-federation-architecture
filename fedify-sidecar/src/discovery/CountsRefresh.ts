@@ -14,6 +14,7 @@ import type { BridgedCopyStore } from "../search/aliases/BridgedCopyStore.js";
 import { statusApi, type BridgedReactions, type ListGet } from "./BridgedReactions.js";
 import { isTombstone, verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import { type ApReader, httpsUrl, record, sameOrigin } from "./AccountConsent.js";
+import type { OldPostOriginals } from "./OldPostOriginals.js";
 import { originCollection, readOriginPost } from "./OriginCounts.js";
 
 export const MAX_COUNTS_ASKED = 50;
@@ -39,17 +40,15 @@ export interface PodCounts extends OriginEngagementCounts {
 export interface CountedPost { post: Record<string, unknown>; counts: PodCounts }
 
 /** One of our posts, as its Pod has it now. */
-export async function readPodCounts(ap: ApReader, uri: string): Promise<CountedPost | null> {
+export async function readPodCounts(ap: ApReader, uri: string, originals?: Pick<OldPostOriginals, "withOriginal">): Promise<CountedPost | null> {
   const found = await readOriginPost(ap, uri, { fresh: true });
   if (!found) return null;
   const { likes, shares, replies } = found.counts;
-  return {
-    post: found.post,
-    counts: {
-      likeCount: likes.total, repostCount: shares.total, replyCount: replies.total,
-      outsideLikeCount: likes.outside, outsideRepostCount: shares.outside, outsideReplyCount: replies.outside,
-    },
+  const counts: PodCounts = {
+    likeCount: likes.total, repostCount: shares.total, replyCount: replies.total,
+    outsideLikeCount: likes.outside, outsideRepostCount: shares.outside, outsideReplyCount: replies.outside,
   };
+  return { post: found.post, counts: originals ? await originals.withOriginal(found.post, counts) : counts };
 }
 
 /** Any other post: only what its server says, since one that gives no number may still have likes. Null when it says nothing. */
@@ -119,6 +118,8 @@ export class CountsRefresh {
   constructor(private readonly deps: {
     /** For posts on our own Pods, and for everyone else's: blocked servers are refused by both. */
     ownAp: ApReader;
+    /** For posts on our own Pods that were brought along from another server. */
+    originals?: Pick<OldPostOriginals, "withOriginal">;
     ap: ApReader;
     redis: CountsRefreshRedis;
     isOurs: (uri: string) => boolean;
@@ -188,7 +189,7 @@ export class CountsRefresh {
     try {
       const key = `discovery:counts-read:v1:${createHash("sha256").update(uri).digest("base64url")}`;
       if ((await this.deps.redis.set(key, "1", "EX", CLAIM_SECONDS, "NX")) !== "OK") return false;
-      const found = await (this.deps.isOurs(uri) ? readPodCounts(this.deps.ownAp, uri) : this.readOther(uri));
+      const found = await (this.deps.isOurs(uri) ? readPodCounts(this.deps.ownAp, uri, this.deps.originals) : this.readOther(uri));
       return found ? await this.deps.pass(found.post, found.counts) : false;
     } catch (error) {
       this.deps.logger?.warn("post counts: could not be read", { error: error instanceof Error ? error.message : String(error) });

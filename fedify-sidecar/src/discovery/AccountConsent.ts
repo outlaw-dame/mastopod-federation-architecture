@@ -14,6 +14,7 @@
  * Every answer, yes or no, is kept for a day, so a busy interest does not
  * fetch the same profile again and a change of mind is seen within a day.
  */
+import { accountAddress } from "./AccountAddress.js";
 import { createHash } from "node:crypto";
 import { extractAtprotoTagsFromFacets, extractAtprotoTagsFromRecordTags, extractHashtagsFromActivityPubTags } from "../utils/hashtags.js";
 import {
@@ -220,15 +221,13 @@ export class AccountConsentChecker {
     const pinned = await this.pinnedCheck(id, actor["featured"]);
     if (pinned !== "clear") return { ok: false, reason: pinned };
 
-    const host = new URL(id).host;
-    const username = typeof actor["preferredUsername"] === "string" ? actor["preferredUsername"].trim() : "";
     return {
       ok: true,
       account: {
         protocol: "ap",
         actorUri: id,
         did: null,
-        handle: username ? `@${username}@${host}` : null,
+        handle: await accountAddress(actor, id, this.deps.ap),
         displayName: plainText(actor["name"], 200),
         avatarUrl: httpsUrl(asArray(actor["icon"])[0]),
         summary: plainText(actor["summary"]),

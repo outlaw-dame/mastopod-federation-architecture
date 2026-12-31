@@ -48,10 +48,10 @@ import type {
   ConversationBackfillSink,
   VerifiedOriginPost,
 } from "../federation/conversation-backfill/ConversationBackfillService.js";
-import { verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
+import { DEFAULT_CONVERSATION_BACKFILL_LIMITS, verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import type { PodCounts } from "../discovery/CountsRefresh.js";
 import { extractQuoteUri, readOriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
-import type { ConversationRecheck } from "../federation/conversation-backfill/ConversationRecheck.js";
+import { recheckCooldown, type ConversationRecheck } from "../federation/conversation-backfill/ConversationRecheck.js";
 import type { OriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { OriginReconciliationService } from "../federation/origin-reconciliation/OriginReconciliationService.js";
 import type { MRFAdminStore } from "../admin/mrf/store.js";
@@ -781,7 +781,11 @@ export class InboundWorker {
         const result = await backfill.trigger({ postId, includeNewThreads: true }, this.conversationBackfillSink(`recheck:${postId}`));
         // A reply in a conversation that starts here, whose first pass had to wait, gets its later look as well.
         if (result?.threadKey && result.threadKey !== postId && backfill.isLocal(result.threadKey)) void recheck.schedule("ap", postId);
-        return result;
+        // Cooldown is a deferral rather than successful completion. Retry
+        // transient incomplete passes under the existing bounded recheck
+        // policy, but do not repeatedly restart budget-truncated page chains.
+        if (result?.skippedCooldown) return recheckCooldown(result.cooldownRetrySeconds ?? DEFAULT_CONVERSATION_BACKFILL_LIMITS.threadCooldownSeconds);
+        return result?.incomplete && !result.truncated ? null : result;
       });
     }
   }
@@ -1269,6 +1273,14 @@ export class InboundWorker {
     this.activeJobs++;
 
     try {
+      // The managed receiver is not qualified/connected. Even a well-shaped
+      // candidate is not ordinary preverified forwarding authority; quarantine
+      // it via the incumbent DLQ until the explicit managed receiver exists.
+      if(Object.hasOwn(envelope,"managedOriginal")){
+        await this.queue.moveToDlq("inbound",envelope,"Managed original receiver not enabled");
+        await this.queue.ack("inbound",messageId);
+        return;
+      }
       // Step 0: Honour delayed retry — re-enqueue and ack if not yet due.
       if (envelope.notBeforeMs > 0 && Date.now() < envelope.notBeforeMs) {
         await this.queue.enqueueInbound(envelope);
@@ -2610,6 +2622,7 @@ export class InboundWorker {
     const recheck = this.config.conversationRecheck;
     const id = input.postId ?? (input.deliveredPost!["id"] as string);
     service.trigger({ ...input, onBusy: () => void recheck?.scheduleSoon("ap", id) }, this.conversationBackfillSink(envelopeId)).then((result) => {
+      if (result?.incomplete && !result.truncated && !result.skippedCooldown) void recheck?.scheduleSoon("ap", id);
       // In a conversation that starts here, what others answer to this reply isn't delivered to us either.
       if (result?.threadKey && input!.deliveredPost && service.isLocal(result.threadKey)) void recheck?.schedule("ap", id);
     }).catch((err: unknown) => {
@@ -2680,7 +2693,9 @@ export class InboundWorker {
     if (url.protocol !== "https:" || postId.length > 3072 || url.username || url.password) return "invalid";
     url.hash = "";
     const id = url.href;
-    service.trigger({ postId: id, includeNewThreads: true, onBusy: () => void this.config.conversationRecheck?.scheduleSoon("ap", id) }, this.conversationBackfillSink(`open:${id}`)).catch((err: unknown) => {
+    service.trigger({ postId: id, includeNewThreads: true, onBusy: () => void this.config.conversationRecheck?.scheduleSoon("ap", id) }, this.conversationBackfillSink(`open:${id}`)).then((result) => {
+      if (result?.incomplete && !result.truncated && !result.skippedCooldown) void this.config.conversationRecheck?.scheduleSoon("ap", id);
+    }).catch((err: unknown) => {
       logger.warn("[conversation-backfill] thread refresh error (swallowed)", {
         postId: id,
         error: err instanceof Error ? err.message : String(err),

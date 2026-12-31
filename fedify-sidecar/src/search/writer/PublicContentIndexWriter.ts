@@ -18,6 +18,7 @@ import {
 import { PublicContentDocument } from '../models/PublicContentDocument.js';
 import { SearchDocAliasCache } from './SearchDocAliasCache.js';
 import { SearchDedupService } from '../aliases/SearchDedupService.js';
+import { SearchDocIdStrategy } from '../identity/SearchDocIdStrategy.js';
 import {
   detectBridgedCopy,
   originalDocIdOf,
@@ -542,8 +543,8 @@ export class PublicContentIndexWriter {
 
   /**
    * Remove the stand-in an untraced copy left under its own id, once the copy
-   * is traced to its original. The copy's alias still pointing at its own id is
-   * what marks it, so a traced copy costs one alias read and no extra search
+   * is traced to its original. A traced copy's alias points at the original, so
+   * it costs one alias read; only a copy with no such alias yet costs a search
    * request.
    */
   private async dropUntracedStandIn(
@@ -554,7 +555,7 @@ export class PublicContentIndexWriter {
     if (ownId === targetDocId) return;
     const aliased =
       copy.protocol === 'ap' ? await this.aliasCache.getByApUri(copy.uri) : await this.aliasCache.getByAtUri(copy.uri);
-    if (aliased !== ownId) return;
+    if (aliased && aliased !== ownId) return;
     const stray = await this.osClient.get(ownId);
     if (stray?.bridge?.standIn && (stray.bridge.copies ?? []).every((entry) => entry.uri === copy.uri)) {
       await this.osClient.delete(ownId);
@@ -655,8 +656,15 @@ export class PublicContentIndexWriter {
 
   private async publishAliases(event: SearchPublicUpsertV1, targetDocId: string): Promise<void> {
     if (event.canonicalContentId) await this.aliasCache.setCanonicalId(event.canonicalContentId, targetDocId);
-    if (event.ap?.objectUri) await this.aliasCache.setApUri(event.ap.objectUri, targetDocId);
-    if (event.at?.uri) await this.aliasCache.setAtUri(event.at.uri, targetDocId);
+    // A document filed under its own address needs no alias: that id is what a lookup falls back to. Nearly every post
+    // in search is one of these, and an entry for each, kept for good, filled Redis.
+    const { ap, at } = event;
+    if (ap?.objectUri && targetDocId !== SearchDocIdStrategy.forRemoteAp(ap.objectUri)) {
+      await this.aliasCache.setApUri(ap.objectUri, targetDocId);
+    }
+    if (at?.uri && targetDocId !== SearchDocIdStrategy.forRemoteAt(at.uri)) {
+      await this.aliasCache.setAtUri(at.uri, targetDocId);
+    }
   }
 
   private async resolveDeleteStableDocId(stableDocId: string): Promise<string> {

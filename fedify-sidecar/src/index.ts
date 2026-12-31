@@ -101,12 +101,11 @@ import { isExcludedFromDiscovery, isFederationSuspended } from "./federation-blo
 import { inboundSignerHost } from "./federation-blocks/signer-host.js";
 import { HttpAtSyncRebuilder } from "./at-adapter/ingress/HttpAtSyncRebuilder.js";
 import { registerStarterPackAtSyncRoute } from "./at-adapter/starterpacks/routes.js";
-import {
+import { blueskyShortLink,
   RemoteStarterPackReader,
   noteListLeft,
   type RemoteStarterPackReaderCache,
-  type RemoteStarterPackReaderDeps,
-} from "./starter-packs/RemoteStarterPackReader.js";
+  type RemoteStarterPackReaderDeps } from "./starter-packs/RemoteStarterPackReader.js";
 import { OriginalAccounts } from "./starter-packs/OriginalAccounts.js";
 import { registerRemoteStarterPackRoute } from "./starter-packs/routes.js";
 import { StarterPackAtSync } from "./at-adapter/starterpacks/StarterPackAtSync.js";
@@ -127,6 +126,7 @@ import { AtChatProxy, createAppViewProxy, readAppViewAs, sendFeedInteractionsAs 
 import { AtNotificationXrpc, HttpAtPodNotificationClient } from "./at-adapter/notifications/AtNotificationXrpc.js";
 import { AtViewerMutes } from "./at-adapter/blocks/AtViewerMutes.js";
 import { registerAtPostMediaRoute } from "./at-adapter/xrpc/AtPostMediaRoute.js";
+import { registerAtMoveInRoutes } from "./at-adapter/xrpc/AtMoveInRoutes.js";
 import { registerAtChatInternalRoute } from "./at-adapter/xrpc/AtChatInternalRoute.js";
 import { registerAtAdminSubjectStatusRoutes } from "./at-adapter/xrpc/AtAdminSubjectStatusRoutes.js";
 import { registerOAuthRoutes } from "./at-adapter/oauth/OAuthFastifyBridge.js";
@@ -267,6 +267,7 @@ import { OwnLinks } from "./discovery/OwnLinks.js";
 import { BridgedReactions } from "./discovery/BridgedReactions.js";
 import { CountsRefresh } from "./discovery/CountsRefresh.js";
 import { OwnPosts } from "./discovery/OwnPosts.js";
+import { OldPostOriginals } from "./discovery/OldPostOriginals.js";
 import { ReactedPosts } from "./discovery/ReactedPosts.js";
 import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
 import { RelayTagCounts } from "./discovery/RelayTagCounts.js";
@@ -317,6 +318,7 @@ import { AtToApProjectionWorker } from "./protocol-bridge/workers/AtToApProjecti
 import { OwnActionPublisher } from "./protocol-bridge/runtime/OwnActionPublisher.js";
 import { RedisOwnActionStore } from "./protocol-bridge/runtime/OwnActionStore.js";
 import { OwnPostPublisher, type OwnPostPublisherDeps } from "./protocol-bridge/runtime/OwnPostPublisher.js";
+import { OldPostsPublisher } from "./protocol-bridge/runtime/OldPostsPublisher.js";
 import { RedisPostLinkStore } from "./protocol-bridge/runtime/PostLinkStore.js";
 import { SamePostsToMemory, samePostsEndpoint } from "./protocol-bridge/runtime/SamePostsToMemory.js";
 import { CanonicalIntentPublisher, CANONICAL_V1_TOPIC } from "./protocol-bridge/canonical/CanonicalIntentPublisher.js";
@@ -919,6 +921,7 @@ let atExternalFirehoseRuntime: AtIngressRuntime | null = null;
 /** Reads one ATProto post from its author's PDS (popular posts); set while the external intake runs. */
 let atPostReader: Pick<AtThreadBackfill, "readPost" | "passedOn" | "open"> | null = null;
 let protocolBridgeRuntime: ProtocolBridgeRuntime | null = null;
+let oldPostsPublisher: OldPostsPublisher | null = null;
 let mediaAssetSyncConsumer: MediaAssetSyncConsumer | null = null;
 let searchIndexerRedis: Redis | null = null;
 let mrfAdminRedisClient: Redis | null = null;
@@ -2908,12 +2911,20 @@ async function main() {
         // Authors are screened where a post is shown or passed on.
         screenAuthors: false,
       });
+      const oldPostOriginals = new OldPostOriginals({
+        podUrl: process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000",
+        ap: createSidecarRemoteFetchService({
+          rateLimitPrefix: "old-post-originals", perDomainPerMinute: 60, maxBytes: 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
+        }),
+        statusGet: (url) => publicStatusList(url),
+      });
       if (reactedPosts) {
         ownPosts = new OwnPosts({
           // An allowance of its own: a flood of likes can't use up what popular posts are read with.
           ap: createSidecarRemoteFetchService({
             rateLimitPrefix: "own-post-counts", perDomainPerMinute: 240, maxBytes: 4 * 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
           }),
+          originals: oldPostOriginals,
           redis: remoteFetchCacheRedis as any,
           isOurs,
           pass: async (post, counts, options) => (await inboundWorker?.passOwnPost(post, counts, options)) ?? false,
@@ -2959,6 +2970,7 @@ async function main() {
           rateLimitPrefix: "shown-counts", perDomainPerMinute: 60, maxBytes: 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
         }),
         redis: remoteFetchCacheRedis as any,
+        originals: oldPostOriginals,
         isOurs,
         statusGet: publicStatusList,
         bridged: { copies: bridgedCopies, reactions: bridgedReactions },
@@ -3218,6 +3230,7 @@ async function main() {
               appView: packAppView,
             } : {}),
             ...(packHandleResolver ? { resolveHandle: packHandleResolver } : {}),
+            shortLink: blueskyShortLink(process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)"),
             ...(originalAccounts ? { originals: originalAccounts.originals.bind(originalAccounts) } : {}),
             logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
           });
@@ -4346,7 +4359,7 @@ async function main() {
           const meta = await blobStore.getBlobMetadata(did, cid);
           const cdnUrl = meta && blobStore.publicUrl ? await blobStore.publicUrl(cid, meta.mimeType) : null;
           if (cdnUrl) return cdnUrl;
-          const origin = config.atOauthResourceServerOrigin;
+          const origin = binding.atprotoPdsEndpoint ?? config.atOauthResourceServerOrigin;
           if (!origin) return null;
           const url = new URL("/xrpc/com.atproto.sync.getBlob", origin);
           url.searchParams.set("did", did);
@@ -4979,6 +4992,25 @@ async function main() {
             : null;
           const localDids = identityRepo ? new IdentityBindingLocalAtDidDirectory(identityRepo) : null;
           const isLocalDid = localDids ? async (did: string) => (await localDids.localDidStatus(did)) !== null : undefined;
+          const ownActionPublisher = ownPublishing && config.enableOwnAtActionsToFediverse
+            ? new OwnActionPublisher({ ...ownPublishing, actions: ownActions })
+            : undefined;
+          // The posts an account that moves here brings along. OLD_POSTS_TO_FEDIVERSE=false turns it off.
+          if (ownPublishing && identityRepo && process.env["OLD_POSTS_TO_FEDIVERSE"] !== "false") {
+            const bindings = identityRepo;
+            oldPostsPublisher = new OldPostsPublisher({
+              redis: atRedis,
+              repo: podRepo,
+              publishing: ownPublishing,
+              ...(ownActionPublisher ? { profile: ownActionPublisher } : {}),
+              didOf: async (canonicalAccountId) =>
+                (await bindings.getByCanonicalAccountId(canonicalAccountId))?.atprotoDid ?? null,
+              logger: {
+                info: (message, meta) => logger.info(meta || {}, message),
+                warn: (message, meta) => logger.warn(meta || {}, message),
+              },
+            });
+          }
           protocolBridgeRuntime = new ProtocolBridgeRuntime({
             config: {
               brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
@@ -5031,9 +5063,7 @@ async function main() {
             atSubjectIndex: new RedisAtSubjectIndex(atRedis, { ...(isLocalDid ? { isLocalDid } : {}) }),
             ...(isLocalDid ? { isLocalDid } : {}),
             ownPosts: ownPublishing ? new OwnPostPublisher(ownPublishing) : undefined,
-            ownActions: ownPublishing && config.enableOwnAtActionsToFediverse
-              ? new OwnActionPublisher({ ...ownPublishing, actions: ownActions })
-              : undefined,
+            ownActions: ownActionPublisher,
             canonicalNotificationConsumer,
             // Off with ENABLE_CANONICAL_EVENT_LOG or ENABLE_CANONICAL_NOTIFICATIONS=false.
             canonicalPublisher: canonicalNotificationConsumer ? canonicalPublisher : undefined,
@@ -5195,6 +5225,17 @@ async function main() {
           token: process.env['ACTIVITYPODS_TOKEN'] ?? '',
           uploads: blobUploadService,
           getIdentity: async (canonicalAccountId) => identityRepo ? identityRepo.getByCanonicalAccountId(canonicalAccountId) : null,
+          logger: { error: (meta, message) => logger.error(meta, message) },
+        });
+
+        // The pictures, videos and preferences of an account that moves here from another server, sent by its Pod.
+        registerAtMoveInRoutes(app, {
+          token: process.env['ACTIVITYPODS_TOKEN'] ?? '',
+          blobs: blobLifecycle,
+          preferences: atPreferencesService,
+          repoStatus: (did) => podRepo.getRepoStatus(did),
+          maxBlobBytes: AT_BLOB_MAX_BYTES,
+          addOldPosts: async (canonicalAccountId, options) => oldPostsPublisher?.add(canonicalAccountId, options),
           logger: { error: (meta, message) => logger.error(meta, message) },
         });
 
@@ -5934,6 +5975,7 @@ async function main() {
 
             if (protocolBridgeRuntime) {
               await protocolBridgeRuntime.start();
+              oldPostsPublisher?.start();
 
               logger.info("Protocol bridge runtime enabled", {
                 enableApToAt: config.enableProtocolBridgeApToAt,
@@ -6204,6 +6246,7 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
       logger.info("External AT firehose runtime stopped");
     }
 
+    await oldPostsPublisher?.stop();
     if (protocolBridgeRuntime) {
       await protocolBridgeRuntime.stop();
       protocolBridgeRuntime = null;

@@ -12,6 +12,7 @@
  * opening a pack again costs nothing; a read that failed is not kept.
  */
 import { createHash } from "node:crypto";
+import { accountAddress } from "./AccountAddress.js";
 import {
   ACTOR_TYPES,
   DID_PATTERN,
@@ -160,14 +161,12 @@ export class AccountProfiles {
     }
     const types = asArray(actor["type"]).filter((t): t is string => typeof t === "string");
     if (!types.some((t) => ACTOR_TYPES.has(t))) return { ok: false, id, reason: "unreadable" };
-    const host = new URL(actorId).host;
-    const username = typeof actor["preferredUsername"] === "string" ? actor["preferredUsername"].trim().slice(0, 100) : "";
     return {
       ok: true,
       profile: {
         protocol: "ap",
         id,
-        handle: username ? `@${username}@${host}` : null,
+        handle: await accountAddress(actor, actorId, this.deps.ap),
         displayName: plainText(actor["name"], 200),
         avatarUrl: httpsUrl(asArray(actor["icon"])[0]),
         summary: plainText(actor["summary"], SUMMARY_MAX),

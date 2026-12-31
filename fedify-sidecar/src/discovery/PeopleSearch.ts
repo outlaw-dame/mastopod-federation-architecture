@@ -36,6 +36,7 @@ import {
 } from "./AccountConsent.js";
 import { onePerPerson } from "./CrossNetwork.js";
 import { screenRefuses, type AccountProfile, type AccountProfiles, type ProfileScreen } from "./AccountProfiles.js";
+import { selfLink } from "./AccountAddress.js";
 import { actorFromWebfinger, type PopularAccounts } from "./PopularAccounts.js";
 import type { ContentSearch } from "./SuggestionService.js";
 
@@ -467,6 +468,12 @@ export class PeopleSearch {
         accept: "application/jrd+json, application/json;q=0.5",
       });
       id = fetched.ok ? actorFromWebfinger(fetched.body, host) : null;
+      const elsewhere = fetched.ok && !id ? selfLink(fetched.body) : null;
+      if (elsewhere) {
+        // A domain of the person's own, with the account on another server: right when that account says so too.
+        const [answer] = await this.deps.profiles.read([elsewhere]);
+        return answer?.ok && answer.profile.handle?.toLowerCase() === `@${acct[1]}@${host}`.toLowerCase() ? answer.profile : null;
+      }
     } else if (DID_PATTERN.test(query)) {
       id = query;
     } else {

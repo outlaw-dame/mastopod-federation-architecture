@@ -202,7 +202,7 @@ export interface ConversationBackfillTrigger {
   rateSource?: string;
   /** Leaves one pass free for replies: skipped when only one slot is left (quoted posts). */
   lowPriority?: boolean;
-  /** Called when no pass could start now (all taken, or the server is over its share), so it can be tried later. */
+  /** Called when no pass could start now (busy, over source share, or transient seed failure), so it can be tried later. */
   onBusy?: () => void;
 }
 
@@ -215,6 +215,10 @@ export interface ConversationBackfillResult {
   truncated: boolean;
   /** A transient fetch or publication failed; not a completeness guarantee. */
   incomplete: boolean;
+  /** This attempt could not acquire the existing per-thread cooldown claim. */
+  skippedCooldown: boolean;
+  /** On a cooldown skip, wait at least this long before spending another queued attempt. */
+  cooldownRetrySeconds?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -491,6 +495,7 @@ export class ConversationBackfillService {
         const fetched = await this.fetchPost(input.postId, "seed", pass, sink, null);
         if (fetched.kind === "none") {
           this.emit({ kind: "pass", outcome: pass.truncated ? "truncated" : pass.unresolvedPost ? "incomplete" : "no-thread" });
+          if (pass.unresolvedPost && !pass.truncated) input.onBusy?.();
           return null;
         }
         seed = { id: input.postId, ...(fetched.kind === "post" ? pointersOf(fetched.post.object) : fetched.known ?? {}) };
@@ -543,7 +548,7 @@ export class ConversationBackfillService {
     const cooldownKey = root.local ? branch.id : threadKey;
     if (!(await this.deps.claims.claimThread(cooldownKey, this.limits.threadCooldownSeconds))) {
       this.emit({ kind: "pass", outcome: "skipped-cooldown" });
-      return this.result(pass, threadKey);
+      return this.result(pass, threadKey, true);
     }
 
     // The first post again, fresh, for its counts and its collections
@@ -851,7 +856,7 @@ export class ConversationBackfillService {
     return false;
   }
 
-  private result(pass: Pass, threadKey: string | null): ConversationBackfillResult {
+  private result(pass: Pass, threadKey: string | null, skippedCooldown = false): ConversationBackfillResult {
     return {
       threadKey,
       published: pass.published,
@@ -860,6 +865,8 @@ export class ConversationBackfillService {
       routes: pass.routes,
       truncated: pass.truncated,
       incomplete: pass.incomplete || pass.unresolvedPost,
+      skippedCooldown,
+      ...(skippedCooldown ? { cooldownRetrySeconds: this.limits.threadCooldownSeconds } : {}),
     };
   }
 
