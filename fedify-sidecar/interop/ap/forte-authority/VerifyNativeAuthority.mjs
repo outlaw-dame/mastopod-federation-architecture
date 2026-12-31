@@ -67,7 +67,14 @@ async function exactDns() {
 async function exactFetch(url) {
   await exactDns();
   assert.ok(url.startsWith(ORIGIN+'/'));const res=await fetch(url,{redirect:'error',cache:'no-store',headers:{Accept:'application/activity+json','Cache-Control':'no-cache'},signal:AbortSignal.timeout(15000)});
-  assert.equal(res.url,url);assert.equal(res.status,200);assert.match(res.headers.get('content-type')??'',/application\/(activity\+json|ld\+json)/i);
+  assert.equal(res.url,url);
+  const contentType=res.headers.get('content-type')??'';
+  const mediaType=contentType.split(';',1)[0].trim().toLowerCase();
+  const category=['application/activity+json','application/ld+json','application/json','text/html','text/plain'].includes(mediaType)?mediaType:mediaType===''?'missing':'other';
+  if(res.status!==200||!/application\/(activity\+json|ld\+json)/i.test(contentType)){
+    console.error(`native authority HTTP diagnostic phase=${phase} status=${res.status} contentType=${category}`);
+  }
+  assert.equal(res.status,200);assert.match(contentType,/application\/(activity\+json|ld\+json)/i);
   const reader=res.body.getReader();let count=0;const chunks=[];try {while(true){const {value,done}=await reader.read();if(done)break;count+=value.length;assert.ok(count<=256*1024);chunks.push(value);}}finally{await reader.cancel().catch(()=>{});}
   return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));
 }
