@@ -198,6 +198,10 @@ npm exec -- vitest run \
   src/admin/moderation/label-projection-worker.test.ts \
   src/delivery/tests/Stream1LocalObservationAuthority.test.ts \
   src/protocol-bridge/tests/BridgedTargets.test.ts \
+  src/protocol-bridge/tests/OwnPostPublisher.test.ts \
+  src/protocol-bridge/tests/OwnActionPublisher.test.ts \
+  src/protocol-bridge/tests/OldPostsPublisher.test.ts \
+  src/at-adapter/xrpc/tests/AtMoveInRoutes.test.ts \
   src/public-streams/tests/catalog.test.ts \
   src/public-streams/firehose/tests/firehose.test.ts
 
