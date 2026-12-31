@@ -1,0 +1,135 @@
+name: Disposable Memory withdrawal receipt across actual services
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/memory-withdrawal-receipt-proof.yml'
+      - 'fedify-sidecar/scripts/proof-memory-withdrawal-receipt.ts'
+      - 'proofs/memory-withdrawal/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  exact-pair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: localpassword
+          POSTGRES_DB: memory
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d memory"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PAPEL_WITHDRAWAL_PROOF: confirmed
+      DB_URL: postgres://postgres:localpassword@127.0.0.1:5432/memory
+      AP_BRIDGE_SECRET: ssssssssssssssssssssssssssssssssssssssssssssssss
+      JWT_SECRET: ci-withdrawal-receipt-fixture
+      REDPANDA_COMPRESSION: zstd
+      REDPANDA_ZSTD_LEVEL: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AmoreTechLllc/memory
+          ref: b632e775b35fa66790f07d3e9dd00112c45feead
+          path: proof-memory-checkout
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: fedify-sidecar/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install exact dependencies and migrate disposable Postgres 18
+        run: |
+          set -euo pipefail
+          test "$(git -C proof-memory-checkout rev-parse HEAD)" = b632e775b35fa66790f07d3e9dd00112c45feead
+          printf 'Sidecar checkout %s; Memory checkout %s\n' "$(git rev-parse HEAD)" "$(git -C proof-memory-checkout rev-parse HEAD)"
+          npm ci --prefix fedify-sidecar
+          bun install --cwd proof-memory-checkout/api --frozen-lockfile
+          bun --cwd proof-memory-checkout/api drizzle:migrate
+          psql "$DB_URL" -v ON_ERROR_STOP=1 -c 'select version();'
+      - name: Reuse existing Memory test for exact retained receipt semantics on PostgreSQL 18
+        working-directory: proof-memory-checkout/api
+        env:
+          MEMORY_REPOST_DB_TEST: 'true'
+        run: bun test src/services/apObjectResolution.integration.test.ts
+      - name: Start isolated RedPanda and real OpenSearch
+        run: |
+          set -euo pipefail
+          docker run -d --name receipt-proof-redpanda -p 127.0.0.1:19092:19092 \
+            --entrypoint /bin/sh \
+            docker.redpanda.com/redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd \
+            -ec 'rpk redpanda mode production; exec rpk redpanda start "$@"' sh \
+            --overprovisioned --smp 1 --memory 1G --reserve-memory 0M --node-id 0 --check=false \
+            --set redpanda.write_caching_default=disabled --set redpanda.auto_create_topics_enabled=false \
+            --set redpanda.default_topic_replications=1 \
+            --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092 \
+            --advertise-kafka-addr internal://127.0.0.1:9092,external://127.0.0.1:19092
+          docker run -d --name receipt-proof-opensearch -p 127.0.0.1:19200:9200 \
+            -e discovery.type=single-node -e DISABLE_SECURITY_PLUGIN=true \
+            -e 'OPENSEARCH_JAVA_OPTS=-Xms768m -Xmx768m' --memory=1536m --cpus=2 \
+            opensearchproject/opensearch:3.10.1
+          for i in $(seq 1 60); do
+            if timeout 5 docker exec receipt-proof-redpanda rpk cluster health --exit-when-healthy >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          timeout 5 docker exec receipt-proof-redpanda rpk cluster health --exit-when-healthy
+          for topic in stream1 stream2 firehose tombstones dlq; do
+            docker exec receipt-proof-redpanda rpk topic create "receipt-proof.$topic" --partitions 1 --config compression.type=producer
+          done
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:19200/_cluster/health | grep -qv '"status":"red"'; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Start actual Memory AP webhook on loopback, without background jobs
+        run: |
+          set -euo pipefail
+          cp proofs/memory-withdrawal/memory-fixture.ts proof-memory-checkout/api/scripts/withdrawal-receipt-proof-fixture.ts
+          bun --cwd proof-memory-checkout/api scripts/withdrawal-receipt-proof-fixture.ts > /tmp/withdrawal-memory.log 2>&1 &
+          echo $! > /tmp/withdrawal-memory.pid
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:18794/proof/state >/dev/null; then exit 0; fi
+            sleep 1
+          done
+          cat /tmp/withdrawal-memory.log
+          exit 1
+      - name: Run actual sidecar and broker/search recovery against exact Memory route
+        working-directory: fedify-sidecar
+        run: |
+          set -euo pipefail
+          mkdir -p ../measurements/withdrawal-receipt
+          timeout 180s npm exec -- tsx scripts/proof-memory-withdrawal-receipt.ts | tee ../measurements/withdrawal-receipt/proof.json
+      - name: Preserve disposable proof logs
+        if: always()
+        run: |
+          mkdir -p measurements/withdrawal-receipt
+          cp /tmp/withdrawal-memory.log measurements/withdrawal-receipt/memory.log || true
+          docker logs receipt-proof-redpanda > measurements/withdrawal-receipt/redpanda.log 2>&1 || true
+          docker logs receipt-proof-opensearch > measurements/withdrawal-receipt/opensearch.log 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exact-withdrawal-receipt-proof
+          path: measurements/withdrawal-receipt/
+      - name: Cleanup isolated resources
+        if: always()
+        run: |
+          if test -f /tmp/withdrawal-memory.pid; then kill "$(cat /tmp/withdrawal-memory.pid)" || true; fi
+          docker rm -f receipt-proof-redpanda receipt-proof-opensearch || true
