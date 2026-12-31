@@ -14,7 +14,7 @@ const { access_token: token } = await post("/oauth/token", {
   grant_type: "password", client_id: app.client_id, client_secret: app.client_secret, redirect_uri: redirect,
   scope: "read write", username, password: readFileSync(passwordFile, "utf8"),
 });
-const real = await (await fetch(actor, { headers: { accept: "application/activity+json" } })).json();
+const real = await (await fetch(actor, { headers: { accept: 'application/ld+json; profile="https://www.w3.org/ns/activitystreams"' } })).json();
 console.log("ACTOR", JSON.stringify(real));
 
 const variants = {};
