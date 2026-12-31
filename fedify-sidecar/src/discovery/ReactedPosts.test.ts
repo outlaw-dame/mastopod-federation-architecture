@@ -56,6 +56,16 @@ describe("a post's counts from its own server", () => {
     expect(ap.fetch).toHaveBeenCalledTimes(1);
   });
 
+  it("does not accept a redirected collection served from a different origin or an unrelated id", async () => {
+    const likes = POST + "/likes";
+    const read = async (body: unknown, finalUrl: string) => readOriginCounts({ fetch: async ({ url }) =>
+      url === POST ? { ok: true, body: { id: POST, likes }, finalUrl: POST } : { ok: true, body, finalUrl } }, POST);
+    expect(await read({ totalItems: 10 }, "https://elsewhere.example/likes")).toBeNull();
+    expect(await read({ id: POST + "/other", totalItems: 10 }, likes)).toBeNull();
+    expect((await read({ totalItems: 10 }, likes))?.likes.total).toBe(10);
+    expect((await read({ id: likes + "/canonical", totalItems: 10 }, likes + "/canonical"))?.likes.total).toBe(10);
+  });
+
   it("gives nothing rather than too little when a part can't be read, and follows no address elsewhere", async () => {
     const post = { id: POST, likes: `${POST}/likes` };
     expect(await readOriginCounts(server({ [POST]: post }, [`${POST}/likes`]), POST)).toBeNull();
