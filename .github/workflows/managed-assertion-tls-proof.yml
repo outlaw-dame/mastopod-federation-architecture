@@ -12,6 +12,7 @@ on:
       - 'fedify-sidecar/src/delivery/inbound-worker.ts'
       - 'fedify-sidecar/src/delivery/tests/ManagedOriginalWitnessAofProof.ts'
       - 'fedify-sidecar/src/delivery/tests/ManagedOutboxAdmissionAofProof.ts'
+      - 'fedify-sidecar/src/delivery/tests/ManagedOutboxLifecycleAofProof.ts'
       - 'fedify-sidecar/src/queue/**'
       - 'fedify-sidecar/src/security/activitypub-egress-policy.ts'
       - 'fedify-sidecar/package-lock.json'
@@ -146,6 +147,46 @@ jobs:
           docker rm -f managed-outbox-admission-valkey
           start
           node --import tsx src/delivery/tests/ManagedOutboxAdmissionAofProof.ts verify
+      - name: Actual inactive managed outbox lane, delayed lifecycle and withheld receipt replacements
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: development
+          APDM_COMPLETION_MARKER_V2_CUTOVER: fresh
+          MANAGED_OUTBOX_ADMISSION_DISPOSABLE: confirmed
+          MANAGED_ADMISSION_REDIS_URL: redis://:disposable-managed-lifecycle@127.0.0.1:30505
+          MANAGED_ADMISSION_EVIDENCE: ${{ runner.temp }}/managed-outbox-lifecycle.json
+        run: |
+          set -euo pipefail
+          docker volume create managed-outbox-lifecycle-aof
+          cleanup() {
+            docker rm -f managed-outbox-lifecycle-valkey >/dev/null 2>&1 || true
+            docker volume rm managed-outbox-lifecycle-aof >/dev/null 2>&1 || true
+            rm -f "$MANAGED_ADMISSION_EVIDENCE"
+          }
+          trap cleanup EXIT
+          start() {
+            docker run -d --name managed-outbox-lifecycle-valkey --publish 127.0.0.1:30505:6379 \
+              --mount source=managed-outbox-lifecycle-aof,target=/data \
+              valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+              valkey-server --bind 0.0.0.0 --requirepass disposable-managed-lifecycle --appendonly yes --appendfsync always --save '' --dir /data
+            for attempt in {1..30}; do
+              if docker exec -e VALKEYCLI_AUTH=disposable-managed-lifecycle managed-outbox-lifecycle-valkey valkey-cli ping | grep -qx PONG; then
+                docker exec managed-outbox-lifecycle-valkey valkey-server --version | grep -F 'v=9.1.5'; return 0
+              fi
+              sleep 1
+            done
+            return 1
+          }
+          replace() {
+            docker rm -f managed-outbox-lifecycle-valkey
+            start
+          }
+          start
+          node --import tsx src/delivery/tests/ManagedOutboxLifecycleAofProof.ts prepare
+          replace
+          node --import tsx src/delivery/tests/ManagedOutboxLifecycleAofProof.ts promote
+          replace
+          node --import tsx src/delivery/tests/ManagedOutboxLifecycleAofProof.ts completed
       - name: Remove isolated key material
         if: always()
         run: |

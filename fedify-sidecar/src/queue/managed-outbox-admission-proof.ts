@@ -54,55 +54,222 @@ export function deriveDisposableManagedOutboxBinding(intent:OutboxIntent,source:
   return {bindingDigest,rawSha,expiresAt:Math.floor(published/1000)+RECEIPT_RETENTION};
 }
 
-const ADMIT=String.raw`
-local state, stream=KEYS[1], KEYS[2]
-local digest, rawSha, published=ARGV[1],ARGV[2],ARGV[3]
+// Admission keeps the original receipt ID separate from the current ready
+// pointer. The same existing delayed hash/ZSET own parked payloads; completion
+// requires separate digest-bound evidence, never generic completedAt.
+const LOCATION=String.raw`
+local function location(state,stream,schedule,payloadKey,id,digest,rawSha,published)
+  if redis.call('HEXISTS',state,'ordinaryLaneClaim')==1 then return nil end
+  local current=redis.call('HMGET',state,'managedBindingDigest','managedRawSha','managedSourcePublished','managedAdmissionId','managedPhase','managedMessageId')
+  if current[1]~=digest or current[2]~=rawSha or current[3]~=published or not current[4] then return nil end
+  if current[5]=='ready' and current[6] and #redis.call('XRANGE',stream,current[6],current[6],'COUNT',1)==1 then
+    return {current[4],'ready',current[6]}
+  elseif current[5]=='parked' then
+    local delayed=redis.call('HMGET',state,'managedDelayedSha','managedNotBefore')
+    if not delayed[1] or not delayed[2] or redis.call('ZSCORE',schedule,id)~=delayed[2] then return nil end
+    local payload=redis.call('HGET',payloadKey,id)
+    if not payload then return nil end
+    return {current[4],'parked',payload,delayed[1]}
+  elseif current[5]=='completed' and redis.call('HGET',state,'managedCompletedDigest')==digest and
+    redis.call('HGET',state,'managedCompletionKind')=='withheld-terms' and redis.call('HGET',state,'completedAt') then
+    return {current[4],'completed','withheld-terms'}
+  end
+  return nil
+end
+`;
+const ADMIT=LOCATION+String.raw`
+local state, stream, schedule, payloadKey=KEYS[1],KEYS[2],KEYS[3],KEYS[4]
+local digest, rawSha, published, intentId=ARGV[1],ARGV[2],ARGV[3],ARGV[4]
 if redis.call('EXISTS',state)==1 then
-  local current=redis.call('HMGET',state,'managedBindingDigest','managedRawSha','managedSourcePublished','managedMessageId')
-  if current[1]~=digest or current[2]~=rawSha or current[3]~=published or not current[4] then
-    return redis.error_reply('MANAGED_OUTBOX_ADMISSION_CONFLICT')
-  end
-  if #redis.call('XRANGE',stream,current[4],current[4],'COUNT',1)~=1 then
-    return redis.error_reply('MANAGED_OUTBOX_ADMISSION_UNPROVEN')
-  end
-  return current[4]
+  if redis.call('HGET',state,'managedBindingDigest')~=digest or redis.call('HGET',state,'managedRawSha')~=rawSha or
+    redis.call('HGET',state,'managedSourcePublished')~=published then return redis.error_reply('MANAGED_OUTBOX_ADMISSION_CONFLICT') end
+  local current=location(state,stream,schedule,payloadKey,intentId,digest,rawSha,published)
+  if not current then return redis.error_reply('MANAGED_OUTBOX_ADMISSION_UNPROVEN') end
+  return current[1]
 end
-if redis.call('XLEN',stream)>=tonumber(ARGV[4]) then
-  return redis.error_reply('${REDIS_STREAM_AT_CAPACITY}')
+if redis.call('HEXISTS',payloadKey,intentId)==1 or redis.call('ZSCORE',schedule,intentId) then
+  return redis.error_reply('MANAGED_OUTBOX_ADMISSION_CONFLICT')
 end
-local count=tonumber(ARGV[6])
-if not count or count<1 or count>64 or #ARGV~=6+2*count then
-  return redis.error_reply('MANAGED_OUTBOX_ADMISSION_INVALID')
-end
+if redis.call('XLEN',stream)>=tonumber(ARGV[5]) then return redis.error_reply('${REDIS_STREAM_AT_CAPACITY}') end
+local count=tonumber(ARGV[7])
+if not count or count<1 or count>64 or #ARGV~=7+2*count then return redis.error_reply('MANAGED_OUTBOX_ADMISSION_INVALID') end
 local fields={stream,'*'}
-for i=7,#ARGV do fields[#fields+1]=ARGV[i] end
+for i=8,#ARGV do fields[#fields+1]=ARGV[i] end
 local id=redis.call('XADD',unpack(fields))
-redis.call('HSET',state,'managedBindingDigest',digest,'managedRawSha',rawSha,'managedSourcePublished',published,'managedMessageId',id)
-redis.call('EXPIREAT',state,ARGV[5])
+redis.call('HSET',state,'managedBindingDigest',digest,'managedRawSha',rawSha,'managedSourcePublished',published,
+  'managedMessageId',id,'managedAdmissionId',id,'managedPhase','ready')
+redis.call('EXPIREAT',state,ARGV[6])
 return id
 `;
-const READ=String.raw`
-local current=redis.call('HMGET',KEYS[1],'managedBindingDigest','managedRawSha','managedSourcePublished','managedMessageId')
-if current[1]~=ARGV[1] or current[2]~=ARGV[2] or current[3]~=ARGV[3] or not current[4] then return false end
-if #redis.call('XRANGE',KEYS[2],current[4],current[4],'COUNT',1)~=1 then return false end
-return current[4]
+const READ=LOCATION+String.raw`
+return location(KEYS[1],KEYS[2],KEYS[3],KEYS[4],ARGV[4],ARGV[1],ARGV[2],ARGV[3]) or false
 `;
 
-export async function qualifyDisposableManagedAdmission(redis:StreamEvalClient,stateKey:string,streamKey:string,
-  intent:OutboxIntent,source:DisposableManagedSourceBinding,serialized:Record<string,string>,capacity:number,readOnly=false):Promise<DisposableManagedAdmissionReceipt|null>{
+export type DisposableManagedLocation =
+  {receipt:DisposableManagedAdmissionReceipt;phase:"ready";messageId:string}|
+  {receipt:DisposableManagedAdmissionReceipt;phase:"parked";intent:OutboxIntent;payload:string;payloadSha:string}|
+  {receipt:DisposableManagedAdmissionReceipt;phase:"completed";kind:"withheld-terms"};
+
+function guard(stateKey:string,intentId:string){
   if(process.env["NODE_ENV"]!=="development"||process.env["MANAGED_OUTBOX_ADMISSION_DISPOSABLE"]!=="confirmed"||
-    !Number.isSafeInteger(capacity)||capacity<1||stateKey!==`ap:outbox-intent:state:${intent.intentId}`)throw new Error("Disposable managed proof only");
+    stateKey!==`ap:outbox-intent:state:${intentId}`)throw new Error("Disposable managed proof only");
+}
+const storageKeys=(state:string,stream:string)=>[state,stream,stream+":delayed:v1",stream+":delayed-payload:v1"];
+const sourceArgs=(intent:OutboxIntent,source:DisposableManagedSourceBinding)=>{
   const {bindingDigest,rawSha,expiresAt}=deriveDisposableManagedOutboxBinding(intent,source);
-  const keys=[stateKey,streamKey],args=[bindingDigest,rawSha,source.sourcePublished];
+  return {args:[bindingDigest,rawSha,source.sourcePublished,intent.intentId],bindingDigest,rawSha,expiresAt};
+};
+const hash=(value:string)=>createHash("sha256").update(value).digest("hex");
+
+export async function readDisposableManagedLocation(redis:StreamEvalClient,stateKey:string,streamKey:string,
+  intent:OutboxIntent,source:DisposableManagedSourceBinding):Promise<DisposableManagedLocation|null>{
+  guard(stateKey,intent.intentId);
+  const {args,bindingDigest,rawSha}=sourceArgs(intent,source);
+  const result=await redis.eval(READ,{keys:storageKeys(stateKey,streamKey),arguments:args});
+  if(!Array.isArray(result)||typeof result[0]!=="string")return null;
+  const receipt={intentId:intent.intentId,bindingDigest,rawSha,messageId:result[0],sourcePublished:source.sourcePublished};
+  if(result[1]==="ready"&&typeof result[2]==="string")return {receipt,phase:"ready",messageId:result[2]};
+  if(result[1]==="completed"&&result[2]==="withheld-terms")return {receipt,phase:"completed",kind:"withheld-terms"};
+  if(result[1]==="parked"&&typeof result[2]==="string"&&typeof result[3]==="string"){
+    const delayed=JSON.parse(result[2]) as OutboxIntent;
+    if(hash(result[2])!==result[3]||deriveDisposableManagedOutboxBinding(delayed,source).bindingDigest!==bindingDigest){
+      throw new Error("Managed delayed payload digest mismatch");
+    }
+    return {receipt,phase:"parked",intent:delayed,payload:result[2],payloadSha:result[3]};
+  }
+  return null;
+}
+export async function qualifyDisposableManagedAdmission(redis:StreamEvalClient,stateKey:string,streamKey:string,
+  intent:OutboxIntent,source:DisposableManagedSourceBinding,serialized:Record<string,string>,capacity:number,readOnly=false):Promise<DisposableManagedLocation|null>{
+  guard(stateKey,intent.intentId);
+  if(!Number.isSafeInteger(capacity)||capacity<1)throw new Error("Invalid fixture capacity");
+  const {args,expiresAt}=sourceArgs(intent,source);
   if(!readOnly){
     const fields=Object.entries(serialized);
     if(fields.some(([k,v])=>typeof k!=="string"||typeof v!=="string"))throw new Error("Invalid stream field");
-    const id=await redis.eval(ADMIT,{keys,arguments:[...args,String(capacity),String(expiresAt),String(fields.length),...fields.flat()]});
+    const id=await redis.eval(ADMIT,{keys:storageKeys(stateKey,streamKey),arguments:[...args,String(capacity),String(expiresAt),String(fields.length),...fields.flat()]});
     if(typeof id!=="string")throw new Error("Invalid managed admission receipt");
-    const observed=await redis.eval(READ,{keys,arguments:args});
-    if(observed!==id)throw new Error("Managed admission readback mismatch");
-    return {intentId:intent.intentId,bindingDigest,rawSha,messageId:id,sourcePublished:source.sourcePublished};
+    const observed=await readDisposableManagedLocation(redis,stateKey,streamKey,intent,source);
+    if(observed?.receipt.messageId!==id)throw new Error("Managed admission readback mismatch");
+    return observed;
   }
-  const id=await redis.eval(READ,{keys,arguments:args});
-  return typeof id==="string"?{intentId:intent.intentId,bindingDigest,rawSha,messageId:id,sourcePublished:source.sourcePublished}:null;
+  return readDisposableManagedLocation(redis,stateKey,streamKey,intent,source);
+}
+
+const ORDINARY=String.raw`
+if redis.call('HEXISTS',KEYS[1],'managedBindingDigest')==1 or redis.call('HEXISTS',KEYS[1],'managedPhase')==1 or
+   redis.call('HEXISTS',KEYS[1],'managedAdmissionId')==1 or redis.call('HEXISTS',KEYS[1],'managedCompletedDigest')==1 then return 0 end
+if redis.call('EXISTS',KEYS[1])==0 then
+  redis.call('HSET',KEYS[1],'ordinaryLaneClaim','1')
+  redis.call('EXPIREAT',KEYS[1],ARGV[1])
+end
+return 1
+`;
+/** Future common worker lane claim proof. Existing ordinary worker is unchanged. */
+export async function qualifyDisposableOrdinaryLane(redis:StreamEvalClient,stateKey:string,intent:OutboxIntent){
+  guard(stateKey,intent.intentId);
+  const now=Date.now(),meta=intent.meta as Record<string,unknown>|undefined;
+  if(meta&&Object.hasOwn(meta,"managedSourceBinding"))return false;
+  if(!INTENT.test(intent.intentId)||!Number.isSafeInteger(intent.createdAt)||intent.createdAt>now+1000||now-intent.createdAt>HORIZON)return false;
+  return await redis.eval(ORDINARY,{keys:[stateKey],arguments:[String(Math.floor(intent.createdAt/1000)+RECEIPT_RETENTION)]})===1;
+}
+
+const PARK=LOCATION+String.raw`
+local state,stream,schedule,payloadKey=KEYS[1],KEYS[2],KEYS[3],KEYS[4]
+local digest,rawSha,published,id=ARGV[1],ARGV[2],ARGV[3],ARGV[4]
+local current=location(state,stream,schedule,payloadKey,id,digest,rawSha,published)
+if not current then return false end
+if current[2]=='parked' then
+  return redis.call('HGET',state,'managedMessageId')==ARGV[6] and current[3]==ARGV[7] and current[4]==ARGV[8] and redis.call('ZSCORE',schedule,id)==ARGV[9] and 1 or 0
+end
+if current[2]~='ready' or current[3]~=ARGV[6] or redis.call('HEXISTS',payloadKey,id)==1 or redis.call('ZSCORE',schedule,id) then return false end
+local pending=redis.call('XPENDING',stream,ARGV[5],ARGV[6],ARGV[6],1)
+if #pending~=1 or pending[1][2]~=ARGV[10] then return false end
+redis.call('HSET',payloadKey,id,ARGV[7])
+redis.call('ZADD',schedule,ARGV[9],id)
+redis.call('HSET',state,'managedPhase','parked','managedDelayedSha',ARGV[8],'managedNotBefore',ARGV[9])
+redis.call('XACK',stream,ARGV[5],ARGV[6])
+redis.call('XDEL',stream,ARGV[6])
+return 1
+`;
+export async function qualifyDisposableManagedPark(redis:StreamEvalClient,state:string,stream:string,group:string,consumerId:string,messageId:string,
+  intent:OutboxIntent,replacement:OutboxIntent,source:DisposableManagedSourceBinding){
+  guard(state,intent.intentId);
+  const {args,bindingDigest}=sourceArgs(intent,source);
+  if(deriveDisposableManagedOutboxBinding(replacement,source).bindingDigest!==bindingDigest||
+    !Number.isSafeInteger(replacement.attempt)||replacement.attempt<intent.attempt||replacement.attempt>intent.attempt+1||
+    replacement.maxAttempts!==intent.maxAttempts||replacement.attempt>=replacement.maxAttempts||
+    !Number.isSafeInteger(replacement.notBeforeMs)||replacement.notBeforeMs<=Date.now()||
+    replacement.notBeforeMs>intent.createdAt+HORIZON)throw new Error("Managed delayed replacement mismatch");
+  const payload=JSON.stringify(replacement);
+  const ok=await redis.eval(PARK,{keys:storageKeys(state,stream),arguments:[...args,group,messageId,payload,hash(payload),String(replacement.notBeforeMs),consumerId]});
+  if(ok!==1)return null;
+  const readback=await readDisposableManagedLocation(redis,state,stream,intent,source);
+  return readback?.phase==="parked"&&readback.payload===payload?readback:null;
+}
+
+const PROMOTE=LOCATION+String.raw`
+local state,stream,schedule,payloadKey=KEYS[1],KEYS[2],KEYS[3],KEYS[4]
+local digest,rawSha,published,id=ARGV[1],ARGV[2],ARGV[3],ARGV[4]
+local current=location(state,stream,schedule,payloadKey,id,digest,rawSha,published)
+if not current then return false end
+if current[2]=='ready' then return current[3] end
+if current[2]~='parked' or current[3]~=ARGV[5] or current[4]~=ARGV[6] then return false end
+local score=tonumber(redis.call('ZSCORE',schedule,id))
+local now=redis.call('TIME')
+local millis=tonumber(now[1])*1000+math.floor(tonumber(now[2])/1000)
+if not score or score>millis then return false end
+if redis.call('XLEN',stream)>=tonumber(ARGV[7]) then return redis.error_reply('${REDIS_STREAM_AT_CAPACITY}') end
+local count=tonumber(ARGV[8])
+if not count or count<1 or count>64 or #ARGV~=8+2*count then return false end
+local fields={stream,'*'}
+for i=9,#ARGV do fields[#fields+1]=ARGV[i] end
+local message=redis.call('XADD',unpack(fields))
+redis.call('HSET',state,'managedPhase','ready','managedMessageId',message)
+redis.call('HDEL',state,'managedDelayedSha','managedNotBefore')
+redis.call('HDEL',payloadKey,id)
+redis.call('ZREM',schedule,id)
+return message
+`;
+export async function qualifyDisposableManagedPromote(redis:StreamEvalClient,state:string,stream:string,intent:OutboxIntent,
+  source:DisposableManagedSourceBinding,location:Extract<DisposableManagedLocation,{phase:"parked"}>,serialized:Record<string,string>,capacity:number){
+  guard(state,intent.intentId);
+  const {args}=sourceArgs(intent,source);
+  if(!Number.isSafeInteger(capacity)||capacity<1)throw new Error("Invalid fixture capacity");
+  const fields=Object.entries(serialized);
+  const result=await redis.eval(PROMOTE,{keys:storageKeys(state,stream),arguments:[...args,location.payload,location.payloadSha,
+    String(capacity),String(fields.length),...fields.flat()]});
+  if(typeof result!=="string")return null;
+  const readback=await readDisposableManagedLocation(redis,state,stream,intent,source);
+  return readback?.phase==="ready"&&readback.messageId===result?readback:null;
+}
+
+const WITHHOLD=LOCATION+String.raw`
+local state,stream,schedule,payloadKey=KEYS[1],KEYS[2],KEYS[3],KEYS[4]
+local digest,rawSha,published,id=ARGV[1],ARGV[2],ARGV[3],ARGV[4]
+local current=location(state,stream,schedule,payloadKey,id,digest,rawSha,published)
+if not current then return false end
+if current[2]=='completed' then return 1 end
+if current[2]~='ready' or current[3]~=ARGV[6] then return false end
+if redis.call('HEXISTS',state,'eventLogPublishedAt')==1 or redis.call('HEXISTS',state,'outboundEnqueuedAt')==1 or
+  redis.call('HEXISTS',state,'completedAt')==1 then return false end
+local pending=redis.call('XPENDING',stream,ARGV[5],ARGV[6],ARGV[6],1)
+if #pending~=1 or pending[1][2]~=ARGV[7] then return false end
+local now=redis.call('TIME')
+local millis=tonumber(now[1])*1000+math.floor(tonumber(now[2])/1000)
+redis.call('HSET',state,'managedPhase','completed','managedCompletedDigest',digest,'managedCompletionKind','withheld-terms','completedAt',string.format('%.0f',millis))
+redis.call('XACK',stream,ARGV[5],ARGV[6])
+redis.call('XDEL',stream,ARGV[6])
+return 1
+`;
+/** This proof only records actual local content-terms withholding; no
+ * publication, remote send or broker ACK may be claimed from this receipt. */
+export async function qualifyDisposableManagedWithhold(redis:StreamEvalClient,state:string,stream:string,group:string,consumerId:string,messageId:string,
+  intent:OutboxIntent,source:DisposableManagedSourceBinding){
+  guard(state,intent.intentId);
+  const {args}=sourceArgs(intent,source);
+  const ok=await redis.eval(WITHHOLD,{keys:storageKeys(state,stream),arguments:[...args,group,messageId,consumerId]});
+  if(ok!==1)return null;
+  const readback=await readDisposableManagedLocation(redis,state,stream,intent,source);
+  return readback?.phase==="completed"?readback:null;
 }
