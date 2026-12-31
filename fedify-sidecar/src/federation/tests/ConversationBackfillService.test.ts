@@ -290,6 +290,35 @@ describe("ConversationBackfillService", () => {
     expect(h.claims.frontiers.size).toBe(0);
   });
 
+
+  it("preserves legacy discovery for missing first-page identity without persisting a cursor or refetching it", async () => {
+    const actor="https://root.example/u/root",page=CONTEXT+"/1",child=ROOT+"/child";
+    const h=harness({[ROOT]:post(ROOT,actor,{context:CONTEXT}),
+      [CONTEXT]:{id:CONTEXT,type:"OrderedCollection",first:page},
+      [page]:{type:"OrderedCollectionPage",orderedItems:[child]},
+      [child]:post(child,actor,{inReplyTo:ROOT})});
+    const result=await h.service.trigger({postId:ROOT,includeNewThreads:true},h.sink);
+    expect(result).toMatchObject({truncated:false,incomplete:false});
+    expect(h.published.map(x=>x.id)).toEqual([ROOT,child]);
+    expect(h.requests.filter(x=>x===page)).toHaveLength(1);
+    expect(h.claims.frontiers.size).toBe(0);
+  });
+
+  it("legacy-falls back for a first page over 500 entries and retains the original item budget", async () => {
+    const actor="https://root.example/u/root",page=CONTEXT+"/1";
+    const ids=Array.from({length:501},(_,i)=>ROOT+"/child/"+i);
+    const served:Record<string,Served>={[ROOT]:post(ROOT,actor,{context:CONTEXT}),
+      [CONTEXT]:{id:CONTEXT,type:"OrderedCollection",first:page},
+      [page]:{id:page,type:"OrderedCollectionPage",orderedItems:ids}};
+    for (const id of ids.slice(0,5)) served[id]=post(id,actor,{inReplyTo:ROOT});
+    const h=harness(served,{limits:{maxItems:5}});
+    const result=await h.service.trigger({postId:ROOT,includeNewThreads:true},h.sink);
+    expect(result?.truncated).toBe(true);
+    expect(h.published.map(x=>x.id)).toEqual([ROOT,...ids.slice(0,4)]);
+    expect(h.requests.filter(x=>x===page)).toHaveLength(1);
+    expect(h.claims.frontiers.size).toBe(0);
+  });
+
   it("reads one popular post by itself, without its thread, and once", async () => {
     const { service, sink, published, requests } = harness({ [MID]: post(MID, "https://mid.example/u/mid", { inReplyTo: ROOT, context: CONTEXT }) });
     expect(await service.readPost(MID, sink)).toBe(true);

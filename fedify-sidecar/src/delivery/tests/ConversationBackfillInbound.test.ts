@@ -212,7 +212,7 @@ describe("Inbound worker — conversation backfill", () => {
       const result = { threadKey: POST, ...flags };
       const fixture = setup({ backfillResult: result });
       const handler = fixture.conversationRecheck.register.mock.calls[0][1];
-      expect(await handler(POST)).toEqual("skippedCooldown" in flags
+      expect(await handler(POST)).toEqual(("skippedCooldown" in flags || "continuationPending" in flags)
         ? { kind: "thread-cooldown", retryAfterSeconds: 900 }
         : retry ? null : result);
     }
@@ -224,8 +224,8 @@ describe("Inbound worker — conversation backfill", () => {
   it("schedules a retained public continuation by the verified root, not the input reply", async () => {
     const fixture=setup({backfillResult:{threadKey:POST,truncated:true,continuationPending:true}});
     fixture.worker.refreshConversation("https://other.example/reply");
-    await vi.waitFor(()=>expect(fixture.conversationRecheck.scheduleSoon).toHaveBeenCalledWith("ap",POST));
-    expect(fixture.conversationRecheck.scheduleSoon).not.toHaveBeenCalledWith("ap","https://other.example/reply");
+    await vi.waitFor(()=>expect(fixture.conversationRecheck.scheduleSoon).toHaveBeenCalledWith("ap",POST,900));
+    expect(fixture.conversationRecheck.scheduleSoon).not.toHaveBeenCalledWith("ap","https://other.example/reply",900);
   });
 
   it("takes a deleted post out of search when Memory knows whose it was", async () => {

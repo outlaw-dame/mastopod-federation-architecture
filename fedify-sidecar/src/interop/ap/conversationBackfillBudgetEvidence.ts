@@ -13,6 +13,7 @@ import {
   type ObjectClaim,
 } from "../../federation/conversation-backfill/ConversationBackfillService.js";
 import type { PublicContextFrontier } from "../../federation/conversation-backfill/PublicContextFrontier.js";
+import { ConversationRecheck, apBackfillRecheckOutcome, recheckCooldown, type ConversationRecheckRedis } from "../../federation/conversation-backfill/ConversationRecheck.js";
 import type { RemoteFetchRequest, RemoteFetchResult } from "../../remote-fetch/RemoteFetchService.js";
 
 const ORIGIN = "https://fixture.example";
@@ -185,3 +186,39 @@ export async function measureConversationBudget() {
   };
 }
 
+
+/**
+ * Drive the actual recheck scheduler with the actual 1,000-member service
+ * fixture, respecting its configured cooldown rather than clearing the
+ * simulated thread claim at arbitrary retry times. Integration CI supplies
+ * a real Valkey queue; unit tests use the existing deterministic adapter.
+ */
+export async function measureScheduledConversationBudget(redis: ConversationRecheckRedis) {
+  const limits=DEFAULT_CONVERSATION_BACKFILL_LIMITS;
+  const fixture=workload(1000,"context",true);
+  let now=1_000_000, premature=0, invocations=0;
+  let nextAllowed=now+limits.threadCooldownSeconds*1000;
+  const first=await fixture.run();
+  if(!first?.continuationPending)throw new Error("fixture did not retain a continuation");
+  const counts=[fixture.published.size];
+  const recheck=new ConversationRecheck(redis,{now:()=>now});
+  recheck.register("ap",async id=>{
+    invocations++;
+    if(id!==ROOT)throw new Error("continuation scheduled wrong root");
+    if(now<nextAllowed){premature++;return recheckCooldown(limits.threadCooldownSeconds);}
+    fixture.threadClaims.clear();
+    const result=await fixture.run();
+    if(!result)throw new Error("fixture did not run");
+    counts.push(fixture.published.size);
+    nextAllowed=now+(result.cooldownRetrySeconds??limits.threadCooldownSeconds)*1000;
+    return apBackfillRecheckOutcome(result,limits.threadCooldownSeconds);
+  });
+  const scheduled=await recheck.scheduleSoon("ap",ROOT,first.cooldownRetrySeconds);
+  const polls:number[]=[];
+  for(const delay of [120_000,780_000,600_000,300_000]){
+    now+=delay;polls.push(await recheck.pollOnce());
+  }
+  const duplicates=[...fixture.publicationCounts.values()].reduce((n,count)=>n+Math.max(0,count-1),0);
+  return {scheduled,counts,polls,premature,invocations,duplicates,retainedFrontiers:fixture.frontiers.size,
+    grade:scheduled && counts.length===3 && counts.at(-1)===1000 && !premature && duplicates===0 && fixture.frontiers.size===0 ? "A":"F"};
+}

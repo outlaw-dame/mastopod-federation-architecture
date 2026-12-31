@@ -234,7 +234,7 @@ export interface ConversationBackfillResult {
   skippedCooldown: boolean;
   /** A validated bounded page frontier exists for the current public context. */
   continuationPending?: boolean;
-  /** On a cooldown skip, wait at least this long before spending another queued attempt. */
+  /** Wait at least this long on cooldown skip or retained continuation before another queued attempt. */
   cooldownRetrySeconds?: number;
 }
 
@@ -760,6 +760,7 @@ export class ConversationBackfillService {
     // freshly at its own origin and explicitly names this public collection.
     const read = await this.readDocument(contextUri, pass, Boolean(frontierOwner));
     const doc = read.kind === "document" ? read.doc : null;
+    let legacyFirst: {uri: string; doc: Record<string, unknown>} | undefined;
     if (frontierOwner && read.kind === "retry") {
       const saved = await this.deps.claims.readPublicContextFrontier(threadKey, frontierOwner.token);
       if (!saved.owned) { pass.threadLeaseLost = true; pass.incomplete = true; return 0; }
@@ -779,7 +780,8 @@ export class ConversationBackfillService {
       const first = publicContextFirstPage(contextUri, doc, frontierOwner.root.authorUri);
       if (first) {
         const progressed = await this.crawlPublicContextPages(contextUri, first, doc["updated"], frontierOwner, pass, sink, threadKey);
-        if (progressed !== null) return progressed;
+        if (typeof progressed === "number") return progressed;
+        legacyFirst = { uri: first, doc: progressed.legacyFirst };
       }
       // Abandon any older cursor if this freshly verified collection is
       // now an ordinary non-paged or activity list. This atomic delete
@@ -794,7 +796,7 @@ export class ConversationBackfillService {
       return historyUri ? this.crawlHistory(historyUri, pass, sink, threadKey) : 0;
     }
 
-    const refs = await this.collectItems(contextUri, doc, pass);
+    const refs = await this.collectItems(contextUri, doc, pass, legacyFirst);
     const postIds = refs.flatMap((ref) => (ref.kind === "post" || ref.kind === "uri" ? [ref.id] : []));
     const carried = refs.flatMap((ref) => (ref.kind === "activity" ? [ref.objectId] : []));
     if (postIds.length === 0 && carried.length === 0) {
@@ -816,7 +818,7 @@ export class ConversationBackfillService {
   private async crawlPublicContextPages(
     context: string, first: string, revision: unknown, owner: { root: VerifiedOriginPost; token: string },
     pass: Pass, sink: ConversationBackfillSink, threadKey: string,
-  ): Promise<number | null> {
+  ): Promise<number | { legacyFirst: Record<string, unknown> }> {
     const scope = frontierHash(stableStringify([threadKey, owner.root.authorUri, owner.root.object["attributedTo"],
       owner.root.object["to"], owner.root.object["cc"], context, first,
       typeof revision === "string" && revision.length <= 128 ? revision : null]));
@@ -886,10 +888,18 @@ export class ConversationBackfillService {
       if (!page) {
         // A format outside the narrow qualified route may use the legacy
         // compatibility path only before any page in this pass was consumed.
-        if (visited.length === 0 && initialPages === 0 && itemRefsOf(pageDoc).some(ref => ref.kind === "activity")) {
-          // Existing non-managed activity lists stay on the legacy route.
-          // No checkpoint or membership authority is created.
-          return null;
+        if (visited.length === 0 && initialPages === 0 && looksLikeCollection(pageDoc)
+          && (pageDoc["id"] === undefined || pageDoc["id"] === url)
+          && (pageDoc["partOf"] === undefined || refOf(pageDoc["partOf"]) === context)
+          && (pageDoc["next"] === undefined || (() => {
+            const following = extractNextUri(pageDoc, "next");
+            return !!following && following !== url && following !== context && samePublicOrigin(context, following);
+          })())) {
+          // Legacy post/activity pages may omit explicit IDs or exceed the
+          // narrow cursor size. Preserve the original bounded traversal,
+          // reusing this same freshly fetched first page, without creating
+          // a frontier or treating mismatched identity as membership proof.
+          return {legacyFirst:pageDoc};
         }
         pass.incomplete = true;
         await write(null);
@@ -1197,7 +1207,7 @@ export class ConversationBackfillService {
   }
 
   /** Item references of a collection: its own items, then `first`/`next` pages. */
-  private async collectItems(collectionUri: string, doc: Record<string, unknown>, pass: Pass): Promise<ItemRef[]> {
+  private async collectItems(collectionUri: string, doc: Record<string, unknown>, pass: Pass, prefetchedFirst?: {uri: string; doc: Record<string, unknown>}): Promise<ItemRef[]> {
     const refs: ItemRef[] = [...itemRefsOf(doc)];
     const visited = new Set<string>([collectionUri]);
     let nextUri = extractNextUri(doc, "first") ?? extractNextUri(doc, "next");
@@ -1210,7 +1220,7 @@ export class ConversationBackfillService {
     for (let pages = 0; nextUri && pages < this.limits.maxPagesPerCollection; pages++) {
       if (visited.has(nextUri) || this.deps.isLocalUrl(nextUri)) break;
       visited.add(nextUri);
-      const page = await this.fetchDocument(nextUri, pass);
+      const page = prefetchedFirst && prefetchedFirst.uri === nextUri ? prefetchedFirst.doc : await this.fetchDocument(nextUri, pass);
       if (!page) break;
       refs.push(...itemRefsOf(page));
       nextUri = extractNextUri(page, "next");
@@ -1273,7 +1283,8 @@ export class ConversationBackfillService {
       truncated: pass.truncated,
       incomplete: pass.incomplete || pass.unresolvedPost,
       skippedCooldown,
-      ...(pass.continuationPending && !pass.threadLeaseLost ? { continuationPending: true } : {}),
+      ...(pass.continuationPending && !pass.threadLeaseLost ? { continuationPending: true,
+        cooldownRetrySeconds: pass.incomplete ? INCOMPLETE_RETRY_SECONDS : this.limits.threadCooldownSeconds } : {}),
       ...(skippedCooldown ? { cooldownRetrySeconds: this.limits.threadCooldownSeconds } : {}),
     };
   }
