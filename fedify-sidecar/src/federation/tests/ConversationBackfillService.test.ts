@@ -9,6 +9,7 @@ import {
   type ObjectClaim,
   type VerifiedOriginPost,
 } from "../conversation-backfill/ConversationBackfillService.js";
+import type { PublicContextFrontier } from "../conversation-backfill/PublicContextFrontier.js";
 import type { RemoteFetchRequest, RemoteFetchResult } from "../../remote-fetch/RemoteFetchService.js";
 
 const PUBLIC = "https://www.w3.org/ns/activitystreams#Public";
@@ -21,6 +22,7 @@ class MemoryClaims implements ConversationBackfillClaims {
   threads = new Set<string>();
   threadLeases = new Map<string, string>();
   retries: string[] = [];
+  frontiers = new Map<string, PublicContextFrontier>();
   posts = new Map<string, KnownPost | null>();
   async claimThread(key: string): Promise<string | null> {
     if (this.threads.has(key) || this.threadLeases.has(key)) return null;
@@ -36,6 +38,16 @@ class MemoryClaims implements ConversationBackfillClaims {
     if (this.threadLeases.get(key) !== token) return false;
     if (retrySeconds) this.retries.push(key);
     this.threadLeases.delete(key);
+    return true;
+  }
+  async readPublicContextFrontier(key: string, token: string) {
+    const owned = this.threadLeases.get(key) === token;
+    return { owned, frontier: owned ? this.frontiers.get(key) ?? null : null };
+  }
+  async writePublicContextFrontier(key: string, token: string, frontier: PublicContextFrontier | null): Promise<boolean> {
+    if (this.threadLeases.get(key) !== token) return false;
+    if (frontier) this.frontiers.set(key, structuredClone(frontier));
+    else this.frontiers.delete(key);
     return true;
   }
   leases = new Map<string, string>();
@@ -124,6 +136,188 @@ describe("ConversationBackfillService", () => {
   const ROOT = "https://root.example/notes/1";
   const MID = "https://mid.example/notes/2";
   const CONTEXT = "https://root.example/contexts/1";
+
+
+  it("continues a public origin page chain without skipping page members", async () => {
+    const members = Array.from({length: 5}, (_, i) => ROOT + "/member/" + i);
+    const pages = [1,2,3].map(i => CONTEXT + "/" + i);
+    const served: Record<string, Served> = {
+      [ROOT]: post(ROOT, "https://root.example/u/root", {context: CONTEXT}),
+      [CONTEXT]: {id: CONTEXT,type:"OrderedCollection",first:pages[0]},
+      [pages[0]!]: {id:pages[0],type:"OrderedCollectionPage",partOf:CONTEXT,orderedItems:[ROOT,members[0]],next:pages[1]},
+      [pages[1]!]: {id:pages[1],type:"OrderedCollectionPage",partOf:CONTEXT,orderedItems:members.slice(1,3),next:pages[2]},
+      [pages[2]!]: {id:pages[2],type:"OrderedCollectionPage",partOf:CONTEXT,orderedItems:members.slice(3)},
+    };
+    members.forEach(id => { served[id] = post(id,"https://root.example/u/m",{inReplyTo:ROOT,context:CONTEXT}); });
+    const h = harness(served,{limits:{maxPagesPerCollection:1,maxItems:3}});
+    const run = () => h.service.trigger({postId:ROOT,includeNewThreads:true},h.sink);
+    const first = await run();
+    expect(first).toMatchObject({truncated:true,continuationPending:true});
+    expect(h.claims.frontiers.get(ROOT)?.nextPage).toBe(pages[1]);
+    h.claims.threads.clear();
+    const offset=h.requests.length;
+    const second = await run();
+    expect(second).toMatchObject({truncated:true,continuationPending:true});
+    expect(h.requests.slice(offset)).toContain(pages[1]);
+    expect(h.claims.frontiers.get(ROOT)?.nextPage).toBe(pages[2]);
+    h.claims.threads.clear();
+    const third=await run();
+    expect(third).toMatchObject({truncated:false,incomplete:false});
+    expect(h.claims.frontiers.size).toBe(0);
+    expect(h.published.map(x=>x.id).sort()).toEqual([ROOT,...members].sort());
+  });
+
+  it("does not advance a public frontier after a transient member failure, or trust an altered anchor", async () => {
+    const first=CONTEXT+"/1", second=CONTEXT+"/2", third=CONTEXT+"/3";
+    const a=ROOT+"/a", b=ROOT+"/b", c=ROOT+"/c", replacement=CONTEXT+"/replacement";
+    const actor="https://root.example/u/root";
+    const served:Record<string,Served>={
+      [ROOT]:post(ROOT,actor,{context:CONTEXT}),
+      [CONTEXT]:{id:CONTEXT,type:"OrderedCollection",first},
+      [first]:{id:first,type:"OrderedCollectionPage",orderedItems:[a],next:second},
+      [second]:{id:second,type:"OrderedCollectionPage",orderedItems:[b],next:third},
+      [third]:{id:third,type:"OrderedCollectionPage",orderedItems:[c]},
+      [replacement]:{id:replacement,type:"OrderedCollectionPage",orderedItems:[c]},
+      [a]:post(a,actor,{inReplyTo:ROOT}), [b]:{status:503}, [c]:post(c,actor,{inReplyTo:ROOT}),
+    };
+    const h=harness(served,{limits:{maxPagesPerCollection:1}});
+    const run=()=>h.service.trigger({postId:ROOT,includeNewThreads:true},h.sink);
+    await run();
+    expect(h.claims.frontiers.get(ROOT)?.nextPage).toBe(second);
+    h.claims.threads.clear();
+    expect(await run()).toMatchObject({incomplete:true,continuationPending:true});
+    expect(h.claims.frontiers.get(ROOT)?.nextPage).toBe(second);
+    expect(h.published.map(x=>x.id)).not.toContain(b);
+    served[first]={id:first,type:"OrderedCollectionPage",orderedItems:[a],next:replacement};
+    served[b]=post(b,actor,{inReplyTo:ROOT});
+    h.claims.threads.clear();
+    const offset=h.requests.length;
+    await run();
+    expect(h.requests.slice(offset)).not.toContain(second);
+    expect(h.claims.frontiers.get(ROOT)?.nextPage).toBe(replacement);
+    h.claims.threads.clear();
+    expect(await run()).toMatchObject({truncated:false,incomplete:false});
+    expect(h.published.map(x=>x.id)).toEqual([ROOT,a,c]);
+  });
+
+
+  it("retains a partial first-page checkpoint when the page reaches the item cap", async () => {
+    const page=CONTEXT+"/1", actor="https://root.example/u/root";
+    const ids=[ROOT+"/a",ROOT+"/b",ROOT+"/c"];
+    const served:Record<string,Served>={
+      [ROOT]:post(ROOT,actor,{context:CONTEXT}),
+      [CONTEXT]:{id:CONTEXT,type:"OrderedCollection",first:page},
+      [page]:{id:page,type:"OrderedCollectionPage",orderedItems:ids},
+    };
+    ids.forEach(id=>{served[id]=post(id,actor,{inReplyTo:ROOT});});
+    const h=harness(served,{limits:{maxItems:3}});
+    const run=()=>h.service.trigger({postId:ROOT,includeNewThreads:true},h.sink);
+    expect(await run()).toMatchObject({truncated:true,continuationPending:true});
+    expect(h.claims.frontiers.get(ROOT)).toMatchObject({pendingFirst:true,anchorPage:page,nextPage:page,visited:[]});
+    expect(h.published.map(x=>x.id)).toEqual([ROOT,ids[0],ids[1]]);
+    h.claims.threads.clear();
+    expect(await run()).toMatchObject({truncated:false,incomplete:false});
+    expect(h.claims.frontiers.size).toBe(0);
+    expect(h.published.map(x=>x.id)).toEqual([ROOT,...ids]);
+  });
+
+  it("discards a missing anchor but retains a temporarily unavailable one", async () => {
+    const [first,second,third]=[1,2,3].map(i=>CONTEXT+"/"+i);
+    const actor="https://root.example/u/root", a=ROOT+"/a", b=ROOT+"/b", c=ROOT+"/c";
+    const served:Record<string,Served>={
+      [ROOT]:post(ROOT,actor,{context:CONTEXT}),
+      [CONTEXT]:{id:CONTEXT,type:"OrderedCollection",first},
+      [first!]:{id:first,type:"OrderedCollectionPage",orderedItems:[a],next:second},
+      [second!]:{id:second,type:"OrderedCollectionPage",orderedItems:[b],next:third},
+      [third!]:{id:third,type:"OrderedCollectionPage",orderedItems:[c]},
+      [a]:post(a,actor),[b]:post(b,actor),[c]:post(c,actor),
+    };
+    const h=harness(served,{limits:{maxPagesPerCollection:1}});
+    const run=()=>h.service.trigger({postId:ROOT,includeNewThreads:true},h.sink);
+    await run(); h.claims.threads.clear(); await run();
+    expect(h.claims.frontiers.get(ROOT)?.nextPage).toBe(third);
+    const contextDoc=served[CONTEXT]!;
+    served[CONTEXT]={status:503}; h.claims.threads.clear();
+    const contextOffset=h.requests.length;
+    expect(await run()).toMatchObject({incomplete:true,continuationPending:true});
+    expect(h.claims.frontiers.get(ROOT)?.nextPage).toBe(third);
+    expect(h.requests.slice(contextOffset)).not.toContain(third);
+    served[CONTEXT]=contextDoc;
+    served[second!]={status:503}; h.claims.threads.clear();
+    expect(await run()).toMatchObject({incomplete:true,continuationPending:true});
+    expect(h.claims.frontiers.get(ROOT)?.nextPage).toBe(third);
+    served[second!]={status:404}; h.claims.threads.clear();
+    const offset=h.requests.length;
+    await run();
+    expect(h.requests.slice(offset)).not.toContain(third);
+    expect(h.claims.frontiers.get(ROOT)?.nextPage).toBe(second);
+    h.claims.threads.clear();
+    expect(await run()).toMatchObject({truncated:true,incomplete:true});
+    expect(h.claims.frontiers.size).toBe(0);
+    expect(h.published.map(x=>x.id)).not.toContain(c);
+  });
+
+  it("does not persist a public cursor for an unlisted root", async () => {
+    const page=CONTEXT+"/1", next=CONTEXT+"/2", actor="https://root.example/u/root";
+    const h=harness({[ROOT]:post(ROOT,actor,{to:[],cc:[PUBLIC],context:CONTEXT}),
+      [CONTEXT]:{id:CONTEXT,type:"OrderedCollection",first:page},
+      [page]:{id:page,type:"OrderedCollectionPage",orderedItems:[ROOT],next},
+      [next]:{id:next,type:"OrderedCollectionPage",orderedItems:[ROOT+"/reply"]}},
+      {limits:{maxPagesPerCollection:1}});
+    const result=await h.service.trigger({postId:ROOT,includeNewThreads:true},h.sink);
+    expect(result?.continuationPending).not.toBe(true);
+    expect(h.claims.frontiers.size).toBe(0);
+  });
+
+
+  it("clears a cursor when the fresh root no longer advertises its old context", async () => {
+    const page=CONTEXT+"/1", next=CONTEXT+"/2", actor="https://root.example/u/root", a=ROOT+"/a";
+    const served:Record<string,Served>={
+      [ROOT]:post(ROOT,actor,{context:CONTEXT}),
+      [CONTEXT]:{id:CONTEXT,type:"OrderedCollection",first:page},
+      [page]:{id:page,type:"OrderedCollectionPage",orderedItems:[a],next},
+      [a]:post(a,actor,{inReplyTo:ROOT}),
+    };
+    const h=harness(served,{limits:{maxPagesPerCollection:1}});
+    const run=()=>h.service.trigger({postId:ROOT,includeNewThreads:true},h.sink);
+    expect(await run()).toMatchObject({continuationPending:true});
+    expect(h.claims.frontiers.get(ROOT)?.nextPage).toBe(next);
+    served[ROOT]=post(ROOT,actor,{});
+    h.claims.threads.clear(); const offset=h.requests.length;
+    expect(await run()).toMatchObject({truncated:false,incomplete:false});
+    expect(h.requests.slice(offset)).not.toContain(CONTEXT);
+    expect(h.requests.slice(offset)).not.toContain(next);
+    expect(h.claims.frontiers.size).toBe(0);
+  });
+
+
+  it("preserves legacy discovery for missing first-page identity without persisting a cursor or refetching it", async () => {
+    const actor="https://root.example/u/root",page=CONTEXT+"/1",child=ROOT+"/child";
+    const h=harness({[ROOT]:post(ROOT,actor,{context:CONTEXT}),
+      [CONTEXT]:{id:CONTEXT,type:"OrderedCollection",first:page},
+      [page]:{type:"OrderedCollectionPage",orderedItems:[child]},
+      [child]:post(child,actor,{inReplyTo:ROOT})});
+    const result=await h.service.trigger({postId:ROOT,includeNewThreads:true},h.sink);
+    expect(result).toMatchObject({truncated:false,incomplete:false});
+    expect(h.published.map(x=>x.id)).toEqual([ROOT,child]);
+    expect(h.requests.filter(x=>x===page)).toHaveLength(1);
+    expect(h.claims.frontiers.size).toBe(0);
+  });
+
+  it("legacy-falls back for a first page over 500 entries and retains the original item budget", async () => {
+    const actor="https://root.example/u/root",page=CONTEXT+"/1";
+    const ids=Array.from({length:501},(_,i)=>ROOT+"/child/"+i);
+    const served:Record<string,Served>={[ROOT]:post(ROOT,actor,{context:CONTEXT}),
+      [CONTEXT]:{id:CONTEXT,type:"OrderedCollection",first:page},
+      [page]:{id:page,type:"OrderedCollectionPage",orderedItems:ids}};
+    for (const id of ids.slice(0,5)) served[id]=post(id,actor,{inReplyTo:ROOT});
+    const h=harness(served,{limits:{maxItems:5}});
+    const result=await h.service.trigger({postId:ROOT,includeNewThreads:true},h.sink);
+    expect(result?.truncated).toBe(true);
+    expect(h.published.map(x=>x.id)).toEqual([ROOT,...ids.slice(0,4)]);
+    expect(h.requests.filter(x=>x===page)).toHaveLength(1);
+    expect(h.claims.frontiers.size).toBe(0);
+  });
 
   it("reads one popular post by itself, without its thread, and once", async () => {
     const { service, sink, published, requests } = harness({ [MID]: post(MID, "https://mid.example/u/mid", { inReplyTo: ROOT, context: CONTEXT }) });

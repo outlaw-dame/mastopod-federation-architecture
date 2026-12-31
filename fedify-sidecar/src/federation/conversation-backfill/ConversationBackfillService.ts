@@ -51,6 +51,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { RemoteFetchRequest, RemoteFetchResult } from "../../remote-fetch/RemoteFetchService.js";
 import {
+  FRONTIER_TTL_SECONDS, MAX_FRONTIER_PAGES, frontierHash, parsePublicContextFrontier,
+  publicContextFirstPage, readPublicContextPage, samePublicOrigin, type PublicContextFrontier,
+} from "./PublicContextFrontier.js";
+import {
   extractContextCollectionUri,
   extractContextHistoryUri,
   extractHistoryCollectionUri,
@@ -137,6 +141,9 @@ export interface ConversationBackfillClaims {
   renewThread(threadKey: string, token: string): Promise<boolean>;
   /** Finishes the matching lease; shortens the existing cooldown only for this owner on a transient failure. */
   finishThread(threadKey: string, token: string, retrySeconds?: number): Promise<boolean>;
+  /** Reads/writes the bounded public discovery cursor only under the current thread lease. */
+  readPublicContextFrontier(threadKey: string, token: string): Promise<{ owned: boolean; frontier: PublicContextFrontier | null }>;
+  writePublicContextFrontier(threadKey: string, token: string, frontier: PublicContextFrontier | null): Promise<boolean>;
   /** Claims a short in-flight lease; forced root refresh may replace only a completed reading, never another lease. */
   claimObject(objectId: string, force?: boolean): Promise<ObjectClaim>;
   /** Extends the current lease before an origin-derived publication or withdrawal. */
@@ -225,7 +232,9 @@ export interface ConversationBackfillResult {
   incomplete: boolean;
   /** This attempt could not acquire the existing per-thread cooldown claim. */
   skippedCooldown: boolean;
-  /** On a cooldown skip, wait at least this long before spending another queued attempt. */
+  /** A validated bounded page frontier exists for the current public context. */
+  continuationPending?: boolean;
+  /** Wait at least this long on cooldown skip or retained continuation before another queued attempt. */
   cooldownRetrySeconds?: number;
 }
 
@@ -312,6 +321,16 @@ if tonumber(ARGV[2]) > 0 then redis.call('SET', KEYS[1], '1', 'EX', tonumber(ARG
 redis.call('DEL', KEYS[2])
 return 1
 `;
+const READ_FRONTIER = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return {0, ''} end
+return {1, redis.call('GET', KEYS[2]) or ''}
+`;
+const WRITE_FRONTIER = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if ARGV[2] == '' then redis.call('DEL', KEYS[2])
+else redis.call('SET', KEYS[2], ARGV[2], 'EX', tonumber(ARGV[3])) end
+return 1
+`;
 const CLAIM_POST = `
 local old = redis.call('GET', KEYS[1]) or ''
 if redis.call('EXISTS', KEYS[2]) == 1 or old == '?' then return {0, old, 1} end
@@ -345,7 +364,7 @@ const INCOMPLETE_RETRY_SECONDS = 120;
 export class RedisConversationBackfillClaims implements ConversationBackfillClaims {
   constructor(private readonly redis: ConversationBackfillRedis) {}
 
-  private key(kind: "thread" | "thread-lease" | "post" | "post-lease", url: string): string {
+  private key(kind: "thread" | "thread-lease" | "post" | "post-lease" | "public-context-frontier", url: string): string {
     return `ap:conv-backfill:v1:${kind}:${createHash("sha256").update(url).digest("hex")}`;
   }
 
@@ -362,6 +381,19 @@ export class RedisConversationBackfillClaims implements ConversationBackfillClai
   async finishThread(threadKey: string, token: string, retrySeconds = 0): Promise<boolean> {
     return Number(await this.redis.eval(FINISH_THREAD, 2, this.key("thread", threadKey), this.key("thread-lease", threadKey),
       token, retrySeconds)) === 1;
+  }
+
+  async readPublicContextFrontier(threadKey: string, token: string): Promise<{ owned: boolean; frontier: PublicContextFrontier | null }> {
+    const answer = await this.redis.eval(READ_FRONTIER, 2, this.key("thread-lease", threadKey), this.key("public-context-frontier", threadKey), token);
+    if (!Array.isArray(answer) || answer.length !== 2) throw new Error("invalid conversation frontier response");
+    return { owned: Number(answer[0]) === 1, frontier: parsePublicContextFrontier(typeof answer[1] === "string" ? answer[1] : null) };
+  }
+
+  async writePublicContextFrontier(threadKey: string, token: string, frontier: PublicContextFrontier | null): Promise<boolean> {
+    const raw = frontier === null ? "" : JSON.stringify(frontier);
+    if (raw && !parsePublicContextFrontier(raw)) throw new Error("invalid public conversation frontier");
+    return Number(await this.redis.eval(WRITE_FRONTIER, 2, this.key("thread-lease", threadKey), this.key("public-context-frontier", threadKey),
+      token, raw, FRONTIER_TTL_SECONDS)) === 1;
   }
 
   async claimObject(objectId: string, force = false): Promise<ObjectClaim> {
@@ -425,6 +457,8 @@ interface Pass {
   requests: number;
   items: number;
   seen: Set<string>;
+  /** Definitively settled observations, not merely attempted IDs. */
+  settled: Set<string>;
   /** Hosts that refused for rate limits in this pass: not asked again in it. */
   pausedHosts: Set<string>;
   /** Posts this pass read from their servers. */
@@ -436,6 +470,7 @@ interface Pass {
   unresolvedPost: boolean;
   /** No further work or successful completion is authorized after losing the thread lease. */
   threadLeaseLost: boolean;
+  continuationPending: boolean;
   published: number;
   screened: number;
   routes: Array<"context" | "history" | "replies">;
@@ -445,19 +480,21 @@ const newPass = (): Pass => ({
   requests: 0,
   items: 0,
   seen: new Set(),
+  settled: new Set(),
   pausedHosts: new Set(),
   fetched: new Set(),
   truncated: false,
   incomplete: false,
   unresolvedPost: false,
   threadLeaseLost: false,
+  continuationPending: false,
   published: 0,
   screened: 0,
   routes: [],
 });
 
 type FetchedPost =
-  | { kind: "post"; post: VerifiedOriginPost }
+  | { kind: "post"; post: VerifiedOriginPost; freshOrigin: boolean }
   | { kind: "known"; known: KnownPost | null }
   | { kind: "none" };
 
@@ -493,6 +530,9 @@ export class ConversationBackfillService {
       return await this.runPass(input, sink);
     } catch (error) {
       this.emit({ kind: "pass", outcome: "error", detail: error instanceof Error ? error.message : String(error) });
+      // Failed claims/receipt reads may recover; use the same bounded
+      // recheck path as busy/transient seeds, not a second retry queue.
+      try { input.onBusy?.(); } catch { /* retry notification is advisory */ }
       return null;
     } finally {
       this.running--;
@@ -553,11 +593,13 @@ export class ConversationBackfillService {
     let seedIsLocal = false;
     let seedReplies: RepliesRef | null = null;
     let rootReplies: RepliesRef | null = null;
+    let rootEvidence: VerifiedOriginPost | null = null;
     if (input.deliveredPost && typeof input.deliveredPost["id"] === "string") {
       const delivered = input.deliveredPost;
       seed = { id: delivered["id"] as string, ...pointersOf(delivered) };
       seedReplies = repliesRefOf(delivered);
       pass.seen.add(seed.id);
+      pass.settled.add(seed.id);
     } else if (input.postId && httpsHostOf(input.postId)) {
       if (this.deps.isLocalUrl(input.postId)) {
         seedIsLocal = true;
@@ -570,7 +612,10 @@ export class ConversationBackfillService {
           return null;
         }
         seed = { id: input.postId, ...(fetched.kind === "post" ? pointersOf(fetched.post.object) : fetched.known ?? {}) };
-        if (fetched.kind === "post") seedReplies = repliesRefOf(fetched.post.object);
+        if (fetched.kind === "post") {
+          seedReplies = repliesRefOf(fetched.post.object);
+          if (fetched.freshOrigin) rootEvidence = fetched.post;
+        }
         else if (fetched.known?.replies) seedReplies = { uri: fetched.known.replies };
       }
     } else {
@@ -596,12 +641,14 @@ export class ConversationBackfillService {
       if (pass.seen.has(parent)) break; // a loop in inReplyTo
       if (this.deps.isLocalUrl(parent)) {
         root = { id: parent, local: true };
+        rootEvidence = null;
         break;
       }
       const fetched = await this.fetchPost(parent, "ancestor", pass, sink, null);
       if (fetched.kind === "none") break; // private, gone or blocked: the context may still have the thread
       const pointers = fetched.kind === "post" ? pointersOf(fetched.post.object) : fetched.known ?? {};
       root = { id: parent, local: false, ...pointers };
+      rootEvidence = fetched.kind === "post" && fetched.freshOrigin ? fetched.post : null;
       rootReplies = fetched.kind === "post" ? repliesRefOf(fetched.post.object) : null;
       branch = { id: parent, replies: rootReplies ?? (pointers.replies ? { uri: pointers.replies } : null) };
       if (branch.replies) onTheWay.unshift(branch.replies);
@@ -640,6 +687,7 @@ export class ConversationBackfillService {
         const fresh = await this.fetchPost(root.id, "root", pass, sink, threadKey, { force: true });
         if (fresh.kind === "post") {
           rootPointers = pointersOf(fresh.post.object);
+          rootEvidence = fresh.freshOrigin ? fresh.post : null;
           rootReplies = repliesRefOf(fresh.post.object);
         }
       } else if (root.id === seed.id) {
@@ -648,10 +696,20 @@ export class ConversationBackfillService {
 
       let found = 0;
       // 2a/2b. The conversation's context collection.
-      const contextCollection = rootPointers.context ?? contextUri;
-      if (contextCollection && !this.deps.isLocalUrl(contextCollection)) {
-        found = await this.crawlContext(contextCollection, rootPointers, pass, sink, threadKey);
-      } else if (rootPointers.history) {
+      // When a fresh root explicitly stops naming its old collection,
+      // never let a cached root/seed pointer revive that former frontier.
+      const removedRootContext = !!rootEvidence && !!root.context && !rootPointers.context;
+      const contextCollection = rootPointers.context ?? (removedRootContext ? undefined : contextUri);
+      const frontierOwner = !root.local && rootEvidence?.visibility === "public" && rootEvidence.objectId === threadKey
+        && !rootPointers.parent && !rootPointers.history && !!contextCollection && rootPointers.context === contextCollection
+        && samePublicOrigin(threadKey, contextCollection) ? { root: rootEvidence, token: threadToken } : undefined;
+      if (!frontierOwner && !root.local && rootEvidence?.objectId === threadKey
+        && (root.context || rootPointers.context) && !await this.deps.claims.writePublicContextFrontier(threadKey, threadToken, null)) {
+        pass.threadLeaseLost = true; pass.incomplete = true;
+      }
+      if (contextCollection && !this.deps.isLocalUrl(contextCollection) && !pass.threadLeaseLost) {
+        found = await this.crawlContext(contextCollection, rootPointers, pass, sink, threadKey, frontierOwner);
+      } else if (rootPointers.history && !pass.threadLeaseLost) {
         found = await this.crawlHistory(rootPointers.history, pass, sink, threadKey);
       }
 
@@ -696,15 +754,49 @@ export class ConversationBackfillService {
     pass: Pass,
     sink: ConversationBackfillSink,
     threadKey: string,
+    frontierOwner?: { root: VerifiedOriginPost; token: string },
   ): Promise<number> {
-    const doc = await this.fetchDocument(contextUri, pass);
+    // A saved frontier is consulted only when the current root was verified
+    // freshly at its own origin and explicitly names this public collection.
+    const read = await this.readDocument(contextUri, pass, Boolean(frontierOwner));
+    const doc = read.kind === "document" ? read.doc : null;
+    let legacyFirst: {uri: string; doc: Record<string, unknown>} | undefined;
+    if (frontierOwner && read.kind === "retry") {
+      const saved = await this.deps.claims.readPublicContextFrontier(threadKey, frontierOwner.token);
+      if (!saved.owned) { pass.threadLeaseLost = true; pass.incomplete = true; return 0; }
+      if (saved.frontier) {
+        // Don't restart a validated prefix or mix other routes into it
+        // solely because the collection temporarily could not answer.
+        pass.incomplete = true; pass.continuationPending = true; return 1;
+      }
+    }
+    if (frontierOwner && read.kind === "unavailable") {
+      pass.incomplete = true;
+      if (!await this.deps.claims.writePublicContextFrontier(threadKey, frontierOwner.token, null)) {
+        pass.threadLeaseLost = true; return 0;
+      }
+    }
+    if (doc && frontierOwner) {
+      const first = publicContextFirstPage(contextUri, doc, frontierOwner.root.authorUri);
+      if (first) {
+        const progressed = await this.crawlPublicContextPages(contextUri, first, doc["updated"], frontierOwner, pass, sink, threadKey);
+        if (typeof progressed === "number") return progressed;
+        legacyFirst = { uri: first, doc: progressed.legacyFirst };
+      }
+      // Abandon any older cursor if this freshly verified collection is
+      // now an ordinary non-paged or activity list. This atomic delete
+      // never updates another worker's frontier.
+      if (!await this.deps.claims.writePublicContextFrontier(threadKey, frontierOwner.token, null)) {
+        pass.threadLeaseLost = true; pass.incomplete = true; return 0;
+      }
+    }
     if (!doc || !looksLikeCollection(doc)) {
       // Not a collection: an activity history may still be advertised.
       const historyUri = (doc && extractHistoryCollectionUri(doc)) ?? root.history;
       return historyUri ? this.crawlHistory(historyUri, pass, sink, threadKey) : 0;
     }
 
-    const refs = await this.collectItems(contextUri, doc, pass);
+    const refs = await this.collectItems(contextUri, doc, pass, legacyFirst);
     const postIds = refs.flatMap((ref) => (ref.kind === "post" || ref.kind === "uri" ? [ref.id] : []));
     const carried = refs.flatMap((ref) => (ref.kind === "activity" ? [ref.objectId] : []));
     if (postIds.length === 0 && carried.length === 0) {
@@ -716,6 +808,131 @@ export class ConversationBackfillService {
     this.emit({ kind: "route", route });
     await this.fetchPosts([...postIds, ...carried], route, pass, sink, threadKey);
     return [...postIds, ...carried].filter((id) => id !== threadKey).length;
+  }
+
+  /**
+   * Advance page by page, retaining a checkpoint only for completely settled
+   * pages. A page is fetched afresh after restart; no retained body, tokens,
+   * or claimed membership authority. The original cap remains per pass.
+   */
+  private async crawlPublicContextPages(
+    context: string, first: string, revision: unknown, owner: { root: VerifiedOriginPost; token: string },
+    pass: Pass, sink: ConversationBackfillSink, threadKey: string,
+  ): Promise<number | { legacyFirst: Record<string, unknown> }> {
+    const scope = frontierHash(stableStringify([threadKey, owner.root.authorUri, owner.root.object["attributedTo"],
+      owner.root.object["to"], owner.root.object["cc"], context, first,
+      typeof revision === "string" && revision.length <= 128 ? revision : null]));
+    const saved = await this.deps.claims.readPublicContextFrontier(threadKey, owner.token);
+    if (!saved.owned) { pass.threadLeaseLost = true; pass.incomplete = true; return 0; }
+    let next: string | null = first;
+    let visited: string[] = [];
+    let headDigest: string | null = null;
+    const write = async (state: PublicContextFrontier | null): Promise<boolean> => {
+      if (pass.threadLeaseLost) return false;
+      if (await this.deps.claims.writePublicContextFrontier(threadKey, owner.token, state)) {
+        pass.continuationPending = state !== null;
+        return true;
+      }
+      pass.threadLeaseLost = true; pass.incomplete = true;
+      return false;
+    };
+    const prior = saved.frontier;
+    let firstDoc: Record<string, unknown> | null = null;
+    if (prior && prior.scope === scope && samePublicOrigin(context, prior.anchorPage)
+      && samePublicOrigin(context, prior.nextPage) && prior.visited.length < MAX_FRONTIER_PAGES) {
+      const firstRead = await this.readDocument(first, pass, true);
+      // A temporary failure retains the checkpoint; a definitively missing
+      // or invalid page cannot authorize continuing past that page.
+      if (firstRead.kind === "retry") { pass.incomplete = true; pass.continuationPending = true; return 1; }
+      if (firstRead.kind === "unavailable") {
+        pass.incomplete = true; await write(null); return 0;
+      }
+      firstDoc = firstRead.doc;
+      const head = readPublicContextPage(context, first, firstDoc);
+      if (head?.digest === prior.headDigest) {
+        const anchorRead = prior.anchorPage === first ? firstRead : await this.readDocument(prior.anchorPage, pass, true);
+        if (anchorRead.kind === "retry") { pass.incomplete = true; pass.continuationPending = true; return 1; }
+        const anchor = anchorRead.kind === "document" ? readPublicContextPage(context, prior.anchorPage, anchorRead.doc) : null;
+        const valid = !!anchor && anchor.digest === prior.anchorDigest
+          && (prior.pendingFirst ? prior.anchorPage === first && prior.nextPage === first : anchor.next === prior.nextPage);
+        if (valid) {
+          next = prior.nextPage; visited = [...prior.visited]; headDigest = prior.headDigest;
+          pass.continuationPending = true;
+        } else if (!await write(null)) return 0;
+      } else if (!await write(null)) return 0;
+    } else if (prior && !await write(null)) return 0;
+
+    let found = visited.length ? 1 : 0; // prior pages may already contain replies
+    const initialPages = visited.length;
+    for (let pages = 0; next && pages < this.limits.maxPagesPerCollection; pages++) {
+      if (this.exhausted(pass)) { pass.truncated = true; break; }
+      const url: string = next;
+      if (visited.length >= MAX_FRONTIER_PAGES || visited.includes(frontierHash(url)) || this.deps.isLocalUrl(url)) {
+        // Stop rather than follow cycles or the unbounded remote list.
+        pass.truncated = true;
+        await write(null);
+        return found || 1;
+      }
+      const read = url === first && firstDoc ? {kind: "document" as const, doc: firstDoc} : await this.readDocument(url, pass, true);
+      if (read.kind === "retry") { pass.incomplete = true; return found || 1; }
+      if (read.kind === "unavailable") {
+        // A permanently unavailable next page is a truncated discovery,
+        // not an empty authoritative list. Do not spend retry budget
+        // blindly returning to the same broken cursor.
+        pass.incomplete = true; pass.truncated = true;
+        await write(null);
+        return found || 1;
+      }
+      const pageDoc = read.doc;
+      const page = readPublicContextPage(context, url, pageDoc);
+      if (!page) {
+        // A format outside the narrow qualified route may use the legacy
+        // compatibility path only before any page in this pass was consumed.
+        if (visited.length === 0 && initialPages === 0 && looksLikeCollection(pageDoc)
+          && (pageDoc["id"] === undefined || pageDoc["id"] === url)
+          && (pageDoc["partOf"] === undefined || refOf(pageDoc["partOf"]) === context)
+          && (pageDoc["next"] === undefined || (() => {
+            const following = extractNextUri(pageDoc, "next");
+            return !!following && following !== url && following !== context && samePublicOrigin(context, following);
+          })())) {
+          // Legacy post/activity pages may omit explicit IDs or exceed the
+          // narrow cursor size. Preserve the original bounded traversal,
+          // reusing this same freshly fetched first page, without creating
+          // a frontier or treating mismatched identity as membership proof.
+          return {legacyFirst:pageDoc};
+        }
+        pass.incomplete = true;
+        await write(null);
+        return found;
+      }
+      if (pages === 0) { pass.routes.push("context"); this.emit({ kind: "route", route: "context" }); }
+      headDigest ??= page.digest;
+      found += page.ids.filter(id => id !== threadKey).length;
+      await this.fetchPosts(page.ids, "context", pass, sink, threadKey);
+      // 'seen' by itself is not success: a pending/transient/failed
+      // publication sets unresolvedPost. Budget exhaustion can leave items
+      // unattempted. Re-read this same page instead of skipping either.
+      if (pass.unresolvedPost || pass.threadLeaseLost || page.ids.some(id => !pass.settled.has(id) && !this.deps.isLocalUrl(id))) {
+        if (!pass.truncated || pass.unresolvedPost) pass.incomplete = true;
+        // A first page can consume the whole item budget before all its
+        // members settle. Keep a validated *partial* first-page checkpoint
+        // only after actual member progress; it must be re-read, not skipped.
+        if (!visited.length && url === first && headDigest && !pass.threadLeaseLost
+          && page.ids.some(id => id !== threadKey && pass.settled.has(id) && !this.deps.isLocalUrl(id))) {
+          await write({ v:1, scope, headDigest, anchorPage:url, anchorDigest:page.digest, nextPage:url, visited:[], pendingFirst:true });
+        }
+        return found || 1;
+      }
+      visited.push(frontierHash(url));
+      next = page.next;
+      if (!next) { await write(null); return found; }
+      if (visited.length >= MAX_FRONTIER_PAGES || visited.includes(frontierHash(next))) {
+        pass.truncated = true; await write(null); return found || 1;
+      }
+      if (!await write({ v: 1, scope, headDigest, anchorPage: url, anchorDigest: page.digest, nextPage: next, visited })) return found || 1;
+    }
+    if (next) pass.truncated = true;
+    return found || 1;
   }
 
   private async crawlHistory(historyUri: string, pass: Pass, sink: ConversationBackfillSink, threadKey: string): Promise<number> {
@@ -828,6 +1045,7 @@ export class ConversationBackfillService {
         pass.unresolvedPost = true;
         if (route === "root") pass.incomplete = true;
       }
+      if (!claim.pending && claim.known) pass.settled.add(id);
       // Pending or definitively rejected is not a verified ancestor/root.
       return claim.known && !claim.known.negative ? { kind: "known", known: claim.known } : { kind: "none" };
     }
@@ -872,7 +1090,7 @@ export class ConversationBackfillService {
         this.emit({ kind: "post", outcome: "fetch-failed", route, reason: "gone-publish-failed" });
         return;
       }
-      await remember({ negative: true });
+      if (await remember({ negative: true })) pass.settled.add(id);
       this.emit({ kind: "post", outcome: "rejected", route, reason: "gone" });
     };
     const previousFp = claim.previous?.fp;
@@ -887,7 +1105,7 @@ export class ConversationBackfillService {
     pass.requests++;
     let fetched: RemoteFetchResult;
     try {
-      fetched = await this.deps.fetch({ url: id });
+      fetched = await this.deps.fetch({ url: id, ...(options.force ? { bypassCache: true } : {}) });
     } catch {
       fetched = { ok: false, status: 0, reason: "network" };
     }
@@ -910,7 +1128,7 @@ export class ConversationBackfillService {
           await settleGone(fetched.finalUrl);
           return { kind: "none" };
         } else {
-          await remember({ negative: true });
+          if (await remember({ negative: true })) pass.settled.add(id);
         }
       }
       this.emit({ kind: "post", outcome: "fetch-failed", route, reason: fetched.reason });
@@ -930,18 +1148,20 @@ export class ConversationBackfillService {
     }
     const verdict = verifyOriginPost(id, fetched.body);
     if (!verdict.ok) {
-      await remember({ negative: true });
+      if (await remember({ negative: true })) pass.settled.add(id);
       this.emit({ kind: "post", outcome: "rejected", route, reason: verdict.reason });
       return { kind: "none" };
     }
     const post = verdict.post;
+    const freshOrigin = !fetched.cached && samePublicOrigin(id, fetched.finalUrl);
     pass.fetched.add(id);
     const fp = fingerprintOf(post.object);
     if (previousFp === fp && !claim.previous?.refused) {
       // Read again (the first post, for its counts) and unchanged: nothing new to publish.
       if (!await release()) return { kind: "none" };
+      pass.settled.add(id);
       this.emit({ kind: "post", outcome: "unchanged", route });
-      return { kind: "post", post };
+      return { kind: "post", post, freshOrigin };
     }
 
     let refusal: string | null;
@@ -954,10 +1174,11 @@ export class ConversationBackfillService {
     }
     if (refusal) {
       if (!await remember({ ...pointersOf(post.object), fp, refused: true })) return { kind: "none" };
+      pass.settled.add(id);
       pass.screened++;
       this.emit({ kind: "post", outcome: "screened", route, reason: refusal });
       // Not published, but its replies are still followed.
-      return { kind: "post", post };
+      return { kind: "post", post, freshOrigin };
     }
     // A slow worker cannot publish a fetched object after its lease was lost.
     // The existing stable origin-fetched Create ID still makes replay
@@ -979,14 +1200,14 @@ export class ConversationBackfillService {
       this.emit({ kind: "post", outcome: "fetch-failed", route, reason: "publish-failed" });
       throw error;
     }
-    await remember({ ...pointersOf(post.object), fp });
+    if (await remember({ ...pointersOf(post.object), fp })) pass.settled.add(id);
     pass.published++;
     this.emit({ kind: "post", outcome: "published", route });
-    return { kind: "post", post };
+    return { kind: "post", post, freshOrigin };
   }
 
   /** Item references of a collection: its own items, then `first`/`next` pages. */
-  private async collectItems(collectionUri: string, doc: Record<string, unknown>, pass: Pass): Promise<ItemRef[]> {
+  private async collectItems(collectionUri: string, doc: Record<string, unknown>, pass: Pass, prefetchedFirst?: {uri: string; doc: Record<string, unknown>}): Promise<ItemRef[]> {
     const refs: ItemRef[] = [...itemRefsOf(doc)];
     const visited = new Set<string>([collectionUri]);
     let nextUri = extractNextUri(doc, "first") ?? extractNextUri(doc, "next");
@@ -999,7 +1220,7 @@ export class ConversationBackfillService {
     for (let pages = 0; nextUri && pages < this.limits.maxPagesPerCollection; pages++) {
       if (visited.has(nextUri) || this.deps.isLocalUrl(nextUri)) break;
       visited.add(nextUri);
-      const page = await this.fetchDocument(nextUri, pass);
+      const page = prefetchedFirst && prefetchedFirst.uri === nextUri ? prefetchedFirst.doc : await this.fetchDocument(nextUri, pass);
       if (!page) break;
       refs.push(...itemRefsOf(page));
       nextUri = extractNextUri(page, "next");
@@ -1008,25 +1229,39 @@ export class ConversationBackfillService {
     return refs;
   }
 
-  private async fetchDocument(url: string, pass: Pass): Promise<Record<string, unknown> | null> {
-    if (!httpsHostOf(url) || this.exhausted(pass) || pass.pausedHosts.has(hostOf(url))) {
+  private async fetchDocument(url: string, pass: Pass, freshOrigin = false): Promise<Record<string, unknown> | null> {
+    const result = await this.readDocument(url, pass, freshOrigin);
+    return result.kind === "document" ? result.doc : null;
+  }
+
+  private async readDocument(url: string, pass: Pass, freshOrigin = false): Promise<
+    {kind: "document"; doc: Record<string, unknown>} | {kind: "retry"} | {kind: "unavailable"}
+  > {
+    if (!httpsHostOf(url)) return {kind:"unavailable"};
+    if (this.exhausted(pass) || pass.pausedHosts.has(hostOf(url))) {
       if (pass.pausedHosts.has(hostOf(url))) pass.incomplete = true;
-      return null;
+      return {kind:"retry"};
     }
     pass.requests++;
     let fetched: RemoteFetchResult;
     try {
-      fetched = await this.deps.fetch({ url });
+      fetched = await this.deps.fetch({ url, ...(freshOrigin ? { bypassCache: true } : {}) });
     } catch {
       pass.incomplete = true;
-      return null;
+      return {kind:"retry"};
     }
     if (!fetched.ok) {
-      if (isTransient(fetched)) pass.incomplete = true;
+      const transient = isTransient(fetched);
+      if (transient) pass.incomplete = true;
       if (fetched.reason === "rate-limited") pass.pausedHosts.add(hostOf(url));
-      return null;
+      return {kind:transient ? "retry" : "unavailable"};
     }
-    return !pass.threadLeaseLost && isRecord(fetched.body) ? fetched.body : null;
+    if (freshOrigin && (fetched.cached || !samePublicOrigin(url, fetched.finalUrl))) {
+      pass.incomplete = true;
+      return {kind:"unavailable"};
+    }
+    if (pass.threadLeaseLost) return {kind:"retry"};
+    return isRecord(fetched.body) ? {kind:"document",doc:fetched.body} : {kind:"unavailable"};
   }
 
   private exhausted(pass: Pass): boolean {
@@ -1048,6 +1283,8 @@ export class ConversationBackfillService {
       truncated: pass.truncated,
       incomplete: pass.incomplete || pass.unresolvedPost,
       skippedCooldown,
+      ...(pass.continuationPending && !pass.threadLeaseLost ? { continuationPending: true,
+        cooldownRetrySeconds: pass.incomplete ? INCOMPLETE_RETRY_SECONDS : this.limits.threadCooldownSeconds } : {}),
       ...(skippedCooldown ? { cooldownRetrySeconds: this.limits.threadCooldownSeconds } : {}),
     };
   }

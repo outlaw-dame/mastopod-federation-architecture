@@ -25,6 +25,16 @@ export type RecheckProtocol = "ap" | "at";
 export type RecheckHandler = (id: string) => Promise<unknown>;
 export interface RecheckCooldown { kind: "thread-cooldown"; retryAfterSeconds: number }
 export const recheckCooldown = (retryAfterSeconds: number): RecheckCooldown => ({ kind: "thread-cooldown", retryAfterSeconds });
+/** A retained AP frontier needs another actual pass, not a premature cooldown skip. */
+export function apBackfillRecheckOutcome<T extends { skippedCooldown?: boolean; continuationPending?: boolean; incomplete?: boolean; truncated?: boolean; cooldownRetrySeconds?: number }>(
+  result: T | null, defaultCooldownSeconds: number,
+): T | RecheckCooldown | null {
+  if (result?.skippedCooldown || result?.continuationPending) {
+    return recheckCooldown(result.cooldownRetrySeconds ?? defaultCooldownSeconds);
+  }
+  return result?.incomplete && !result.truncated ? null : result;
+}
+
 function cooldownOf(result: unknown): number | null {
   if (!result || typeof result !== "object") return null;
   const value = result as Partial<RecheckCooldown>;
@@ -156,8 +166,10 @@ export class ConversationRecheck {
   }
 
   /** The first look at a post's conversation, when the backfill was busy as it came in or was opened. Never throws. */
-  scheduleSoon(protocol: RecheckProtocol, id: string): Promise<boolean> {
-    const delay = this.options.soonSeconds ?? 120;
+  scheduleSoon(protocol: RecheckProtocol, id: string, minimumDelaySeconds?: number): Promise<boolean> {
+    const minimum = typeof minimumDelaySeconds === "number" && Number.isSafeInteger(minimumDelaySeconds) && minimumDelaySeconds > 0
+      ? minimumDelaySeconds : 0;
+    const delay = Math.max(this.options.soonSeconds ?? 120, minimum);
     return this.put(protocol, id, " soon", delay, delay);
   }
 

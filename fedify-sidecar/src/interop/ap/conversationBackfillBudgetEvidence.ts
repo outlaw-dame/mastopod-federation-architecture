@@ -12,6 +12,8 @@ import {
   type KnownPost,
   type ObjectClaim,
 } from "../../federation/conversation-backfill/ConversationBackfillService.js";
+import type { PublicContextFrontier } from "../../federation/conversation-backfill/PublicContextFrontier.js";
+import { ConversationRecheck, apBackfillRecheckOutcome, recheckCooldown, type ConversationRecheckRedis } from "../../federation/conversation-backfill/ConversationRecheck.js";
 import type { RemoteFetchRequest, RemoteFetchResult } from "../../remote-fetch/RemoteFetchService.js";
 
 const ORIGIN = "https://fixture.example";
@@ -28,9 +30,11 @@ function workload(members: number, route: Route, paged = false) {
   const threadClaims = new Set<string>();
   const threadLeases = new Map<string, string>();
   const objectLeases = new Map<string, string>();
+  const frontiers = new Map<string, PublicContextFrontier>();
   let serial = 0;
   const known = new Map<string, KnownPost | null>();
   const published = new Set<string>();
+  const publicationCounts = new Map<string, number>();
   const requests: string[] = [];
   const context = ROOT + "/context";
   const replies = ROOT + "/replies";
@@ -64,6 +68,15 @@ function workload(members: number, route: Route, paged = false) {
       threadLeases.delete(id);
       return true;
     },
+    async readPublicContextFrontier(id, token) {
+      const owned = threadLeases.get(id) === token;
+      return { owned, frontier: owned ? frontiers.get(id) ?? null : null };
+    },
+    async writePublicContextFrontier(id, token, frontier) {
+      if (threadLeases.get(id) !== token) return false;
+      if (frontier) frontiers.set(id, structuredClone(frontier)); else frontiers.delete(id);
+      return true;
+    },
     async claimObject(id, force = false): Promise<ObjectClaim> {
       const previous = known.get(id) ?? null;
       if (objectLeases.has(id)) return { claimed: false, known: previous, pending: true };
@@ -86,7 +99,7 @@ function workload(members: number, route: Route, paged = false) {
     },
     async knownObject(id) { return known.get(id) ?? null; },
   };
-  const service = new ConversationBackfillService({
+  const newService = () => new ConversationBackfillService({
     claims, isLocalUrl: () => false,
     fetch: async ({ url }: RemoteFetchRequest): Promise<RemoteFetchResult> => {
       requests.push(url);
@@ -98,11 +111,13 @@ function workload(members: number, route: Route, paged = false) {
   });
   const sink: ConversationBackfillSink = {
     screen: async () => null,
-    publish: async p => { published.add(p.objectId); },
+    publish: async p => { published.add(p.objectId); publicationCounts.set(p.objectId, (publicationCounts.get(p.objectId) ?? 0) + 1); },
   };
   return {
-    requests, published, threadClaims,
-    run: () => service.trigger({ postId: ROOT, includeNewThreads: true }, sink),
+    requests, published, threadClaims, publicationCounts, frontiers, ids,
+    // A replacement service instance for every pass models a process restart
+    // over the same retained fixture claims, not live Valkey durability.
+    run: () => newService().trigger({ postId: ROOT, includeNewThreads: true }, sink),
   };
 }
 
@@ -146,8 +161,17 @@ export async function measureConversationBudget() {
       pass, requests: result.requests, uniqueMembers: paged.published.size,
       recall: paged.published.size / 1000, truncated: result.truncated,
       page51Requested: requested.includes(ROOT + "/context/51"),
+      duplicatePublications: [...paged.publicationCounts.values()].reduce((sum,n) => sum + Math.max(0,n-1),0),
+      continuationPending: result.continuationPending === true,
+      incomplete: result.incomplete,
     });
   }
+  const expected = new Set(paged.ids);
+  const falsePositives = [...paged.published].filter(id => !expected.has(id)).length;
+  const falseNegatives = paged.ids.filter(id => !paged.published.has(id)).length;
+  const duplicates = [...paged.publicationCounts.values()].reduce((sum,n)=>sum+Math.max(0,n-1),0);
+  const qualified = falsePositives === 0 && falseNegatives === 0 && duplicates === 0 && passes.at(-1)?.truncated === false
+    && passes.at(-1)?.incomplete === false && paged.frontiers.size === 0;
   return {
     scope: "in-memory-origin-fixture-actual-service",
     performanceGrade: "U" as const,
@@ -155,9 +179,46 @@ export async function measureConversationBudget() {
     scenarios,
     paged: {
       expectedMembers: 1000, pageCount: 100, pageSize: 10, passes,
-      // Distinct from the current legacy real-peer correctness gate. Known
-      // continuation limitations must not be misreported as qualified.
-      resumptionGrade: paged.published.size === 1000 ? "A" as const : "F" as const,
+      falsePositives, falseNegatives, duplicatePublications: duplicates, retainedFrontiers: paged.frontiers.size,
+      // Separate from the real-peer, persistence, and scale gates.
+      resumptionGrade: qualified ? "A" as const : "F" as const,
     },
   };
+}
+
+
+/**
+ * Drive the actual recheck scheduler with the actual 1,000-member service
+ * fixture, respecting its configured cooldown rather than clearing the
+ * simulated thread claim at arbitrary retry times. Integration CI supplies
+ * a real Valkey queue; unit tests use the existing deterministic adapter.
+ */
+export async function measureScheduledConversationBudget(redis: ConversationRecheckRedis) {
+  const limits=DEFAULT_CONVERSATION_BACKFILL_LIMITS;
+  const fixture=workload(1000,"context",true);
+  let now=1_000_000, premature=0, invocations=0;
+  let nextAllowed=now+limits.threadCooldownSeconds*1000;
+  const first=await fixture.run();
+  if(!first?.continuationPending)throw new Error("fixture did not retain a continuation");
+  const counts=[fixture.published.size];
+  const recheck=new ConversationRecheck(redis,{now:()=>now});
+  recheck.register("ap",async id=>{
+    invocations++;
+    if(id!==ROOT)throw new Error("continuation scheduled wrong root");
+    if(now<nextAllowed){premature++;return recheckCooldown(limits.threadCooldownSeconds);}
+    fixture.threadClaims.clear();
+    const result=await fixture.run();
+    if(!result)throw new Error("fixture did not run");
+    counts.push(fixture.published.size);
+    nextAllowed=now+(result.cooldownRetrySeconds??limits.threadCooldownSeconds)*1000;
+    return apBackfillRecheckOutcome(result,limits.threadCooldownSeconds);
+  });
+  const scheduled=await recheck.scheduleSoon("ap",ROOT,first.cooldownRetrySeconds);
+  const polls:number[]=[];
+  for(const delay of [120_000,780_000,600_000,300_000]){
+    now+=delay;polls.push(await recheck.pollOnce());
+  }
+  const duplicates=[...fixture.publicationCounts.values()].reduce((n,count)=>n+Math.max(0,count-1),0);
+  return {scheduled,counts,polls,premature,invocations,duplicates,retainedFrontiers:fixture.frontiers.size,
+    grade:scheduled && counts.length===3 && counts.at(-1)===1000 && !premature && duplicates===0 && fixture.frontiers.size===0 ? "A":"F"};
 }

@@ -2,10 +2,30 @@ import { randomUUID } from "node:crypto";
 import { Redis } from "ioredis";
 import { describe, expect, it } from "vitest";
 import { ConversationRecheck, recheckCooldown, type ConversationRecheckRedis } from "./ConversationRecheck.js";
+import { measureScheduledConversationBudget } from "../../interop/ap/conversationBackfillBudgetEvidence.js";
 
 const url = process.env["CONVERSATION_RECHECK_REDIS_URL"];
 
 describe.skipIf(!url)("conversation recheck on real Valkey", () => {
+  it("automatically completes the 1,000-member public frontier on the existing Valkey recheck queue",async()=>{
+    const redis=new Redis(url!);
+    const prefix=`test:scheduled-context-frontier:${randomUUID()}:`;
+    const keys=new Set<string>();
+    const adapter:ConversationRecheckRedis={eval:async(script,n,...args)=>{
+      const names=args.slice(0,n).map(key=>prefix+String(key));
+      names.forEach(key=>keys.add(key));
+      return redis.eval(script,n,...names,...args.slice(n));
+    }};
+    try{
+      const evidence=await measureScheduledConversationBudget(adapter);
+      expect(evidence).toEqual({scheduled:true,counts:[500,999,1000],polls:[0,1,0,1],premature:0,invocations:2,duplicates:0,retainedFrontiers:0,grade:"A"});
+      expect(await redis.zcard(prefix+"conversation-recheck:v2:due:ap")).toBe(0);
+    }finally{
+      if(keys.size)await redis.del(...keys);
+      await redis.quit();
+    }
+  });
+
   it("keeps active work in the bounded queue, recovers it after expiry, fences a stale worker and bounds crash retries", async () => {
     const redis = new Redis(url!);
     const prefix = `test:conversation-recheck:${randomUUID()}:`;

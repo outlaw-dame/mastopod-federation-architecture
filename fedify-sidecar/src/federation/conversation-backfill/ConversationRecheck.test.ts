@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { ConversationRecheck, recheckCooldown } from "./ConversationRecheck.js";
+import {measureScheduledConversationBudget} from "../../interop/ap/conversationBackfillBudgetEvidence.js";
 
 /** Stand-in for the scheduler scripts, over maps; real Valkey is covered separately. */
 function fakeRedis() {
@@ -61,6 +62,13 @@ function fakeRedis() {
 }
 
 describe("conversation recheck", () => {
+  it("automatically completes the 1,000-member frontier without wasting a cooldown attempt",async()=>{
+    const redis=fakeRedis();
+    const evidence=await measureScheduledConversationBudget(redis);
+    expect(evidence).toEqual({scheduled:true,counts:[500,999,1000],polls:[0,1,0,1],premature:0,invocations:2,duplicates:0,retainedFrontiers:0,grade:"A"});
+    expect(redis.zsets.get("conversation-recheck:v2:due:ap")?.size).toBe(0);
+  });
+
   it("looks again once, after the delay, through the protocol's backfill", async () => {
     let now = 1_000_000;
     const recheck = new ConversationRecheck(fakeRedis(), { delaySeconds: 3600, now: () => now });

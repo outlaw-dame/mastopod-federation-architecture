@@ -186,6 +186,7 @@ npm exec -- vitest run \
   src/federation/tests/apRefs.test.ts \
   src/federation/tests/ConversationBackfillService.test.ts \
   src/remote-fetch/RemoteFetchService.test.ts \
+  src/federation/conversation-backfill/PublicContextFrontier.test.ts \
   src/discovery/TopicModel.test.ts \
   src/discovery/TopicClassifier.test.ts \
   src/at-adapter/tests/AtIngressFollowedTags.test.ts \

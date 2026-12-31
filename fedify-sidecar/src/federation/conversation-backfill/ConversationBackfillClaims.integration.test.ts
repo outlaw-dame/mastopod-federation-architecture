@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Redis } from "ioredis";
 import { describe, expect, it, vi } from "vitest";
+import { frontierHash, type PublicContextFrontier } from "./PublicContextFrontier.js";
 import { RedisConversationBackfillClaims, type ConversationBackfillRedis } from "./ConversationBackfillService.js";
 
 const url = process.env["CONVERSATION_RECHECK_REDIS_URL"];
@@ -93,6 +94,13 @@ describe.skipIf(!url)("conversation object claims on real Valkey", () => {
       const first = await a.claimThread(id, 900);
       expect(first).not.toBeNull();
       expect(await b.claimThread(id, 900)).toBeNull();
+      const page = id + "/context/1", nextPage = id + "/context/2";
+      const frontier: PublicContextFrontier = { v:1, scope:frontierHash(id), headDigest:frontierHash("page1"),
+        anchorPage:page, anchorDigest:frontierHash("page1"), nextPage, visited:[frontierHash(page)] };
+      expect(await a.writePublicContextFrontier(id, first!, frontier)).toBe(true);
+      const frontierKey = name(`ap:conv-backfill:v1:public-context-frontier:${hash(id)}`);
+      expect(await redis.ttl(frontierKey)).toBeGreaterThan(21_500);
+      expect(await b.readPublicContextFrontier(id, "wrong")).toEqual({owned:false,frontier:null});
       // Simulate elapsed cooldown while the active crawl is still renewed.
       await redis.pexpire(cooldown, 1);
       await vi.waitFor(async () => expect(await redis.exists(cooldown)).toBe(0));
@@ -106,6 +114,10 @@ describe.skipIf(!url)("conversation object claims on real Valkey", () => {
       expect(second).not.toBe(first);
       expect(await a.renewThread(id, first!)).toBe(false);
       expect(await a.finishThread(id, first!, 120)).toBe(false);
+      expect(await a.writePublicContextFrontier(id, first!, null)).toBe(false);
+      expect(await b.readPublicContextFrontier(id, second!)).toEqual({owned:true,frontier});
+      expect(await b.writePublicContextFrontier(id, second!, null)).toBe(true);
+      expect(await redis.exists(frontierKey)).toBe(0);
       expect(await redis.ttl(cooldown)).toBeGreaterThan(890);
       expect(await b.finishThread(id, second!, 120)).toBe(true);
       expect(await redis.exists(lease)).toBe(0);

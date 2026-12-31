@@ -51,7 +51,7 @@ import type {
 import { DEFAULT_CONVERSATION_BACKFILL_LIMITS, verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import type { PodCounts } from "../discovery/CountsRefresh.js";
 import { extractQuoteUri, readOriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
-import { recheckCooldown, type ConversationRecheck } from "../federation/conversation-backfill/ConversationRecheck.js";
+import { apBackfillRecheckOutcome, type ConversationRecheck } from "../federation/conversation-backfill/ConversationRecheck.js";
 import type { OriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { OriginReconciliationService } from "../federation/origin-reconciliation/OriginReconciliationService.js";
 import type { MRFAdminStore } from "../admin/mrf/store.js";
@@ -783,9 +783,9 @@ export class InboundWorker {
         if (result?.threadKey && result.threadKey !== postId && backfill.isLocal(result.threadKey)) void recheck.schedule("ap", postId);
         // Cooldown is a deferral rather than successful completion. Retry
         // transient incomplete passes under the existing bounded recheck
-        // policy, but do not repeatedly restart budget-truncated page chains.
-        if (result?.skippedCooldown) return recheckCooldown(result.cooldownRetrySeconds ?? DEFAULT_CONVERSATION_BACKFILL_LIMITS.threadCooldownSeconds);
-        return result?.incomplete && !result.truncated ? null : result;
+        // policy. Only a fenced, persisted public frontier permits retrying a
+        // truncated page chain; do not repeatedly restart a legacy prefix.
+        return apBackfillRecheckOutcome(result, DEFAULT_CONVERSATION_BACKFILL_LIMITS.threadCooldownSeconds);
       });
     }
   }
@@ -2616,7 +2616,8 @@ export class InboundWorker {
     const recheck = this.config.conversationRecheck;
     const id = input.postId ?? (input.deliveredPost!["id"] as string);
     service.trigger({ ...input, onBusy: () => void recheck?.scheduleSoon("ap", id) }, this.conversationBackfillSink(envelopeId)).then((result) => {
-      if (result?.incomplete && !result.truncated && !result.skippedCooldown) void recheck?.scheduleSoon("ap", id);
+      if (result?.continuationPending && result.threadKey) void recheck?.scheduleSoon("ap", result.threadKey, result.cooldownRetrySeconds ?? DEFAULT_CONVERSATION_BACKFILL_LIMITS.threadCooldownSeconds);
+      else if (result?.incomplete && !result.truncated && !result.skippedCooldown) void recheck?.scheduleSoon("ap", id);
       // In a conversation that starts here, what others answer to this reply isn't delivered to us either.
       if (result?.threadKey && input!.deliveredPost && service.isLocal(result.threadKey)) void recheck?.schedule("ap", id);
     }).catch((err: unknown) => {
@@ -2690,7 +2691,8 @@ export class InboundWorker {
     url.hash = "";
     const id = url.href;
     service.trigger({ postId: id, includeNewThreads: true, onBusy: () => void this.config.conversationRecheck?.scheduleSoon("ap", id) }, this.conversationBackfillSink(`open:${id}`)).then((result) => {
-      if (result?.incomplete && !result.truncated && !result.skippedCooldown) void this.config.conversationRecheck?.scheduleSoon("ap", id);
+      if (result?.continuationPending && result.threadKey) void this.config.conversationRecheck?.scheduleSoon("ap", result.threadKey, result.cooldownRetrySeconds ?? DEFAULT_CONVERSATION_BACKFILL_LIMITS.threadCooldownSeconds);
+      else if (result?.incomplete && !result.truncated && !result.skippedCooldown) void this.config.conversationRecheck?.scheduleSoon("ap", id);
     }).catch((err: unknown) => {
       logger.warn("[conversation-backfill] thread refresh error (swallowed)", {
         postId: id,
