@@ -149,7 +149,7 @@ docker run -d --name "$app" --network "$network" --network-alias forte-managed.t
   -v "$work/htconfig.php:/var/www/html/.htconfig.php:ro" \
   -v "$work/apache.conf:/etc/apache2/sites-enabled/forte-fixture.conf:ro" \
   "$tag" sh -ec 'update-ca-certificates >/dev/null; apache2-foreground' >/dev/null
-step native-apache-trusted-https-readiness
+step native-apache-trusted-https-transport-only
 # Host published ports are intentionally not usable on the isolated internal
 # bridge. Run a separate pinned observer on that same bridge, with only public
 # proof evidence/CA and locked verifier dependencies mounted. No private key,
@@ -168,7 +168,7 @@ observe(){
     -v "$work/public:/proof/evidence:rw" "$NODE_IMAGE" node "$@"
 }
 ready_https(){
-  observe -e 'const dns=require("node:dns").promises; const wait=()=>new Promise(r=>setTimeout(r,1000)); (async()=>{let status=0,code="none";for(let i=0;i<40;i++){try{const a=await dns.lookup("forte-managed.test",{all:true,family:4});if(a.length!==1||a[0].address!==process.env.FORTE_EXPECTED_IP)throw Object.assign(Error(),{code:"WRONG_DNS"});const r=await fetch("https://forte-managed.test/",{redirect:"manual",signal:AbortSignal.timeout(3000)});status=r.status;await r.body?.cancel();if(status>=200&&status<400){console.log("actual isolated native HTTPS root status="+status+" exact private DNS");return;}}catch(e){code=e.cause?.code??e.code??e.name;}await wait();}console.error("native HTTPS root unavailable: status="+status+" class="+code);process.exit(1);})().catch(()=>process.exit(1));'
+  observe -e 'const dns=require("node:dns").promises; const wait=()=>new Promise(r=>setTimeout(r,1000)); (async()=>{let status=0,code="none";for(let i=0;i<40;i++){try{const a=await dns.lookup("forte-managed.test",{all:true,family:4});if(a.length!==1||a[0].address!==process.env.FORTE_EXPECTED_IP)throw Object.assign(Error(),{code:"WRONG_DNS"});const r=await fetch("https://forte-managed.test/",{redirect:"manual",signal:AbortSignal.timeout(3000)});status=r.status;await r.body?.cancel();if(status>=100&&status<=599){console.log("actual isolated TLS transport root status="+status+" exact private DNS; NOT native actor readiness");return;}}catch(e){code=e.cause?.code??e.code??e.name;}await wait();}console.error("native HTTPS transport unavailable: status="+status+" class="+code);process.exit(1);})().catch(()=>process.exit(1));'
 }
 ready_https
 # Native schema starts empty, native helper creates only disposable identities/posts.
@@ -191,7 +191,7 @@ step native-channel-withdrawal
 docker exec --user www-data -e FORTE_MANAGED_FIXTURE=disposable-confirmed "$app" php /opt/forte-proof/PrepareNativeAuthority.php withdraw "${dids[0]}" "${dids[1]}" > "$work/public/withdrawal.out"
 step native-app-restart
 docker restart "$app" >/dev/null
-step native-apache-trusted-https-readiness
+step native-apache-trusted-https-transport-only
 ready_https
 step native-fresh-authority-after-withdrawal
 observe /proof/VerifyNativeAuthority.mjs /proof/evidence/manifest.json /proof/evidence/old-authority.json withdrawn

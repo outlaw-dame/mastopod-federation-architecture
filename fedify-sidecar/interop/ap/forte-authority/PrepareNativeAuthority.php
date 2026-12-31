@@ -45,6 +45,11 @@ check_fixture(z_root() === 'https://forte-managed.test', 'unexpected fixture ori
 check_fixture((int)Config::Get('system', 'directory_mode') === DIRECTORY_MODE_STANDALONE, 'isolated directory required');
 check_fixture(!Config::Get('system','object_sign_mldsa'), 'single suite fixture only');
 check_fixture(!Config::Get('system','accept_unsigned_relay'), 'unsigned relay forbidden');
+// The first anonymous HTTP transport probe can be 403 before the native
+// application is initialized. Invoke the incumbent native setup routine,
+// which creates the system channel and checks the actual schema revision.
+fixture_phase('native-check-config-and-system-channel');
+check_config();
 Channel::create_system();
 check_fixture(Channel::get_system(), 'native system channel creation');
 check_fixture((int)Config::Get('system','db_version') === DB_UPDATE_VERSION, 'native schema revision');
