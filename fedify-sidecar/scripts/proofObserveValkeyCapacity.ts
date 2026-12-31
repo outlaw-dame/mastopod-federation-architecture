@@ -61,3 +61,67 @@ try {
 } finally {
   if (client.isOpen) await client.quit();
 }
+
+
+// Separate logical media database on the same disposable CI broker. The
+// marker is metadata for one real pending entry, never another unit of work.
+const media = createClient({ url: "redis://127.0.0.1:16400/5", socket: { reconnectStrategy: false } });
+media.on("error", () => undefined);
+const mediaStream = "media:fetch";
+const markerKey = mediaStream + ":pending-terminal";
+const mediaGroup = "sensitive-media-group-fixture";
+const mediaConsumer = "sensitive-media-consumer-fixture";
+const readOnly = ["INFO","DBSIZE","TYPE","MEMORY","XLEN","ZCARD","HLEN","XINFO","XPENDING","SCAN"];
+try {
+  await media.connect();
+  assert(await media.dbSize() === 0, "nonempty media diagnostic fixture");
+  await media.xGroupCreate(mediaStream, mediaGroup, "0", { MKSTREAM: true });
+  const markerId = await media.xAdd(mediaStream, "*", { payload: secret });
+  await media.xReadGroup(mediaGroup, mediaConsumer, [{ key: mediaStream, id: ">" }], { COUNT: 1 });
+  await media.hSet(markerKey, markerId, secret);
+  const before = await media.xPending(mediaStream, mediaGroup);
+  let commands = 0;
+  const result = await observeValkeyCapacity(args => {
+    commands++;
+    assert(readOnly.includes(args[0]!), "nonread media observation command");
+    return media.sendCommand(args);
+  }, "media");
+  const after = await media.xPending(mediaStream, mediaGroup);
+  const terminal = result.lanes.find(l => l.lane === "fetch_pending_terminal");
+  const ready = result.lanes.find(l => l.lane === "fetch");
+  const markerLanes = result.lanes.filter(l => l.kind === "terminal_metadata");
+  const actualBytes = Number(await media.sendCommand(["MEMORY","USAGE",markerKey,"SAMPLES","5"]));
+  assert(result.logicalDatabase === 5 && result.databaseKeys === 2 && result.lanes.length === 19 &&
+    markerLanes.length === 6 && result.sample.keys === 2 && result.sample.iterations <= 3 && commands <= 100 &&
+    result.sample.extrapolated === false, "media observation exceeded fixed scope");
+  assert(ready?.count === 1 && ready.groupCount === 1 && ready.groups?.[0]?.pending === 1 &&
+    terminal?.exists === true && terminal.count === 1 && terminal.memoryBytes === actualBytes &&
+    actualBytes > 0 && terminal.groups === null && terminal.groupCount === null,
+    "terminal marker or real PEL count/allocated bytes wrong");
+  assert(markerLanes.filter(l => l !== terminal).every(l => l.exists === false && l.count === 0 && l.memoryBytes === 0),
+    "absent terminal hash did not report explicit zero");
+  assert(before.pending === after.pending && await media.xLen(mediaStream) === 1 &&
+    await media.hLen(markerKey) === 1 && await media.hGet(markerKey, markerId) === secret, "observation changed media work or marker");
+
+  // ACL uncertainty is distinct from a verified absent key. Other permitted
+  // reads still complete, including the bounded anonymous sample.
+  const denied = await observeValkeyCapacity(args => {
+    if (args.includes(markerKey)) return Promise.reject(Error(secret));
+    assert(readOnly.includes(args[0]!), "nonread media denial-path command");
+    return media.sendCommand(args);
+  }, "media");
+  const deniedMarker = denied.lanes.find(l => l.lane === "fetch_pending_terminal");
+  assert(denied.failedReads > 0 && deniedMarker?.exists === null && deniedMarker.memoryBytes === null &&
+    deniedMarker.count === null, "denied marker observation falsely reported zero");
+  for (const encoded of [JSON.stringify(result), JSON.stringify(denied)]) {
+    for (const value of [secret, mediaGroup, mediaConsumer, markerKey, mediaStream, markerId]) {
+      assert(!encoded.includes(value), "private media marker or identity leaked");
+    }
+  }
+  console.log(JSON.stringify({ mediaTerminalMetadataCount: terminal.count, mediaTerminalMetadataBytes: terminal.memoryBytes,
+    mediaReadyCount: ready.count, mediaPendingCount: ready.groups[0]?.pending, mediaTerminalLanes: markerLanes.length,
+    unchangedPending: before.pending === after.pending, absentMarkerZero: true, deniedMarkerUnknown: true, commands,
+    rawMarkerLeaks: 0, noBacklogDoubleCount: true }));
+} finally {
+  if (media.isOpen) await media.quit();
+}

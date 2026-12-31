@@ -3,6 +3,7 @@ export interface MediaPipelineErrorOptions {
   message: string;
   retryable?: boolean;
   statusCode?: number;
+  retryNotBeforeMs?: number;
   cause?: unknown;
 }
 
@@ -10,6 +11,7 @@ export class MediaPipelineError extends Error {
   public readonly code: string;
   public readonly retryable: boolean;
   public readonly statusCode?: number;
+  public readonly retryNotBeforeMs?: number;
   public override readonly cause?: unknown;
 
   public constructor(options: MediaPipelineErrorOptions) {
@@ -18,6 +20,7 @@ export class MediaPipelineError extends Error {
     this.code = options.code;
     this.retryable = options.retryable ?? false;
     this.statusCode = options.statusCode;
+    this.retryNotBeforeMs = options.retryNotBeforeMs;
     this.cause = options.cause;
   }
 }
