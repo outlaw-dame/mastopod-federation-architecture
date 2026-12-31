@@ -71,6 +71,7 @@ function setup(opts: {
   memoryWebhookUrl?: string;
   backfill?: boolean;
   threadKey?: string;
+  backfillResult?: { threadKey: string; incomplete?: boolean; truncated?: boolean; skippedCooldown?: boolean; cooldownRetrySeconds?: number };
   unaddressedPacks?: { observe: (activity: any, actor: string) => Promise<void> };
   stories?: { receive: (activity: any, actor: string) => Promise<{ success: boolean; error?: string } | null> };
 } = {}) {
@@ -94,7 +95,7 @@ function setup(opts: {
   const conversationBackfillService = {
     trigger: vi.fn(async (input: ConversationBackfillTrigger, sink: ConversationBackfillSink) => {
       triggers.push({ input, sink });
-      return opts.threadKey ? { threadKey: opts.threadKey } : null;
+      return opts.backfillResult ?? (opts.threadKey ? { threadKey: opts.threadKey } : null);
     }),
     isLocal: (url: string) => new URL(url).hostname === "local.example",
   } as any;
@@ -198,6 +199,25 @@ describe("Inbound worker — conversation backfill", () => {
     const ours = setup({ threadKey: "https://local.example/ana/data/1" });
     await ours.worker.run(create);
     await vi.waitFor(() => expect(ours.conversationRecheck.schedule).toHaveBeenCalledWith("ap", POST));
+  });
+
+  it("defers transient and cooldown-skipped rechecks without retrying truncated page chains", async () => {
+    for (const [flags, retry] of [
+      [{ skippedCooldown: true, cooldownRetrySeconds: 900 }, true],
+      [{ incomplete: true, truncated: false }, true],
+      [{ incomplete: true, truncated: true }, false],
+      [{ incomplete: false, truncated: false }, false],
+    ] as const) {
+      const result = { threadKey: POST, ...flags };
+      const fixture = setup({ backfillResult: result });
+      const handler = fixture.conversationRecheck.register.mock.calls[0][1];
+      expect(await handler(POST)).toEqual("skippedCooldown" in flags
+        ? { kind: "thread-cooldown", retryAfterSeconds: 900 }
+        : retry ? null : result);
+    }
+    const fixture = setup({ backfillResult: { threadKey: POST, incomplete: true } });
+    fixture.worker.refreshConversation(POST);
+    await vi.waitFor(() => expect(fixture.conversationRecheck.scheduleSoon).toHaveBeenCalledWith("ap", POST));
   });
 
   it("takes a deleted post out of search when Memory knows whose it was", async () => {

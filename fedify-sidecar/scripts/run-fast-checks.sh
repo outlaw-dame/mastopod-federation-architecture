@@ -170,6 +170,7 @@ npm exec -- vitest run \
   src/signing/tests/ActivityPubHttpSignatureGoldenVectors.test.ts \
   src/core-domain/identity/RedisIdentityBindingRepository.test.ts \
   src/interop/ap/FixtureMetadata.test.ts \
+  src/interop/ap/PieFedSourceAcquisition.test.ts \
   src/interop/ap/FixtureBoundaryRunner.test.ts \
   src/interop/ap/FixtureCorpus.test.ts \
   src/interop/ap/conversationBackfillEvidence.test.ts \
