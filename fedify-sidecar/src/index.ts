@@ -4359,7 +4359,7 @@ async function main() {
           const meta = await blobStore.getBlobMetadata(did, cid);
           const cdnUrl = meta && blobStore.publicUrl ? await blobStore.publicUrl(cid, meta.mimeType) : null;
           if (cdnUrl) return cdnUrl;
-          const origin = config.atOauthResourceServerOrigin;
+          const origin = binding.atprotoPdsEndpoint ?? config.atOauthResourceServerOrigin;
           if (!origin) return null;
           const url = new URL("/xrpc/com.atproto.sync.getBlob", origin);
           url.searchParams.set("did", did);
@@ -5235,7 +5235,7 @@ async function main() {
           preferences: atPreferencesService,
           repoStatus: (did) => podRepo.getRepoStatus(did),
           maxBlobBytes: AT_BLOB_MAX_BYTES,
-          addOldPosts: async (canonicalAccountId) => oldPostsPublisher?.add(canonicalAccountId),
+          addOldPosts: async (canonicalAccountId, options) => oldPostsPublisher?.add(canonicalAccountId, options),
           logger: { error: (meta, message) => logger.error(meta, message) },
         });
 

@@ -4,7 +4,8 @@
  * The move takes in the account's ATProto repository as it is and announces nothing. When it is finished, this goes
  * through the posts in it, oldest first and one at a time, and hands each to the account's Pod marked `quiet`: the Pod
  * stores it under the day it was written, and neither delivers it nor notifies anyone. The account's profile (name,
- * bio, pictures) goes first, as a normal profile change. Likes and reposts are not repeated.
+ * bio, pictures) goes first, as a normal profile change. Likes and reposts are not repeated. Pictures that reach this
+ * server only after the move (`mediaArrived`) are sent to the profile once more: other servers found none before.
  *
  * Where it stands is kept in Redis after every post, so that a restart goes on from there. A post is never added twice:
  * the Pod answers a repeat with the first answer, and a post with a PostLink is passed over. What the account writes
@@ -57,7 +58,7 @@ export interface OldPostsPublisherDeps {
   repo: Pick<PodRepoClient, "listRecords" | "getRepoStatus">;
   /** What OwnPostPublisher works with; this marks what it hands over as quiet. */
   publishing: OwnPostPublisherDeps;
-  profile?: Pick<OwnActionPublisher, "publish">;
+  profile?: Pick<OwnActionPublisher, "publish" | "publishPictures">;
   didOf(canonicalAccountId: string): Promise<string | null>;
   logger: {
     info(message: string, meta?: Record<string, unknown>): void;
@@ -94,8 +95,8 @@ export class OldPostsPublisher {
     });
   }
 
-  /** The account has moved here: its old posts are next. May be said again. */
-  async add(canonicalAccountId: string): Promise<void> {
+  /** The account has moved here: its old posts are next. May be said again, also when pictures came later. */
+  async add(canonicalAccountId: string, { mediaArrived = false }: { mediaArrived?: boolean } = {}): Promise<void> {
     const did = await this.deps.didOf(canonicalAccountId);
     if (!did) throw new Error("The account that moved here has no identity binding yet");
     const state: OldPostsState = {
@@ -107,7 +108,9 @@ export class OldPostsPublisher {
       failed: 0,
     };
     // Kept when it is done too, so that hearing of the move again starts nothing over.
-    if ((await this.deps.redis.set(this.key(did), JSON.stringify(state), "NX")) !== "OK") return;
+    const first = (await this.deps.redis.set(this.key(did), JSON.stringify(state), "NX")) === "OK";
+    if (!first && !mediaArrived) return;
+    if (!first) await this.deps.redis.set(this.key(`${did}:pictures`), new Date(this.now()).toISOString());
     await this.deps.redis.sadd(this.key("waiting"), did);
     this.schedule(0);
   }
@@ -156,6 +159,7 @@ export class OldPostsPublisher {
     const status = raw ? await this.deps.repo.getRepoStatus(did).catch(goneIsNull) : null;
     if (!raw || !status) {
       await this.deps.redis.srem(this.key("waiting"), did);
+      await this.deps.redis.del(this.key(`${did}:pictures`));
       return;
     }
     // Turned off by the person for now: the posts wait with it.
@@ -163,14 +167,16 @@ export class OldPostsPublisher {
     const state = JSON.parse(raw) as OldPostsState;
 
     if (!state.profileDone) {
-      const { records } = await this.deps.repo.listRecords({ did, collection: PROFILE, limit: 1 });
-      const profile = records[0];
-      if (profile && this.deps.profile) {
-        const op = this.opOf(profile);
-        await this.dealWith(state, did, profile.uri, () => this.deps.profile!.publish(this.commitOf(did, state, op), op));
-      }
+      await this.withProfile(state, did, (profile, op) => profile.publish(this.commitOf(did, state, op), op));
       state.profileDone = true;
       await this.save(did, state);
+    }
+    const arrived = await this.deps.redis.get(this.key(`${did}:pictures`));
+    if (arrived) {
+      await this.withProfile(state, did, (profile, op) =>
+        profile.publishPictures({ ...this.commitOf(did, state, op), rev: `pictures-${arrived}`, emittedAt: arrived }, op),
+      );
+      await this.deps.redis.del(this.key(`${did}:pictures`));
     }
 
     for (;;) {
@@ -197,11 +203,25 @@ export class OldPostsPublisher {
       if (!page.cursor) break;
     }
     await this.deps.redis.srem(this.key("waiting"), did);
+    // Said while the posts were being added: the next turn sees to it.
+    if (await this.deps.redis.get(this.key(`${did}:pictures`))) await this.deps.redis.sadd(this.key("waiting"), did);
     this.deps.logger.info("An account's old posts are on its fediverse profile", {
       did,
       added: state.added,
       failed: state.failed,
     });
+  }
+
+  private async withProfile(
+    state: OldPostsState,
+    did: string,
+    send: (publisher: NonNullable<OldPostsPublisherDeps["profile"]>, op: AtCommitV1["ops"][number]) => Promise<void>,
+  ): Promise<void> {
+    const { profile } = this.deps;
+    const { records } = await this.deps.repo.listRecords({ did, collection: PROFILE, limit: 1 });
+    const record = records[0];
+    if (!record || !profile) return;
+    await this.dealWith(state, did, record.uri, () => send(profile, this.opOf(record)));
   }
 
   /** One record. When the Pod can't take it now, the account waits; any other failure is the post's own: it is left out. */

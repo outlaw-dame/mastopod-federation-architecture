@@ -33,6 +33,13 @@ export class OwnActionPublisher {
     else await this.deps.actions.written(commit.did, op.collection, subject, op.rkey);
   }
 
+  /** The pictures of a profile that went out before they were here: they are sent once more. */
+  async publishPictures(commit: AtCommitV1, op: Op): Promise<void> {
+    const { avatar, banner } = profileOf(op.record ?? {});
+    const pictures: ProfileField[] = [...(avatar ? ["icon" as const] : []), ...(banner ? ["image" as const] : [])];
+    if (pictures.length > 0) await this.process(commit, op, new ProfileChangePort(new PodPublishPort(this.deps), pictures));
+  }
+
   private async publishProfile(commit: AtCommitV1, op: Op): Promise<void> {
     // Without a profile record the account's fediverse profile stays as it is.
     if (op.action === "delete" || !op.record) return;

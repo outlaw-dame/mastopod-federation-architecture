@@ -7,8 +7,9 @@
  *        only answers: the account's own writes say from then on which record names which blob.
  *   PUT  /api/internal/atproto/move-in/blob         ?did&cid   the blob's exact bytes, with its media type
  *   POST /api/internal/atproto/move-in/preferences  {did, preferences}
- *   POST /api/internal/atproto/move-in/finished     {canonicalAccountId}   the account is active now: its
- *        preferences are announced, and its old posts go to its fediverse profile (OldPostsPublisher)
+ *   POST /api/internal/atproto/move-in/finished     {canonicalAccountId, mediaArrived?}   the account is active now:
+ *        its preferences are announced, and its old posts go to its fediverse profile (OldPostsPublisher).
+ *        mediaArrived: said again, since pictures that were missing are here now
  *   POST /api/internal/atproto/move-in/forget       {did}   the move was called off: drop its blobs and preferences
  *
  * All take the Pod's bearer token. Every step may be repeated. `preferences` and `forget` are refused once the account
@@ -37,7 +38,7 @@ export interface AtMoveInRouteDeps {
   repoStatus: (did: string) => Promise<PodRepoStatus>;
   maxBlobBytes: number;
   /** Puts the account's old posts on its fediverse profile, in the background. */
-  addOldPosts?: (canonicalAccountId: string) => Promise<void>;
+  addOldPosts?: (canonicalAccountId: string, options?: { mediaArrived?: boolean }) => Promise<void>;
   logger?: { error: (meta: object, message: string) => void };
 }
 
@@ -127,9 +128,9 @@ export function registerAtMoveInRoutes(app: FastifyInstance, deps: AtMoveInRoute
   }));
 
   app.post(`${PREFIX}/finished`, answer(async (request) => {
-    const { canonicalAccountId } = bodyOf(request.body);
+    const { canonicalAccountId, mediaArrived } = bodyOf(request.body);
     if (typeof canonicalAccountId !== 'string') throw invalid('canonicalAccountId is required');
-    await deps.addOldPosts?.(canonicalAccountId);
+    await deps.addOldPosts?.(canonicalAccountId, { mediaArrived: mediaArrived === true });
     await deps.preferences.announceImported(canonicalAccountId);
     return { ok: true };
   }));

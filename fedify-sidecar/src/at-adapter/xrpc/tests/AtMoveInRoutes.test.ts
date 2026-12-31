@@ -103,7 +103,9 @@ describe('taking in an account that moves here', () => {
   it('has the old posts put on the fediverse profile, also when the preferences could not be announced', async () => {
     // No binding is known here, so the announcement fails, and the Pod asks again.
     expect((await post('finished', { canonicalAccountId: 'acct-1' })).statusCode).not.toBe(200);
-    expect(addOldPosts).toHaveBeenCalledWith('acct-1');
+    expect(addOldPosts).toHaveBeenCalledWith('acct-1', { mediaArrived: false });
+    await post('finished', { canonicalAccountId: 'acct-1', mediaArrived: true });
+    expect(addOldPosts).toHaveBeenLastCalledWith('acct-1', { mediaArrived: true });
   });
 
   it('forgets a move that was called off', async () => {
