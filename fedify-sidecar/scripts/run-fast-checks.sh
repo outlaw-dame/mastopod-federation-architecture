@@ -187,6 +187,9 @@ npm exec -- vitest run \
   src/search/tests/PublicLexicalSearchBoundary.test.ts \
   src/utils/tests/searchConsent.test.ts \
   src/discovery/discovery.test.ts \
+  src/discovery/AccountAddress.test.ts \
+  src/discovery/AccountProfiles.test.ts \
+  src/discovery/PeopleSearch.test.ts \
   src/discovery/FollowedTags.test.ts \
   src/discovery/CountsRefresh.test.ts \
   src/discovery/ReactedPosts.test.ts \
