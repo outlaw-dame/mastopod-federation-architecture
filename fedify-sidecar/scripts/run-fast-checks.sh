@@ -167,6 +167,8 @@ npm exec -- vitest run \
   src/federation/tests/FedifyInboxSenderForgery.test.ts \
   src/federation/tests/FedifyInboxAuthenticatedContent.test.ts \
   src/delivery/tests/RawInboundIngressVerify.test.ts \
+  src/delivery/tests/ManagedOriginalWitnessReplay.test.ts \
+  src/remote-fetch/ManagedAssertionFreshRead.test.ts \
   src/federation/fep8fcf/RemoteKeyDocumentFetcher.test.ts \
   src/ops/ShutdownState.test.ts \
   src/ops/CriticalWorkerSupervisor.test.ts \
