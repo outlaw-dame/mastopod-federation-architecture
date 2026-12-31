@@ -170,18 +170,19 @@ export class PackSuggestions {
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, apPacks.length) }, apWorker));
     const sized = checked.filter((r) => live.has(r.pack.uri) && (r.members === null || r.members >= MIN_MEMBERS));
 
-    // The curator, checked once however many of their packs match.
-    const curators = [...new Map(sized.map((r) => [r.pack.curator, r.pack.protocol] as const)).entries()];
-    const stated = new Set(sized.filter((r) => r.stated).map((r) => r.pack.curator));
+    // The curator, checked once however many of their packs match. A pack stated as discoverable is asked about apart,
+    // so what it allows never carries over to the curator's other packs.
+    const askKey = (r: Ranked) => `${r.stated ? "stated" : "plain"} ${r.pack.curator}`;
+    const curators = [...new Map(sized.map((r) => [askKey(r), r] as const)).entries()];
     const allowed = new Map<string, string | null>();
     let next = 0;
     const worker = async () => {
       while (next < curators.length && now() < deadline) {
-        const [curator, protocol] = curators[next++]!;
+        const [ask, { stated, pack: { curator, protocol } }] = curators[next++]!;
         try {
           if (await screenRefuses(this.deps.screen, curator, this.deps.logger)) continue;
-          const answer = protocol === "ap" ? await this.deps.consent.checkActor(curator, { allowUnstated: stated.has(curator) }) : await this.deps.consent.checkDid(curator);
-          if (answer.ok) allowed.set(curator, answer.account.handle);
+          const answer = protocol === "ap" ? await this.deps.consent.checkActor(curator, { allowUnstated: stated }) : await this.deps.consent.checkDid(curator);
+          if (answer.ok) allowed.set(ask, answer.account.handle);
         } catch {
           // Left out: a curator who can't be checked is not suggested unchecked.
         }
@@ -190,7 +191,7 @@ export class PackSuggestions {
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, curators.length) }, worker));
 
     const result = sized
-      .filter((r) => allowed.has(r.pack.curator))
+      .filter((r) => allowed.has(askKey(r)))
       .map((r) => ({ r, score: r.match * 10 + Math.log1p(r.members ?? 0) + 2 * Math.log1p(r.joined ?? 0) }))
       .sort((a, b) => b.score - a.score)
       .slice(0, size)
@@ -198,7 +199,7 @@ export class PackSuggestions {
         uri: r.pack.uri,
         protocol: r.pack.protocol,
         curator: r.pack.curator,
-        curatorHandle: r.handle ?? allowed.get(r.pack.curator) ?? null,
+        curatorHandle: r.handle ?? allowed.get(askKey(r)) ?? null,
         name: r.pack.name,
         description: r.pack.description,
         members: r.members,

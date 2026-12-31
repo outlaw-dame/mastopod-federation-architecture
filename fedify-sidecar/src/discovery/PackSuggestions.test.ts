@@ -178,4 +178,14 @@ describe("pack search and packs whose maker's profile is silent", () => {
     await service.suggest(["art"], 10);
     expect(asked).toEqual({ [packs[0]!.curator]: { allowUnstated: true }, [packs[1]!.curator]: { allowUnstated: false } });
   });
+
+  it("keeps that to the pack that says so, not its maker's other packs", async () => {
+    const stated = kit(1, "Stated", { art: 3 });
+    const other = { ...kit(2, "Other", { art: 3 }), curator: stated.curator };
+    const { service } = await setup([stated, other], { originAnswers: { [stated.uri]: { ok: true, body: origin(stated, { discoverable: true }) } } });
+    const consent = (service as unknown as { deps: { consent: { checkActor: (id: string, options?: { allowUnstated?: boolean }) => Promise<ConsentAnswer> } } }).deps.consent;
+    const check = consent.checkActor;
+    consent.checkActor = async (id, options) => options?.allowUnstated ? check(id) : { ok: false, reason: "not_discoverable" } as unknown as ConsentAnswer;
+    expect((await service.suggest(["art"], 10)).map((p) => p.name)).toEqual(["Stated"]);
+  });
 });
