@@ -5880,15 +5880,16 @@ async function main() {
                   postCounts: relayPostCounts,
                   tagPosts: relayTagPosts,
                   feedCounts: relayFeedCounts,
-                  links: relayLinks && {
+                  // Finding packs people link to doesn't depend on counting links for Trending.
+                  links: relayLinks || packLinks ? {
                     counts: {
                       observe: (did, blocks) => {
-                        relayLinks.counts.observe(did, blocks);
+                        relayLinks?.counts.observe(did, blocks);
                         packLinks?.observeBlocks(blocks);
                       },
                     },
-                    posts: relayLinks.posts,
-                  },
+                    posts: { observe: (did, blocks, ops) => relayLinks?.posts.observe(did, blocks, ops) },
+                  } : undefined,
                   // AT_INGRESS_PREFILTER=false queues every relay frame again and filters afterwards.
                   prefilter: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_PREFILTER"] ?? ""),
                   // AT_RELAY_SINGLE=false listens to every configured relay at once instead of one with backups.
