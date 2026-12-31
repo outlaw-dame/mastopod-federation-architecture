@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ConversationBackfillService,
   verifyOriginPost,
@@ -19,14 +19,23 @@ function post(id: string, author: string, extra: Record<string, unknown> = {}): 
 
 class MemoryClaims implements ConversationBackfillClaims {
   threads = new Set<string>();
+  threadLeases = new Map<string, string>();
   retries: string[] = [];
-  async retryThreadIn(key: string): Promise<void> {
-    this.retries.push(key);
-  }
   posts = new Map<string, KnownPost | null>();
-  async claimThread(key: string): Promise<boolean> {
-    if (this.threads.has(key)) return false;
+  async claimThread(key: string): Promise<string | null> {
+    if (this.threads.has(key) || this.threadLeases.has(key)) return null;
     this.threads.add(key);
+    const token = String(++this.serial);
+    this.threadLeases.set(key, token);
+    return token;
+  }
+  async renewThread(key: string, token: string): Promise<boolean> {
+    return this.threadLeases.get(key) === token;
+  }
+  async finishThread(key: string, token: string, retrySeconds?: number): Promise<boolean> {
+    if (this.threadLeases.get(key) !== token) return false;
+    if (retrySeconds) this.retries.push(key);
+    this.threadLeases.delete(key);
     return true;
   }
   leases = new Map<string, string>();
@@ -403,6 +412,43 @@ describe("ConversationBackfillService", () => {
     expect(fixture.claims.leases.get(ROOT)).toBe("successor");
     expect(fixture.claims.posts.has(ROOT)).toBe(false);
     expect(fixture.events.filter(event => event.kind === "pass")).toEqual([{ kind: "pass", outcome: "incomplete" }]);
+  });
+
+  it("stops admitting members when the active thread lease has been lost", async () => {
+    vi.useFakeTimers();
+    const claims = new MemoryClaims();
+    let answer!: (value: RemoteFetchResult) => void;
+    let began!: () => void;
+    const started = new Promise<void>(resolve => { began = resolve; });
+    const requests: string[] = [];
+    const published: string[] = [];
+    const child = "https://x.example/1";
+    const service = new ConversationBackfillService({
+      claims, isLocalUrl: () => false,
+      fetch: async ({ url }) => {
+        requests.push(url);
+        began();
+        return new Promise<RemoteFetchResult>(resolve => { answer = resolve; });
+      },
+    });
+    const sink: ConversationBackfillSink = { screen: async () => null, publish: async p => { published.push(p.objectId); } };
+    const running = service.trigger({ deliveredPost: post(ROOT, "https://root.example/u/root", { context: CONTEXT }), includeNewThreads: true }, sink);
+    try {
+      await started;
+      claims.threadLeases.set(ROOT, "successor");
+      await vi.advanceTimersByTimeAsync(40_000);
+      answer({ ok: true, status: 200, body: { id: CONTEXT, type: "OrderedCollection", items: [child] }, finalUrl: CONTEXT,
+        contentType: "application/activity+json", cached: false });
+      const result = await running;
+      expect(result?.incomplete).toBe(true);
+      expect(result?.truncated).toBe(false);
+      expect(requests).toEqual([CONTEXT]);
+      expect(published).toEqual([]);
+      expect(claims.threadLeases.get(ROOT)).toBe("successor");
+      expect(claims.retries).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reads each branch under a first post of ours by itself, from its highest post down", async () => {

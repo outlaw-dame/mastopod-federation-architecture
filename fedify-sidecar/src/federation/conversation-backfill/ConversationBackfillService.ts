@@ -131,10 +131,12 @@ export type ObjectClaim =
   | { claimed: false; known: KnownPost | null; pending: boolean };
 
 export interface ConversationBackfillClaims {
-  /** True when this pass may crawl the thread (no pass ran within the cooldown). */
-  claimThread(threadKey: string, ttlSeconds: number): Promise<boolean>;
-  /** Lets the thread be crawled again after this long: what a pass needed could not be read. */
-  retryThreadIn(threadKey: string, seconds: number): Promise<void>;
+  /** A token for the active crawl, or null when a cooldown or another worker owns it. */
+  claimThread(threadKey: string, ttlSeconds: number): Promise<string | null>;
+  /** Extends the active thread lease only while this worker is its owner. */
+  renewThread(threadKey: string, token: string): Promise<boolean>;
+  /** Finishes the matching lease; shortens the existing cooldown only for this owner on a transient failure. */
+  finishThread(threadKey: string, token: string, retrySeconds?: number): Promise<boolean>;
   /** Claims a short in-flight lease; forced root refresh may replace only a completed reading, never another lease. */
   claimObject(objectId: string, force?: boolean): Promise<ObjectClaim>;
   /** Extends the current lease before an origin-derived publication or withdrawal. */
@@ -288,10 +290,7 @@ export function verifyOriginPost(
 
 /** Minimal ioredis surface. */
 export interface ConversationBackfillRedis {
-  set(key: string, value: string, mode: "EX", ttlSeconds: number, nx: "NX"): Promise<string | null>;
-  set(key: string, value: string, mode: "EX", ttlSeconds: number): Promise<unknown>;
   get(key: string): Promise<string | null>;
-  del(...keys: string[]): Promise<number>;
   eval(script: string, numKeys: number, ...args: (string | number)[]): Promise<unknown>;
 }
 
@@ -300,6 +299,19 @@ export interface ConversationBackfillRedis {
 // never write one in the new implementation or promote it to a verified root.
 const PENDING = "?";
 const OBJECT_LEASE_SECONDS = 120;
+const THREAD_LEASE_SECONDS = 120;
+const CLAIM_THREAD = `
+if redis.call('EXISTS', KEYS[1], KEYS[2]) ~= 0 then return 0 end
+redis.call('SET', KEYS[1], '1', 'EX', tonumber(ARGV[2]))
+redis.call('SET', KEYS[2], ARGV[1], 'EX', tonumber(ARGV[3]))
+return 1
+`;
+const FINISH_THREAD = `
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+if tonumber(ARGV[2]) > 0 then redis.call('SET', KEYS[1], '1', 'EX', tonumber(ARGV[2])) end
+redis.call('DEL', KEYS[2])
+return 1
+`;
 const CLAIM_POST = `
 local old = redis.call('GET', KEYS[1]) or ''
 if redis.call('EXISTS', KEYS[2]) == 1 or old == '?' then return {0, old, 1} end
@@ -307,7 +319,7 @@ if old ~= '' and ARGV[1] ~= '1' then return {0, old, 0} end
 redis.call('SET', KEYS[2], ARGV[2], 'EX', tonumber(ARGV[3]))
 return {1, old, 0}
 `;
-const RENEW_POST = `
+const RENEW_LEASE = `
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
 return 1
@@ -333,16 +345,23 @@ const INCOMPLETE_RETRY_SECONDS = 120;
 export class RedisConversationBackfillClaims implements ConversationBackfillClaims {
   constructor(private readonly redis: ConversationBackfillRedis) {}
 
-  private key(kind: "thread" | "post" | "post-lease", url: string): string {
+  private key(kind: "thread" | "thread-lease" | "post" | "post-lease", url: string): string {
     return `ap:conv-backfill:v1:${kind}:${createHash("sha256").update(url).digest("hex")}`;
   }
 
-  async claimThread(threadKey: string, ttlSeconds: number): Promise<boolean> {
-    return (await this.redis.set(this.key("thread", threadKey), "1", "EX", ttlSeconds, "NX")) === "OK";
+  async claimThread(threadKey: string, ttlSeconds: number): Promise<string | null> {
+    const token = randomUUID();
+    return Number(await this.redis.eval(CLAIM_THREAD, 2, this.key("thread", threadKey), this.key("thread-lease", threadKey),
+      token, ttlSeconds, THREAD_LEASE_SECONDS)) === 1 ? token : null;
   }
 
-  async retryThreadIn(threadKey: string, seconds: number): Promise<void> {
-    await this.redis.set(this.key("thread", threadKey), "1", "EX", seconds);
+  async renewThread(threadKey: string, token: string): Promise<boolean> {
+    return Number(await this.redis.eval(RENEW_LEASE, 1, this.key("thread-lease", threadKey), token, THREAD_LEASE_SECONDS)) === 1;
+  }
+
+  async finishThread(threadKey: string, token: string, retrySeconds = 0): Promise<boolean> {
+    return Number(await this.redis.eval(FINISH_THREAD, 2, this.key("thread", threadKey), this.key("thread-lease", threadKey),
+      token, retrySeconds)) === 1;
   }
 
   async claimObject(objectId: string, force = false): Promise<ObjectClaim> {
@@ -351,9 +370,13 @@ export class RedisConversationBackfillClaims implements ConversationBackfillClai
       force ? "1" : "0", token, OBJECT_LEASE_SECONDS);
     if (!Array.isArray(answer) || answer.length !== 3) throw new Error("invalid conversation object claim response");
     const known = parseKnown(typeof answer[1] === "string" ? answer[1] : null);
+    const pending = Number(answer[2]) === 1;
+    // A corrupt completed cache entry is not trusted as an ancestor. Recover
+    // with one fenced forced read rather than waiting out its entire TTL.
+    if (Number(answer[0]) !== 1 && !pending && !known && !force) return this.claimObject(objectId, true);
     return Number(answer[0]) === 1
       ? { claimed: true, token, previous: known }
-      : { claimed: false, known, pending: Number(answer[2]) === 1 };
+      : { claimed: false, known, pending };
   }
 
   async knownObject(objectId: string): Promise<KnownPost | null> {
@@ -361,7 +384,7 @@ export class RedisConversationBackfillClaims implements ConversationBackfillClai
   }
 
   async renewObject(objectId: string, token: string): Promise<boolean> {
-    return Number(await this.redis.eval(RENEW_POST, 1, this.key("post-lease", objectId), token, OBJECT_LEASE_SECONDS)) === 1;
+    return Number(await this.redis.eval(RENEW_LEASE, 1, this.key("post-lease", objectId), token, OBJECT_LEASE_SECONDS)) === 1;
   }
 
   async rememberObject(objectId: string, token: string, known: KnownPost, ttlSeconds: number): Promise<boolean> {
@@ -385,7 +408,8 @@ function parseKnown(raw: string | null): KnownPost | null {
       const entry = value[key];
       if (typeof entry === "string" && httpsHostOf(entry)) known[key] = entry;
     }
-    if (typeof value["fp"] === "string" && /^[0-9a-f]{64}$/u.test(value["fp"])) known.fp = value["fp"];
+    if (typeof value["fp"] !== "string" || !/^[0-9a-f]{64}$/u.test(value["fp"])) return null;
+    known.fp = value["fp"];
     if (value["refused"] === true) known.refused = true;
     return known;
   } catch {
@@ -410,6 +434,8 @@ interface Pass {
   incomplete: boolean;
   /** A post fetch or publication failed transiently. Coverage only; does not change cooldown policy. */
   unresolvedPost: boolean;
+  /** No further work or successful completion is authorized after losing the thread lease. */
+  threadLeaseLost: boolean;
   published: number;
   screened: number;
   routes: Array<"context" | "history" | "replies">;
@@ -424,6 +450,7 @@ const newPass = (): Pass => ({
   truncated: false,
   incomplete: false,
   unresolvedPost: false,
+  threadLeaseLost: false,
   published: 0,
   screened: 0,
   routes: [],
@@ -590,45 +617,67 @@ export class ConversationBackfillService {
     const contextUri = root.context ?? seed.context;
     const threadKey = root.id;
     const cooldownKey = root.local ? branch.id : threadKey;
-    if (!(await this.deps.claims.claimThread(cooldownKey, this.limits.threadCooldownSeconds))) {
+    const threadToken = await this.deps.claims.claimThread(cooldownKey, this.limits.threadCooldownSeconds);
+    if (!threadToken) {
       this.emit({ kind: "pass", outcome: "skipped-cooldown" });
       return this.result(pass, threadKey, true);
     }
+    let renewal: Promise<void> | null = null;
+    const heartbeat = setInterval(() => {
+      if (renewal || pass.threadLeaseLost) return;
+      renewal = this.deps.claims.renewThread(cooldownKey, threadToken)
+        .then(current => { if (!current) { pass.threadLeaseLost = true; pass.incomplete = true; } })
+        .catch(() => { pass.threadLeaseLost = true; pass.incomplete = true; })
+        .finally(() => { renewal = null; });
+    }, THREAD_LEASE_SECONDS * 1000 / 3);
+    heartbeat.unref?.();
 
-    // The first post again, fresh, for its counts and its collections
-    // (skipped when this pass already fetched it).
-    let rootPointers: KnownPost = root;
-    if (!root.local && !(root.id === seed.id && input.deliveredPost) && !pass.fetched.has(root.id)) {
-      const fresh = await this.fetchPost(root.id, "root", pass, sink, threadKey, { force: true });
-      if (fresh.kind === "post") {
-        rootPointers = pointersOf(fresh.post.object);
-        rootReplies = repliesRefOf(fresh.post.object);
+    try {
+      // The first post again, fresh, for its counts and its collections
+      // (skipped when this pass already fetched it).
+      let rootPointers: KnownPost = root;
+      if (!root.local && !(root.id === seed.id && input.deliveredPost) && !pass.fetched.has(root.id)) {
+        const fresh = await this.fetchPost(root.id, "root", pass, sink, threadKey, { force: true });
+        if (fresh.kind === "post") {
+          rootPointers = pointersOf(fresh.post.object);
+          rootReplies = repliesRefOf(fresh.post.object);
+        }
+      } else if (root.id === seed.id) {
+        rootReplies = seedReplies;
       }
-    } else if (root.id === seed.id) {
-      rootReplies = seedReplies;
-    }
 
-    let found = 0;
-    // 2a/2b. The conversation's context collection.
-    const contextCollection = rootPointers.context ?? contextUri;
-    if (contextCollection && !this.deps.isLocalUrl(contextCollection)) {
-      found = await this.crawlContext(contextCollection, rootPointers, pass, sink, threadKey);
-    } else if (rootPointers.history) {
-      found = await this.crawlHistory(rootPointers.history, pass, sink, threadKey);
-    }
+      let found = 0;
+      // 2a/2b. The conversation's context collection.
+      const contextCollection = rootPointers.context ?? contextUri;
+      if (contextCollection && !this.deps.isLocalUrl(contextCollection)) {
+        found = await this.crawlContext(contextCollection, rootPointers, pass, sink, threadKey);
+      } else if (rootPointers.history) {
+        found = await this.crawlHistory(rootPointers.history, pass, sink, threadKey);
+      }
 
-    // 2c. Fallback: the replies collections, from the first post we can read.
-    if (found === 0) {
-      const top = root.local ? null : rootReplies ?? (rootPointers.replies ? { uri: rootPointers.replies } : null);
-      const start = [...(top ? [top] : []), ...onTheWay].filter((ref) => !this.deps.isLocalUrl(ref.uri));
-      if (start.length > 0) {
-        pass.routes.push("replies");
-        this.emit({ kind: "route", route: "replies" });
-        await this.crawlReplies(start, pass, sink, threadKey);
+      // 2c. Fallback: the replies collections, from the first post we can read.
+      if (found === 0) {
+        const top = root.local ? null : rootReplies ?? (rootPointers.replies ? { uri: rootPointers.replies } : null);
+        const start = [...(top ? [top] : []), ...onTheWay].filter((ref) => !this.deps.isLocalUrl(ref.uri));
+        if (start.length > 0) {
+          pass.routes.push("replies");
+          this.emit({ kind: "route", route: "replies" });
+          await this.crawlReplies(start, pass, sink, threadKey);
+        }
+      }
+
+    } finally {
+      clearInterval(heartbeat);
+      await renewal;
+      // Never shorten a successor's cooldown after our lease expired. The
+      // fixed cooldown remains even when a process crashes; #635 defers
+      // recovered queue work until it can actually run.
+      if (!pass.threadLeaseLost) {
+        const finished = await this.deps.claims.finishThread(cooldownKey, threadToken,
+          pass.incomplete ? INCOMPLETE_RETRY_SECONDS : undefined).catch(() => false);
+        if (!finished) { pass.threadLeaseLost = true; pass.incomplete = true; }
       }
     }
-
-    if (pass.incomplete) await this.deps.claims.retryThreadIn(cooldownKey, INCOMPLETE_RETRY_SECONDS).catch(() => undefined);
     // Finishing the attempt is not the same as exhausting every discoverable page.
     this.emit({ kind: "pass", outcome: pass.truncated ? "truncated" : (pass.incomplete || pass.unresolvedPost) ? "incomplete" : "done" });
     return this.result(pass, threadKey);
@@ -804,7 +853,7 @@ export class ConversationBackfillService {
     const previousFp = claim.previous?.fp;
     if (this.exhausted(pass) || pass.pausedHosts.has(hostOf(id))) {
       await release();
-      pass.truncated = true;
+      if (!pass.threadLeaseLost) pass.truncated = true;
       if (route === "root" && pass.pausedHosts.has(hostOf(id))) pass.incomplete = true;
       return { kind: "none" };
     }
@@ -817,6 +866,10 @@ export class ConversationBackfillService {
     } catch {
       fetched = { ok: false, status: 0, reason: "network" };
     }
+    if (pass.threadLeaseLost) {
+      await release();
+      return { kind: "none" };
+    }
     if (!fetched.ok) {
       const transient = isTransient(fetched);
       if (fetched.reason === "rate-limited") pass.pausedHosts.add(hostOf(id));
@@ -826,14 +879,14 @@ export class ConversationBackfillService {
       }
       if (transient && route === "root") pass.incomplete = true;
       if (!transient) {
-        if (fetched.reason === "remote-status" && fetched.status === 410 && await renew()) await sink.gone?.(id).catch(() => undefined);
+        if (fetched.reason === "remote-status" && fetched.status === 410 && await renew() && !pass.threadLeaseLost) await sink.gone?.(id).catch(() => undefined);
         await remember({ negative: true });
       }
       this.emit({ kind: "post", outcome: "fetch-failed", route, reason: fetched.reason });
       return { kind: "none" };
     }
 
-    if (isTombstone(fetched.body, id) && await renew()) await sink.gone?.(id).catch(() => undefined);
+    if (isTombstone(fetched.body, id) && await renew() && !pass.threadLeaseLost) await sink.gone?.(id).catch(() => undefined);
     const verdict = verifyOriginPost(id, fetched.body);
     if (!verdict.ok) {
       await remember({ negative: true });
@@ -868,7 +921,15 @@ export class ConversationBackfillService {
     // A slow worker cannot publish a fetched object after its lease was lost.
     // The existing stable origin-fetched Create ID still makes replay
     // idempotent if publication succeeds but the completion receipt is lost.
+    if (pass.threadLeaseLost) {
+      await release();
+      return { kind: "none" };
+    }
     if (!await renew()) return { kind: "none" };
+    if (pass.threadLeaseLost) {
+      await release();
+      return { kind: "none" };
+    }
     try {
       await sink.publish(post, route, threadKey);
     } catch (error) {
@@ -908,7 +969,6 @@ export class ConversationBackfillService {
 
   private async fetchDocument(url: string, pass: Pass): Promise<Record<string, unknown> | null> {
     if (!httpsHostOf(url) || this.exhausted(pass) || pass.pausedHosts.has(hostOf(url))) {
-      if (this.exhausted(pass)) pass.truncated = true;
       if (pass.pausedHosts.has(hostOf(url))) pass.incomplete = true;
       return null;
     }
@@ -925,10 +985,11 @@ export class ConversationBackfillService {
       if (fetched.reason === "rate-limited") pass.pausedHosts.add(hostOf(url));
       return null;
     }
-    return isRecord(fetched.body) ? fetched.body : null;
+    return !pass.threadLeaseLost && isRecord(fetched.body) ? fetched.body : null;
   }
 
   private exhausted(pass: Pass): boolean {
+    if (pass.threadLeaseLost) return true;
     if (pass.requests >= this.limits.maxRequests || pass.items >= this.limits.maxItems) {
       pass.truncated = true;
       return true;
