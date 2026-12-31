@@ -20,6 +20,7 @@ import { dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Kafka, logLevel } from "kafkajs";
 import { resolveRedpandaCompression } from "../../streams/kafka-compression.js";
+import { measureConversationBudget } from "./conversationBackfillBudgetEvidence.js";
 import {
   BACKFILL_EXPECTATIONS,
   eventObjectId,
@@ -183,6 +184,7 @@ async function verify(): Promise<void> {
   const result = {
     ...verdict, manifest, eventsSeen: verdict.quality.observedCreateEvents,
     streamCreateEventsInspected: events.length, verificationWallMs: Date.now() - verificationStartedAt,
+    controlledBudget: await measureConversationBudget(),
     checkedAt: new Date().toISOString(),
   };
   await writeJson(RESULT_PATH, result);
