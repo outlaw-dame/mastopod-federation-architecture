@@ -167,7 +167,7 @@ jobs:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       # ActivityPods of 2026-12-31, the head of activity-pods #890: with #884 and #886 (Mitra and other strict servers can
       # read a Pod's actor), #889 (sign-up without w3id.org) and #890 (new threads reach Akkoma).
-      ACTIVITYPODS_SHA: 'ebd16a024c8e1cfe80500f62d8dcc99b2f6f463f'
+      ACTIVITYPODS_SHA: '601627c622fadea0a9b40db082a4d4bbc944ff49'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
@@ -191,6 +191,8 @@ jobs:
       PIEFED_IMAGE: ap-piefed:786a342f6a76ef3d1c4a32b64d6f3911ea9bc6f7
       # Targets whose lane also proves posts, edits, deletes, likes, reposts and quotes both ways.
       INTERACTION_TARGETS: '["mastodon","akkoma","pleroma","misskey","catodon","sharkey","iceshrimp","lemmy","piefed","gotosocial","friendica"]'
+      # Targets whose native lane also brings the server's posts into the Pod, as someone moving here does.
+      OLD_POSTS_TARGETS: '["mastodon","sharkey","gotosocial"]'
       # Lanes whose interaction steps still have known gaps: they run and record every step, but don't fail
       # the lane. Friendica: deliveries both ways arrive for some steps and never for others, and it answers
       # 500 to a Pod's Delete (under study).
@@ -597,6 +599,16 @@ jobs:
           set -euo pipefail
           if curl -fsS --max-time 2 http://127.0.0.1:8080/health >/dev/null 2>&1; then exit 1; fi
           log="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/activitypods-native.log"
+          if [[ "${OLD_POSTS_TARGETS}" == *"\"${TARGET}\""* ]]; then
+            # Imports keep where they stand in Postgres. The old server is on this machine's own network.
+            docker run -d --rm --name ap-old-posts-db -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:55432:5432 postgres:16-alpine > /dev/null
+            for attempt in $(seq 1 60); do
+              if docker exec ap-old-posts-db pg_isready -h 127.0.0.1 -U postgres > /dev/null 2>&1; then break; fi
+              sleep 1
+            done
+            export NOTIFICATIONS_PG_URL=postgres://postgres@127.0.0.1:55432/postgres
+            export FEDIVERSE_MOVE_ALLOW_INSECURE_TARGETS=true
+          fi
           "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/start-real-activitypods.sh" > "${log}" 2>&1 &
           echo "$!" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/activitypods-native.pid"
           pid="$(cat "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/activitypods-native.pid")"
@@ -667,6 +679,7 @@ jobs:
           SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379/12
         run: |
           set -euo pipefail
+          if [[ "${OLD_POSTS_TARGETS}" == *"\"${TARGET}\""* ]]; then export AP_INTEROP_OLD_POSTS=1; fi
           origin="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-origin.json"
           actor_uri="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).actorUri")"
           sender="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).senderUsername")"
