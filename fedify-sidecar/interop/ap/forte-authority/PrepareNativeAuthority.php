@@ -112,9 +112,17 @@ foreach (['fixturealpha', 'fixturebeta'] as $nick) {
     $accountId = (int)$result['account']['account_id'];
     unset($result);
     fixture_phase('native-channel-create-'.$nick);
-    $result = Channel::create(['account_id'=>$accountId, 'nickname'=>$nick, 'name'=>'Managed Fixture '.$nick,
+    // Native names do not permit spaces. ServiceClass success can survive
+    // an early Channel::create validation failure, so require the actual
+    // returned stored identity rather than trusting that boolean alone.
+    $name = 'Managed-Fixture-'.$nick;
+    check_fixture(Channel::validate_channelname($name) === '', 'native channel name validation');
+    check_fixture($accountId > 0, 'native positive account id');
+    $result = Channel::create(['account_id'=>$accountId, 'nickname'=>$nick, 'name'=>$name,
         'permissions_role'=>'social', 'publish'=>0]);
-    check_fixture($result['success'] ?? false, 'native channel creation');
+    check_fixture(($result['success'] ?? false) && empty($result['message']), 'native channel creation');
+    check_fixture(is_array($result['channel'] ?? null) && (int)($result['channel']['channel_id'] ?? 0) > 0
+        && (int)($result['channel']['channel_account_id'] ?? 0) === $accountId, 'native channel result identity');
     $channel = Channel::from_id((int)$result['channel']['channel_id']);
     unset($result);
     check_fixture($channel && (int)$channel['channel_account_id'] === $accountId, 'native channel readback');
