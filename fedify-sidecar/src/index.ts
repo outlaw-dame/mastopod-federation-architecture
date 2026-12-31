@@ -101,12 +101,11 @@ import { isExcludedFromDiscovery, isFederationSuspended } from "./federation-blo
 import { inboundSignerHost } from "./federation-blocks/signer-host.js";
 import { HttpAtSyncRebuilder } from "./at-adapter/ingress/HttpAtSyncRebuilder.js";
 import { registerStarterPackAtSyncRoute } from "./at-adapter/starterpacks/routes.js";
-import {
+import { blueskyShortLink,
   RemoteStarterPackReader,
   noteListLeft,
   type RemoteStarterPackReaderCache,
-  type RemoteStarterPackReaderDeps,
-} from "./starter-packs/RemoteStarterPackReader.js";
+  type RemoteStarterPackReaderDeps } from "./starter-packs/RemoteStarterPackReader.js";
 import { OriginalAccounts } from "./starter-packs/OriginalAccounts.js";
 import { registerRemoteStarterPackRoute } from "./starter-packs/routes.js";
 import { StarterPackAtSync } from "./at-adapter/starterpacks/StarterPackAtSync.js";
@@ -3218,6 +3217,7 @@ async function main() {
               appView: packAppView,
             } : {}),
             ...(packHandleResolver ? { resolveHandle: packHandleResolver } : {}),
+            shortLink: blueskyShortLink(process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)"),
             ...(originalAccounts ? { originals: originalAccounts.originals.bind(originalAccounts) } : {}),
             logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
           });
