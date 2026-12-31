@@ -294,7 +294,7 @@ export class ActivityPubReportForwardingService {
       }
 
       const actorDocument = await this.fetchActivityPubDocument(resolvedSubject.targetActorUri);
-      const targetInbox = this.extractPreferredInbox(actorDocument.document);
+      const targetInbox = this.extractServerInbox(actorDocument.document);
       const targetDomain = new URL(targetInbox).hostname.toLowerCase();
       const activityId = buildModerationFlagActivityId(
         this.domain,
@@ -666,18 +666,19 @@ export class ActivityPubReportForwardingService {
     };
   }
 
-  /** The server's own inbox before the reported person's: on some servers people can read all that comes to theirs. */
-  private extractPreferredInbox(document: Record<string, unknown>): string {
+  /**
+   * The server's own inbox, never the reported person's: they may read what comes to theirs, and where a server has no
+   * shared one the reported person mostly runs it. Then the report stays with the moderators here, and its reporter is
+   * told so.
+   */
+  private extractServerInbox(document: Record<string, unknown>): string {
     const endpoints = isRecord(document["endpoints"]) ? document["endpoints"] : null;
     const sharedInbox = normalizeSafeInboxUrl(endpoints?.["sharedInbox"]);
-    if (sharedInbox) return sharedInbox;
-
-    const inbox = normalizeSafeInboxUrl(document["inbox"]);
-    if (inbox) return inbox;
+    if (sharedInbox && sharedInbox !== normalizeSafeInboxUrl(document["inbox"])) return sharedInbox;
 
     throw new ActivityPubReportForwardingError(
-      "Resolved ActivityPub actor does not expose a safe inbox",
-      { retryable: false },
+      "The reported account's server has no inbox of its own",
+      { skipped: true, skippedReason: "no_server_inbox" },
     );
   }
 

@@ -284,6 +284,7 @@ describe("ActivityPubReportForwardingService", () => {
           body: {
             id: "https://remote.example/users/owner",
             inbox: "https://remote.example/users/owner/inbox",
+            endpoints: { sharedInbox: "https://remote.example/inbox" },
           },
         },
       ],
@@ -341,10 +342,29 @@ describe("ActivityPubReportForwardingService", () => {
       caseStore as any,
       { domain: "local.example" },
       undefined,
-      makeRequestMock({ [post]: [answer], [actor]: [{ body: { id: actor, inbox: `${actor}/inbox` } }] }) as any,
+      makeRequestMock({ [post]: [answer], [actor]: [{ body: { id: actor, inbox: `${actor}/inbox`, endpoints: { sharedInbox: "https://remote.example/inbox" } } }] }) as any,
     );
     expect((await service.handleCanonicalEvent(makeEvent() as any)).status).toBe("queued");
     expect(JSON.parse(queue.enqueueOutboxIntent.mock.calls[0]![0].activity).object).toEqual([actor, post]);
+  });
+
+  it.each([
+    ["none", {}],
+    ["one that is the person's own", { endpoints: { sharedInbox: "https://remote.example/users/bob/inbox" } }],
+  ])("sends nothing to a server with no shared inbox: %s", async (_name, more) => {
+    const actor = "https://remote.example/users/bob";
+    const caseStore = new InMemoryCaseStore([makeCase()]);
+    const queue = { enqueueOutboxIntent: vi.fn() };
+    const service = new ActivityPubReportForwardingService(
+      queue as any,
+      caseStore as any,
+      { domain: "local.example" },
+      undefined,
+      makeRequestMock({ [actor]: [{ body: { id: actor, inbox: `${actor}/inbox`, ...more } }] }) as any,
+    );
+    expect(await service.handleCanonicalEvent(makeEvent() as any)).toMatchObject({ status: "skipped", reason: "no_server_inbox" });
+    expect(queue.enqueueOutboxIntent).not.toHaveBeenCalled();
+    expect((await caseStore.getCase("case-1"))?.forwarding?.activityPub).toMatchObject({ status: "skipped", skippedReason: "no_server_inbox" });
   });
 
   it("records delivered and failed outbound moderation report states", async () => {
@@ -409,7 +429,7 @@ describe("ActivityPubReportForwardingService", () => {
   ])("%s", async (_name, signs, status) => {
     const target = "https://remote.example/users/bob";
     const requestMock = makeRequestMock({
-      [target]: [{ statusCode: 401, body: "Request not signed" }, { body: { id: target, inbox: "https://remote.example/inbox" } }],
+      [target]: [{ statusCode: 401, body: "Request not signed" }, { body: { id: target, inbox: `${target}/inbox`, endpoints: { sharedInbox: "https://remote.example/inbox" } } }],
     });
     const signFetch = vi.fn(async () => (signs ? { date: "now", signature: "sig" } : null));
     const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("msg-1") };
@@ -439,7 +459,7 @@ describe("ActivityPubReportForwardingService", () => {
       new InMemoryCaseStore([makeCase(extra as any)]) as any,
       { domain: "local.example" },
       undefined,
-      makeRequestMock({ [target]: [{ body: { id: target, inbox: "https://remote.example/inbox" } }] }) as any,
+      makeRequestMock({ [target]: [{ body: { id: target, inbox: `${target}/inbox`, endpoints: { sharedInbox: "https://remote.example/inbox" } } }] }) as any,
     );
     await service.handleCanonicalEvent(makeEvent() as any);
     const activity = JSON.parse(queue.enqueueOutboxIntent.mock.calls[0]![0].activity);
