@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { config } from '../config/config';
 import { errorCode, errorMessage } from '../utils/errorHandling';
-import { calculateExponentialBackoffDelayMs } from '../utils/retry';
+import { scheduledMediaRetryDelayMs } from '../utils/remoteFetchRetry';
 import { parkOwnedRetry, promoteDueRetries } from './streamRetention';
 
 const RETRY_ATTEMPT_FIELD = '_retryAttempt';
@@ -35,12 +35,15 @@ export async function scheduleRetry(
 ): Promise<{ attempt: number; dueAtMs: number } | null> {
   if (!canScheduleRetry(message)) return null;
   const nextAttempt = retryAttemptForMessage(message) + 1;
-  const delayMs = calculateExponentialBackoffDelayMs(
+  const now = Date.now();
+  const delayMs = scheduledMediaRetryDelayMs(
     nextAttempt - 1,
     config.workerRetryBaseDelayMs,
-    config.workerRetryMaxDelayMs
+    config.workerRetryMaxDelayMs,
+    error,
+    now
   );
-  const dueAtMs = Date.now() + delayMs;
+  const dueAtMs = now + delayMs;
   const scheduledMessage = {
     ...message,
     [RETRY_ATTEMPT_FIELD]: String(nextAttempt),
