@@ -72,7 +72,7 @@ function setup(records: ReturnType<typeof post>[]) {
     sent.push(event);
     return { objectId: `${ACTOR}/note/${sent.length}` };
   });
-  const profile = { publish: vi.fn(async () => undefined) };
+  const profile = { publish: vi.fn(async () => undefined), publishPictures: vi.fn(async (_commit: { rev: string }) => undefined) };
   const repo = {
     status: async () => ({ did: DID, active: true }),
     getRepoStatus: vi.fn(async (): Promise<never> => (await repo.status()) as never),
@@ -146,6 +146,20 @@ describe("the posts an account that moves here brings along", () => {
     // Hearing of the move again starts nothing over.
     await (await t.moveIn()).run();
     expect(t.sent).toHaveLength(3);
+    expect(t.profile.publishPictures).not.toHaveBeenCalled();
+
+    // The profile's pictures only reached this server now: they are sent again, once, and the posts are not.
+    const publisher = await t.moveIn();
+    await publisher.add("acct-1", { mediaArrived: true });
+    await publisher.stop();
+    const next = await t.moveIn();
+    await next.run();
+    await next.run();
+    expect(t.profile.publish).toHaveBeenCalledTimes(1);
+    expect(t.profile.publishPictures).toHaveBeenCalledTimes(1);
+    expect(t.profile.publishPictures.mock.calls[0]![0].rev).toMatch(/^pictures-/);
+    expect(t.sent).toHaveLength(3);
+    expect(await t.waiting()).toEqual([]);
   });
 
   it("leaves out what was written after the move, is there already, or answers a post that isn't there", async () => {

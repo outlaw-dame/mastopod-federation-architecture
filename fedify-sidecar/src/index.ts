@@ -268,6 +268,7 @@ import { OwnLinks } from "./discovery/OwnLinks.js";
 import { BridgedReactions } from "./discovery/BridgedReactions.js";
 import { CountsRefresh } from "./discovery/CountsRefresh.js";
 import { OwnPosts } from "./discovery/OwnPosts.js";
+import { OldPostOriginals } from "./discovery/OldPostOriginals.js";
 import { ReactedPosts } from "./discovery/ReactedPosts.js";
 import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
 import { RelayTagCounts } from "./discovery/RelayTagCounts.js";
@@ -2911,12 +2912,20 @@ async function main() {
         // Authors are screened where a post is shown or passed on.
         screenAuthors: false,
       });
+      const oldPostOriginals = new OldPostOriginals({
+        podUrl: process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000",
+        ap: createSidecarRemoteFetchService({
+          rateLimitPrefix: "old-post-originals", perDomainPerMinute: 60, maxBytes: 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
+        }),
+        statusGet: (url) => publicStatusList(url),
+      });
       if (reactedPosts) {
         ownPosts = new OwnPosts({
           // An allowance of its own: a flood of likes can't use up what popular posts are read with.
           ap: createSidecarRemoteFetchService({
             rateLimitPrefix: "own-post-counts", perDomainPerMinute: 240, maxBytes: 4 * 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
           }),
+          originals: oldPostOriginals,
           redis: remoteFetchCacheRedis as any,
           isOurs,
           pass: async (post, counts, options) => (await inboundWorker?.passOwnPost(post, counts, options)) ?? false,
@@ -2962,6 +2971,7 @@ async function main() {
           rateLimitPrefix: "shown-counts", perDomainPerMinute: 60, maxBytes: 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
         }),
         redis: remoteFetchCacheRedis as any,
+        originals: oldPostOriginals,
         isOurs,
         statusGet: publicStatusList,
         bridged: { copies: bridgedCopies, reactions: bridgedReactions },
@@ -4349,7 +4359,7 @@ async function main() {
           const meta = await blobStore.getBlobMetadata(did, cid);
           const cdnUrl = meta && blobStore.publicUrl ? await blobStore.publicUrl(cid, meta.mimeType) : null;
           if (cdnUrl) return cdnUrl;
-          const origin = config.atOauthResourceServerOrigin;
+          const origin = binding.atprotoPdsEndpoint ?? config.atOauthResourceServerOrigin;
           if (!origin) return null;
           const url = new URL("/xrpc/com.atproto.sync.getBlob", origin);
           url.searchParams.set("did", did);
@@ -5225,7 +5235,7 @@ async function main() {
           preferences: atPreferencesService,
           repoStatus: (did) => podRepo.getRepoStatus(did),
           maxBlobBytes: AT_BLOB_MAX_BYTES,
-          addOldPosts: async (canonicalAccountId) => oldPostsPublisher?.add(canonicalAccountId),
+          addOldPosts: async (canonicalAccountId, options) => oldPostsPublisher?.add(canonicalAccountId, options),
           logger: { error: (meta, message) => logger.error(meta, message) },
         });
 
