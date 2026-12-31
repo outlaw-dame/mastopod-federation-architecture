@@ -21,7 +21,7 @@ function makeQueue() {
     ack: vi.fn().mockResolvedValue(undefined),
     moveToDlq: vi.fn().mockResolvedValue(undefined),
     isDomainBlocked: vi.fn().mockResolvedValue(false),
-    getCachedActorDoc: vi.fn().mockResolvedValue(null),
+    // Routing/authority test: use the exact actor profile from the existing\n    // loader cache; do not let a reserved example domain cause DNS/HTTP timing.\n    getCachedActorDoc: vi.fn(async (uri: string) => ({ id: uri, type: "Person" })),
     cacheActorDoc: vi.fn().mockResolvedValue(undefined),
     getClaimIdleTimeMs: () => 60_000,
   } as any;
@@ -98,7 +98,7 @@ describe("ActivityPub RedPanda stream origin authority", () => {
 
     await worker.runEnvelope("message-1", makeEnvelope(activity, actorUri));
 
-    expect(redpanda.publishToStream1).not.toHaveBeenCalled();
+    expect(queue.getCachedActorDoc).toHaveBeenCalledWith(actorUri);\n    expect(redpanda.publishToStream1).not.toHaveBeenCalled();
     expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
     expect(redpanda.publishToStream2).toHaveBeenCalledWith(
       expect.objectContaining({
