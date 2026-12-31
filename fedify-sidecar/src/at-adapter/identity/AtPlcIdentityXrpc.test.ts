@@ -33,6 +33,7 @@ const SESSIONS: Record<string, AtSessionContext> = {
 const OAUTH: Record<string, AtSessionContext> = {
   "oauth-identity": oauth(["atproto", "identity:*"]),
   "oauth-identity-attr": oauth(["atproto", "identity?attr=*"]),
+  "oauth-handle": oauth(["atproto", "identity:handle"]),
   "oauth-plain": oauth(["atproto"]),
   "oauth-generic": oauth(["atproto", "transition:generic"]),
 };
@@ -155,6 +156,44 @@ describe("com.atproto.identity PLC methods", () => {
       const tooMany = await post(limited.app, "requestPlcOperationSignature", "password");
       expect(tooMany.statusCode).toBe(429);
       expect(tooMany.json().error).toBe("RateLimitExceeded");
+    });
+  });
+
+  describe("updateHandle", () => {
+    it("passes the handle on for the session's own account", async () => {
+      const { app, calls } = server();
+      for (const token of ["password", "app-password", "oauth-identity", "oauth-handle"]) {
+        const res = await post(app, "updateHandle", token, { handle: "alice.com" });
+        expect([res.statusCode, res.body]).toEqual([200, ""]);
+      }
+      expect(calls).toHaveLength(4);
+      expect(calls[0]).toMatchObject({
+        url: "http://activitypods:3000/api/internal/atproto-identity/plc/update-handle",
+        body: { canonicalAccountId: ACCOUNT, did: DID, handle: "alice.com" },
+      });
+    });
+
+    it("needs the permission and a handle, and says why ActivityPods refused", async () => {
+      const { app, calls } = server();
+      for (const token of ["oauth-plain", "oauth-generic"]) {
+        const res = await post(app, "updateHandle", token, { handle: "alice.com" });
+        expect([res.statusCode, res.json().error]).toEqual([403, "ScopeMissingError"]);
+      }
+      for (const input of [{}, { handle: 1 }, { handle: "" }, { handle: "a".repeat(254) }]) {
+        expect((await post(app, "updateHandle", "password", input)).statusCode).toBe(400);
+      }
+      expect((await post(app, "submitPlcOperation", "oauth-handle", { operation: {} })).statusCode).toBe(403);
+      expect(calls).toHaveLength(0);
+      const refused = server({
+        "update-handle": {
+          status: 400,
+          body: { message: "External handle did not resolve to DID", type: "ATPROTO_HANDLE_NOT_PROVEN" },
+        },
+      });
+      expect((await post(refused.app, "updateHandle", "password", { handle: "alice.com" })).json()).toEqual({
+        error: "InvalidRequest",
+        message: "External handle did not resolve to DID",
+      });
     });
   });
 
