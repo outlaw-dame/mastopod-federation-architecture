@@ -83,6 +83,8 @@ export type RemoteFetchResult =
       reason: RemoteFetchRefusal;
       /** What the remote server itself answered, where `status` can't say: a 429 or 503 becomes a 502. */
       remoteStatus?: number;
+      /** The final URL which actually returned 410; callers must verify its origin before withdrawal. */
+      finalUrl?: string;
     };
 
 export interface RemoteFetchRequest {
@@ -382,7 +384,8 @@ export class RemoteFetchService {
         await response.body.dump().catch(() => undefined);
         // Pass through what the app can act on; anything else is a bad gateway.
         const status = [401, 403, 404, 410].includes(response.statusCode) ? response.statusCode : 502;
-        return { ok: false, status, reason: "remote-status", remoteStatus: response.statusCode };
+        return { ok: false, status, reason: "remote-status", remoteStatus: response.statusCode,
+          ...(status === 410 ? { finalUrl: current.href } : {}) };
       }
 
       const contentType = (headerValue(response.headers["content-type"]) ?? "").split(";")[0]!.trim().toLowerCase();

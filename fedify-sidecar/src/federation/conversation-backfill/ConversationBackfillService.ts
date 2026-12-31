@@ -48,7 +48,7 @@
  * skipped (a later post in the thread triggers again).
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { RemoteFetchRequest, RemoteFetchResult } from "../../remote-fetch/RemoteFetchService.js";
 import {
   extractContextCollectionUri,
@@ -122,21 +122,29 @@ export interface KnownPost {
   fp?: string;
   /** Read, but not passed on: this server's rules refused it. */
   refused?: true;
+  /** Definitively refused or absent for this public discovery pass; not a verified ancestor. */
+  negative?: true;
 }
 
-export type ObjectClaim = { claimed: true } | { claimed: false; known: KnownPost | null };
+export type ObjectClaim =
+  | { claimed: true; token: string; previous: KnownPost | null }
+  | { claimed: false; known: KnownPost | null; pending: boolean };
 
 export interface ConversationBackfillClaims {
-  /** True when this pass may crawl the thread (no pass ran within the cooldown). */
-  claimThread(threadKey: string, ttlSeconds: number): Promise<boolean>;
-  /** Lets the thread be crawled again after this long: what a pass needed could not be read. */
-  retryThreadIn(threadKey: string, seconds: number): Promise<void>;
-  /** Claims the right to fetch a post; when fetched recently, returns what is known about it. */
-  claimObject(objectId: string, ttlSeconds: number): Promise<ObjectClaim>;
-  /** Records what a fetched post points at (keeps the claim). */
-  rememberObject(objectId: string, known: KnownPost, ttlSeconds: number): Promise<void>;
-  /** Gives a claim back after a transient failure, so a later pass can retry. */
-  releaseObject(objectId: string): Promise<void>;
+  /** A token for the active crawl, or null when a cooldown or another worker owns it. */
+  claimThread(threadKey: string, ttlSeconds: number): Promise<string | null>;
+  /** Extends the active thread lease only while this worker is its owner. */
+  renewThread(threadKey: string, token: string): Promise<boolean>;
+  /** Finishes the matching lease; shortens the existing cooldown only for this owner on a transient failure. */
+  finishThread(threadKey: string, token: string, retrySeconds?: number): Promise<boolean>;
+  /** Claims a short in-flight lease; forced root refresh may replace only a completed reading, never another lease. */
+  claimObject(objectId: string, force?: boolean): Promise<ObjectClaim>;
+  /** Extends the current lease before an origin-derived publication or withdrawal. */
+  renewObject(objectId: string, token: string): Promise<boolean>;
+  /** Stores a completed reading and releases only the matching current lease. */
+  rememberObject(objectId: string, token: string, known: KnownPost, ttlSeconds: number): Promise<boolean>;
+  /** Gives back only this claim after a transient failure, preserving the previous completed reading. */
+  releaseObject(objectId: string, token: string): Promise<boolean>;
   /** What rememberObject kept for a post, without claiming it. */
   knownObject(objectId: string): Promise<KnownPost | null>;
 }
@@ -282,13 +290,50 @@ export function verifyOriginPost(
 
 /** Minimal ioredis surface. */
 export interface ConversationBackfillRedis {
-  set(key: string, value: string, mode: "EX", ttlSeconds: number, nx: "NX"): Promise<string | null>;
-  set(key: string, value: string, mode: "EX", ttlSeconds: number): Promise<unknown>;
   get(key: string): Promise<string | null>;
-  del(...keys: string[]): Promise<number>;
+  eval(script: string, numKeys: number, ...args: (string | number)[]): Promise<unknown>;
 }
 
+// Legacy markers used the full six-hour cooldown even for crashed work.
+// Honor an existing marker until it naturally expires during migration, but
+// never write one in the new implementation or promote it to a verified root.
 const PENDING = "?";
+const OBJECT_LEASE_SECONDS = 120;
+const THREAD_LEASE_SECONDS = 120;
+const CLAIM_THREAD = `
+if redis.call('EXISTS', KEYS[1], KEYS[2]) ~= 0 then return 0 end
+redis.call('SET', KEYS[1], '1', 'EX', tonumber(ARGV[2]))
+redis.call('SET', KEYS[2], ARGV[1], 'EX', tonumber(ARGV[3]))
+return 1
+`;
+const FINISH_THREAD = `
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+if tonumber(ARGV[2]) > 0 then redis.call('SET', KEYS[1], '1', 'EX', tonumber(ARGV[2])) end
+redis.call('DEL', KEYS[2])
+return 1
+`;
+const CLAIM_POST = `
+local old = redis.call('GET', KEYS[1]) or ''
+if redis.call('EXISTS', KEYS[2]) == 1 or old == '?' then return {0, old, 1} end
+if old ~= '' and ARGV[1] ~= '1' then return {0, old, 0} end
+redis.call('SET', KEYS[2], ARGV[2], 'EX', tonumber(ARGV[3]))
+return {1, old, 0}
+`;
+const RENEW_LEASE = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+return 1
+`;
+const REMEMBER_POST = `
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[3]))
+redis.call('DEL', KEYS[2])
+return 1
+`;
+const RELEASE_POST = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+return redis.call('DEL', KEYS[1])
+`;
 /** How soon a thread may be read again when a server it needed didn't answer. */
 const INCOMPLETE_RETRY_SECONDS = 120;
 
@@ -300,34 +345,55 @@ const INCOMPLETE_RETRY_SECONDS = 120;
 export class RedisConversationBackfillClaims implements ConversationBackfillClaims {
   constructor(private readonly redis: ConversationBackfillRedis) {}
 
-  private key(kind: "thread" | "post", url: string): string {
+  private key(kind: "thread" | "thread-lease" | "post" | "post-lease", url: string): string {
     return `ap:conv-backfill:v1:${kind}:${createHash("sha256").update(url).digest("hex")}`;
   }
 
-  async claimThread(threadKey: string, ttlSeconds: number): Promise<boolean> {
-    return (await this.redis.set(this.key("thread", threadKey), "1", "EX", ttlSeconds, "NX")) === "OK";
+  async claimThread(threadKey: string, ttlSeconds: number): Promise<string | null> {
+    const token = randomUUID();
+    return Number(await this.redis.eval(CLAIM_THREAD, 2, this.key("thread", threadKey), this.key("thread-lease", threadKey),
+      token, ttlSeconds, THREAD_LEASE_SECONDS)) === 1 ? token : null;
   }
 
-  async retryThreadIn(threadKey: string, seconds: number): Promise<void> {
-    await this.redis.set(this.key("thread", threadKey), "1", "EX", seconds);
+  async renewThread(threadKey: string, token: string): Promise<boolean> {
+    return Number(await this.redis.eval(RENEW_LEASE, 1, this.key("thread-lease", threadKey), token, THREAD_LEASE_SECONDS)) === 1;
   }
 
-  async claimObject(objectId: string, ttlSeconds: number): Promise<ObjectClaim> {
-    const key = this.key("post", objectId);
-    if ((await this.redis.set(key, PENDING, "EX", ttlSeconds, "NX")) === "OK") return { claimed: true };
-    return { claimed: false, known: await this.knownObject(objectId) };
+  async finishThread(threadKey: string, token: string, retrySeconds = 0): Promise<boolean> {
+    return Number(await this.redis.eval(FINISH_THREAD, 2, this.key("thread", threadKey), this.key("thread-lease", threadKey),
+      token, retrySeconds)) === 1;
+  }
+
+  async claimObject(objectId: string, force = false): Promise<ObjectClaim> {
+    const token = randomUUID();
+    const answer = await this.redis.eval(CLAIM_POST, 2, this.key("post", objectId), this.key("post-lease", objectId),
+      force ? "1" : "0", token, OBJECT_LEASE_SECONDS);
+    if (!Array.isArray(answer) || answer.length !== 3) throw new Error("invalid conversation object claim response");
+    const known = parseKnown(typeof answer[1] === "string" ? answer[1] : null);
+    const pending = Number(answer[2]) === 1;
+    // A corrupt completed cache entry is not trusted as an ancestor. Recover
+    // with one fenced forced read rather than waiting out its entire TTL.
+    if (Number(answer[0]) !== 1 && !pending && !known && !force) return this.claimObject(objectId, true);
+    return Number(answer[0]) === 1
+      ? { claimed: true, token, previous: known }
+      : { claimed: false, known, pending };
   }
 
   async knownObject(objectId: string): Promise<KnownPost | null> {
     return parseKnown(await this.redis.get(this.key("post", objectId)));
   }
 
-  async rememberObject(objectId: string, known: KnownPost, ttlSeconds: number): Promise<void> {
-    await this.redis.set(this.key("post", objectId), JSON.stringify(known), "EX", ttlSeconds);
+  async renewObject(objectId: string, token: string): Promise<boolean> {
+    return Number(await this.redis.eval(RENEW_LEASE, 1, this.key("post-lease", objectId), token, OBJECT_LEASE_SECONDS)) === 1;
   }
 
-  async releaseObject(objectId: string): Promise<void> {
-    await this.redis.del(this.key("post", objectId));
+  async rememberObject(objectId: string, token: string, known: KnownPost, ttlSeconds: number): Promise<boolean> {
+    return Number(await this.redis.eval(REMEMBER_POST, 2, this.key("post", objectId), this.key("post-lease", objectId),
+      token, JSON.stringify(known), ttlSeconds)) === 1;
+  }
+
+  async releaseObject(objectId: string, token: string): Promise<boolean> {
+    return Number(await this.redis.eval(RELEASE_POST, 1, this.key("post-lease", objectId), token)) === 1;
   }
 }
 
@@ -336,12 +402,14 @@ function parseKnown(raw: string | null): KnownPost | null {
   try {
     const value = JSON.parse(raw) as unknown;
     if (!isRecord(value)) return null;
+    if (value["negative"] === true) return { negative: true };
     const known: KnownPost = {};
     for (const key of ["parent", "context", "history", "replies"] as const) {
       const entry = value[key];
       if (typeof entry === "string" && httpsHostOf(entry)) known[key] = entry;
     }
-    if (typeof value["fp"] === "string" && /^[0-9a-f]{64}$/u.test(value["fp"])) known.fp = value["fp"];
+    if (typeof value["fp"] !== "string" || !/^[0-9a-f]{64}$/u.test(value["fp"])) return null;
+    known.fp = value["fp"];
     if (value["refused"] === true) known.refused = true;
     return known;
   } catch {
@@ -366,6 +434,8 @@ interface Pass {
   incomplete: boolean;
   /** A post fetch or publication failed transiently. Coverage only; does not change cooldown policy. */
   unresolvedPost: boolean;
+  /** No further work or successful completion is authorized after losing the thread lease. */
+  threadLeaseLost: boolean;
   published: number;
   screened: number;
   routes: Array<"context" | "history" | "replies">;
@@ -380,6 +450,7 @@ const newPass = (): Pass => ({
   truncated: false,
   incomplete: false,
   unresolvedPost: false,
+  threadLeaseLost: false,
   published: 0,
   screened: 0,
   routes: [],
@@ -546,45 +617,67 @@ export class ConversationBackfillService {
     const contextUri = root.context ?? seed.context;
     const threadKey = root.id;
     const cooldownKey = root.local ? branch.id : threadKey;
-    if (!(await this.deps.claims.claimThread(cooldownKey, this.limits.threadCooldownSeconds))) {
+    const threadToken = await this.deps.claims.claimThread(cooldownKey, this.limits.threadCooldownSeconds);
+    if (!threadToken) {
       this.emit({ kind: "pass", outcome: "skipped-cooldown" });
       return this.result(pass, threadKey, true);
     }
+    let renewal: Promise<void> | null = null;
+    const heartbeat = setInterval(() => {
+      if (renewal || pass.threadLeaseLost) return;
+      renewal = this.deps.claims.renewThread(cooldownKey, threadToken)
+        .then(current => { if (!current) { pass.threadLeaseLost = true; pass.incomplete = true; } })
+        .catch(() => { pass.threadLeaseLost = true; pass.incomplete = true; })
+        .finally(() => { renewal = null; });
+    }, THREAD_LEASE_SECONDS * 1000 / 3);
+    heartbeat.unref?.();
 
-    // The first post again, fresh, for its counts and its collections
-    // (skipped when this pass already fetched it).
-    let rootPointers: KnownPost = root;
-    if (!root.local && !(root.id === seed.id && input.deliveredPost) && !pass.fetched.has(root.id)) {
-      const fresh = await this.fetchPost(root.id, "root", pass, sink, threadKey, { force: true });
-      if (fresh.kind === "post") {
-        rootPointers = pointersOf(fresh.post.object);
-        rootReplies = repliesRefOf(fresh.post.object);
+    try {
+      // The first post again, fresh, for its counts and its collections
+      // (skipped when this pass already fetched it).
+      let rootPointers: KnownPost = root;
+      if (!root.local && !(root.id === seed.id && input.deliveredPost) && !pass.fetched.has(root.id)) {
+        const fresh = await this.fetchPost(root.id, "root", pass, sink, threadKey, { force: true });
+        if (fresh.kind === "post") {
+          rootPointers = pointersOf(fresh.post.object);
+          rootReplies = repliesRefOf(fresh.post.object);
+        }
+      } else if (root.id === seed.id) {
+        rootReplies = seedReplies;
       }
-    } else if (root.id === seed.id) {
-      rootReplies = seedReplies;
-    }
 
-    let found = 0;
-    // 2a/2b. The conversation's context collection.
-    const contextCollection = rootPointers.context ?? contextUri;
-    if (contextCollection && !this.deps.isLocalUrl(contextCollection)) {
-      found = await this.crawlContext(contextCollection, rootPointers, pass, sink, threadKey);
-    } else if (rootPointers.history) {
-      found = await this.crawlHistory(rootPointers.history, pass, sink, threadKey);
-    }
+      let found = 0;
+      // 2a/2b. The conversation's context collection.
+      const contextCollection = rootPointers.context ?? contextUri;
+      if (contextCollection && !this.deps.isLocalUrl(contextCollection)) {
+        found = await this.crawlContext(contextCollection, rootPointers, pass, sink, threadKey);
+      } else if (rootPointers.history) {
+        found = await this.crawlHistory(rootPointers.history, pass, sink, threadKey);
+      }
 
-    // 2c. Fallback: the replies collections, from the first post we can read.
-    if (found === 0) {
-      const top = root.local ? null : rootReplies ?? (rootPointers.replies ? { uri: rootPointers.replies } : null);
-      const start = [...(top ? [top] : []), ...onTheWay].filter((ref) => !this.deps.isLocalUrl(ref.uri));
-      if (start.length > 0) {
-        pass.routes.push("replies");
-        this.emit({ kind: "route", route: "replies" });
-        await this.crawlReplies(start, pass, sink, threadKey);
+      // 2c. Fallback: the replies collections, from the first post we can read.
+      if (found === 0) {
+        const top = root.local ? null : rootReplies ?? (rootPointers.replies ? { uri: rootPointers.replies } : null);
+        const start = [...(top ? [top] : []), ...onTheWay].filter((ref) => !this.deps.isLocalUrl(ref.uri));
+        if (start.length > 0) {
+          pass.routes.push("replies");
+          this.emit({ kind: "route", route: "replies" });
+          await this.crawlReplies(start, pass, sink, threadKey);
+        }
+      }
+
+    } finally {
+      clearInterval(heartbeat);
+      await renewal;
+      // Never shorten a successor's cooldown after our lease expired. The
+      // fixed cooldown remains even when a process crashes; #635 defers
+      // recovered queue work until it can actually run.
+      if (!pass.threadLeaseLost) {
+        const finished = await this.deps.claims.finishThread(cooldownKey, threadToken,
+          pass.incomplete ? INCOMPLETE_RETRY_SECONDS : undefined).catch(() => false);
+        if (!finished) { pass.threadLeaseLost = true; pass.incomplete = true; }
       }
     }
-
-    if (pass.incomplete) await this.deps.claims.retryThreadIn(cooldownKey, INCOMPLETE_RETRY_SECONDS).catch(() => undefined);
     // Finishing the attempt is not the same as exhausting every discoverable page.
     this.emit({ kind: "pass", outcome: pass.truncated ? "truncated" : (pass.incomplete || pass.unresolvedPost) ? "incomplete" : "done" });
     return this.result(pass, threadKey);
@@ -728,19 +821,64 @@ export class ConversationBackfillService {
     if (!httpsHostOf(id)) return { kind: "none" };
     pass.seen.add(id);
     const ttl = this.limits.objectCooldownSeconds;
-    const claim = await this.deps.claims.claimObject(id, ttl);
-    if (!claim.claimed && !options.force) {
+    const claim = await this.deps.claims.claimObject(id, options.force === true);
+    if (!claim.claimed) {
       this.emit({ kind: "post", outcome: "known", route });
-      return { kind: "known", known: claim.known };
+      if (claim.pending && (!claim.known || options.force)) {
+        pass.unresolvedPost = true;
+        if (route === "root") pass.incomplete = true;
+      }
+      // Pending or definitively rejected is not a verified ancestor/root.
+      return claim.known && !claim.known.negative ? { kind: "known", known: claim.known } : { kind: "none" };
     }
-    // Only a claim this pass took is given back on failure.
-    const release = async () => {
-      if (claim.claimed) await this.deps.claims.releaseObject(id).catch(() => undefined);
+    const lost = () => {
+      pass.unresolvedPost = true;
+      if (route === "root") pass.incomplete = true;
     };
-    const previousFp = claim.claimed ? undefined : claim.known?.fp;
+    const release = async (): Promise<boolean> => {
+      const released = await this.deps.claims.releaseObject(id, claim.token).catch(() => false);
+      if (!released) lost();
+      return released;
+    };
+    const remember = async (known: KnownPost): Promise<boolean> => {
+      const kept = await this.deps.claims.rememberObject(id, claim.token, known, ttl).catch(() => false);
+      if (!kept) lost();
+      return kept;
+    };
+    const renew = async (): Promise<boolean> => {
+      const current = await this.deps.claims.renewObject(id, claim.token).catch(() => false);
+      if (!current) lost();
+      return current;
+    };
+    const isSameOrigin = (finalUrl: string | undefined): boolean => {
+      const requestedHost = httpsHostOf(id);
+      return !!requestedHost && typeof finalUrl === "string" && httpsHostOf(finalUrl) === requestedHost;
+    };
+    const settleGone = async (finalUrl: string | undefined): Promise<void> => {
+      if (!isSameOrigin(finalUrl) || pass.threadLeaseLost || !await renew() || pass.threadLeaseLost) {
+        lost();
+        await release();
+        this.emit({ kind: "post", outcome: "fetch-failed", route, reason: "gone-origin-or-lease-unverified" });
+        return;
+      }
+      try {
+        await sink.gone?.(id);
+      } catch {
+        // Do not cache a six-hour negative after losing the withdrawal
+        // receipt. Preserve any preceding known post and retry within the
+        // existing bounded policy; downstream IDs are stable on replay.
+        lost();
+        await release();
+        this.emit({ kind: "post", outcome: "fetch-failed", route, reason: "gone-publish-failed" });
+        return;
+      }
+      await remember({ negative: true });
+      this.emit({ kind: "post", outcome: "rejected", route, reason: "gone" });
+    };
+    const previousFp = claim.previous?.fp;
     if (this.exhausted(pass) || pass.pausedHosts.has(hostOf(id))) {
       await release();
-      pass.truncated = true;
+      if (!pass.threadLeaseLost) pass.truncated = true;
       if (route === "root" && pass.pausedHosts.has(hostOf(id))) pass.incomplete = true;
       return { kind: "none" };
     }
@@ -753,6 +891,10 @@ export class ConversationBackfillService {
     } catch {
       fetched = { ok: false, status: 0, reason: "network" };
     }
+    if (pass.threadLeaseLost) {
+      await release();
+      return { kind: "none" };
+    }
     if (!fetched.ok) {
       const transient = isTransient(fetched);
       if (fetched.reason === "rate-limited") pass.pausedHosts.add(hostOf(id));
@@ -761,33 +903,73 @@ export class ConversationBackfillService {
         await release();
       }
       if (transient && route === "root") pass.incomplete = true;
-      if (fetched.reason === "remote-status" && fetched.status === 410) await sink.gone?.(id).catch(() => undefined);
+      if (!transient) {
+        if (fetched.reason === "remote-status" && fetched.status === 410) {
+          // A redirect target must not withdraw another origin's post. A
+          // failed downstream publication is not a completed observation.
+          await settleGone(fetched.finalUrl);
+          return { kind: "none" };
+        } else {
+          await remember({ negative: true });
+        }
+      }
       this.emit({ kind: "post", outcome: "fetch-failed", route, reason: fetched.reason });
       return { kind: "none" };
     }
 
-    if (isTombstone(fetched.body, id)) await sink.gone?.(id).catch(() => undefined);
+    if (isTombstone(fetched.body, id)) {
+      await settleGone(fetched.finalUrl);
+      return { kind: "none" };
+    }
+    if (!isSameOrigin(fetched.finalUrl)) {
+      // A mismatched origin is not a verified negative or successful read.
+      lost();
+      await release();
+      this.emit({ kind: "post", outcome: "rejected", route, reason: "origin-mismatch" });
+      return { kind: "none" };
+    }
     const verdict = verifyOriginPost(id, fetched.body);
     if (!verdict.ok) {
+      await remember({ negative: true });
       this.emit({ kind: "post", outcome: "rejected", route, reason: verdict.reason });
       return { kind: "none" };
     }
     const post = verdict.post;
     pass.fetched.add(id);
     const fp = fingerprintOf(post.object);
-    if (previousFp === fp) {
+    if (previousFp === fp && !claim.previous?.refused) {
       // Read again (the first post, for its counts) and unchanged: nothing new to publish.
+      if (!await release()) return { kind: "none" };
       this.emit({ kind: "post", outcome: "unchanged", route });
       return { kind: "post", post };
     }
 
-    const refusal = await sink.screen(post);
+    let refusal: string | null;
+    try {
+      refusal = await sink.screen(post);
+    } catch (error) {
+      await release();
+      lost();
+      throw error;
+    }
     if (refusal) {
-      await this.deps.claims.rememberObject(id, { ...pointersOf(post.object), fp, refused: true }, ttl).catch(() => undefined);
+      if (!await remember({ ...pointersOf(post.object), fp, refused: true })) return { kind: "none" };
       pass.screened++;
       this.emit({ kind: "post", outcome: "screened", route, reason: refusal });
       // Not published, but its replies are still followed.
       return { kind: "post", post };
+    }
+    // A slow worker cannot publish a fetched object after its lease was lost.
+    // The existing stable origin-fetched Create ID still makes replay
+    // idempotent if publication succeeds but the completion receipt is lost.
+    if (pass.threadLeaseLost) {
+      await release();
+      return { kind: "none" };
+    }
+    if (!await renew()) return { kind: "none" };
+    if (pass.threadLeaseLost) {
+      await release();
+      return { kind: "none" };
     }
     try {
       await sink.publish(post, route, threadKey);
@@ -797,7 +979,7 @@ export class ConversationBackfillService {
       this.emit({ kind: "post", outcome: "fetch-failed", route, reason: "publish-failed" });
       throw error;
     }
-    await this.deps.claims.rememberObject(id, { ...pointersOf(post.object), fp }, ttl).catch(() => undefined);
+    await remember({ ...pointersOf(post.object), fp });
     pass.published++;
     this.emit({ kind: "post", outcome: "published", route });
     return { kind: "post", post };
@@ -828,7 +1010,6 @@ export class ConversationBackfillService {
 
   private async fetchDocument(url: string, pass: Pass): Promise<Record<string, unknown> | null> {
     if (!httpsHostOf(url) || this.exhausted(pass) || pass.pausedHosts.has(hostOf(url))) {
-      if (this.exhausted(pass)) pass.truncated = true;
       if (pass.pausedHosts.has(hostOf(url))) pass.incomplete = true;
       return null;
     }
@@ -845,10 +1026,11 @@ export class ConversationBackfillService {
       if (fetched.reason === "rate-limited") pass.pausedHosts.add(hostOf(url));
       return null;
     }
-    return isRecord(fetched.body) ? fetched.body : null;
+    return !pass.threadLeaseLost && isRecord(fetched.body) ? fetched.body : null;
   }
 
   private exhausted(pass: Pass): boolean {
+    if (pass.threadLeaseLost) return true;
     if (pass.requests >= this.limits.maxRequests || pass.items >= this.limits.maxItems) {
       pass.truncated = true;
       return true;

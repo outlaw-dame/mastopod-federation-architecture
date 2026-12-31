@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ConversationBackfillService,
   verifyOriginPost,
@@ -19,35 +19,57 @@ function post(id: string, author: string, extra: Record<string, unknown> = {}): 
 
 class MemoryClaims implements ConversationBackfillClaims {
   threads = new Set<string>();
+  threadLeases = new Map<string, string>();
   retries: string[] = [];
-  async retryThreadIn(key: string): Promise<void> {
-    this.retries.push(key);
-  }
   posts = new Map<string, KnownPost | null>();
-  async claimThread(key: string): Promise<boolean> {
-    if (this.threads.has(key)) return false;
+  async claimThread(key: string): Promise<string | null> {
+    if (this.threads.has(key) || this.threadLeases.has(key)) return null;
     this.threads.add(key);
+    const token = String(++this.serial);
+    this.threadLeases.set(key, token);
+    return token;
+  }
+  async renewThread(key: string, token: string): Promise<boolean> {
+    return this.threadLeases.get(key) === token;
+  }
+  async finishThread(key: string, token: string, retrySeconds?: number): Promise<boolean> {
+    if (this.threadLeases.get(key) !== token) return false;
+    if (retrySeconds) this.retries.push(key);
+    this.threadLeases.delete(key);
     return true;
   }
-  async claimObject(id: string): Promise<ObjectClaim> {
-    if (this.posts.has(id)) return { claimed: false, known: this.posts.get(id) ?? null };
-    this.posts.set(id, null);
-    return { claimed: true };
+  leases = new Map<string, string>();
+  serial = 0;
+  async claimObject(id: string, force = false): Promise<ObjectClaim> {
+    const known = this.posts.get(id) ?? null;
+    if (this.leases.has(id)) return { claimed: false, known, pending: true };
+    if (this.posts.has(id) && !force) return { claimed: false, known, pending: false };
+    const token = String(++this.serial);
+    this.leases.set(id, token);
+    return { claimed: true, token, previous: known };
   }
-  async rememberObject(id: string, known: KnownPost): Promise<void> {
+  async renewObject(id: string, token: string): Promise<boolean> {
+    return this.leases.get(id) === token;
+  }
+  async rememberObject(id: string, token: string, known: KnownPost): Promise<boolean> {
+    if (this.leases.get(id) !== token) return false;
     this.posts.set(id, known);
+    this.leases.delete(id);
+    return true;
   }
-  async releaseObject(id: string): Promise<void> {
-    this.posts.delete(id);
+  async releaseObject(id: string, token: string): Promise<boolean> {
+    if (this.leases.get(id) !== token) return false;
+    this.leases.delete(id);
+    return true;
   }
   async knownObject(id: string): Promise<KnownPost | null> {
     return this.posts.get(id) ?? null;
   }
 }
 
-type Served = Record<string, unknown> | { status: number; reason?: RemoteFetchResult extends infer R ? any : never };
+type Served = Record<string, unknown> | { status: number; finalUrl?: string; reason?: RemoteFetchResult extends infer R ? any : never };
 
-function harness(served: Record<string, Served>, options: { screen?: (p: VerifiedOriginPost) => string | null; limits?: any } = {}) {
+function harness(served: Record<string, Served>, options: { screen?: (p: VerifiedOriginPost) => string | null; limits?: any; finalUrls?: Record<string, string> } = {}) {
   const requests: string[] = [];
   const events: ConversationBackfillEvent[] = [];
   const published: Array<{ id: string; route: string; counts: unknown }> = [];
@@ -57,9 +79,9 @@ function harness(served: Record<string, Served>, options: { screen?: (p: Verifie
     const doc = served[url];
     if (!doc) return { ok: false, status: 404, reason: "remote-status" };
     if ("status" in doc && typeof doc.status === "number" && !("id" in doc)) {
-      return { ok: false, status: doc.status, reason: (doc.reason as any) ?? "remote-status" };
+      return { ok: false, status: doc.status, reason: (doc.reason as any) ?? "remote-status", ...(doc.status === 410 ? {finalUrl: typeof doc.finalUrl === "string" ? doc.finalUrl : url} : {}) };
     }
-    return { ok: true, status: 200, contentType: "application/activity+json", body: structuredClone(doc), finalUrl: url, cached: false };
+    return { ok: true, status: 200, contentType: "application/activity+json", body: structuredClone(doc), finalUrl: options.finalUrls?.[url] ?? url, cached: false };
   };
   const service = new ConversationBackfillService({
     fetch,
@@ -365,6 +387,70 @@ describe("ConversationBackfillService", () => {
     expect(published.map((p) => p.id)).toEqual([ROOT, REPLY]);
   });
 
+  it("does not promote a pending or negative ancestor into a verified root", async () => {
+    const delivered = post(MID, "https://mid.example/u/mid", { inReplyTo: ROOT });
+    const active = harness({});
+    active.claims.leases.set(ROOT, "another-worker");
+    const pending = await active.service.trigger({ deliveredPost: delivered }, active.sink);
+    expect(pending).toMatchObject({ threadKey: MID, incomplete: true });
+    expect(active.requests).not.toContain(ROOT);
+    expect(active.claims.leases.get(ROOT)).toBe("another-worker");
+    const negative = harness({ [ROOT]: { status: 404 } });
+    expect(await negative.service.readPost(ROOT, negative.sink)).toBe(false);
+    expect(negative.claims.posts.get(ROOT)).toEqual({ negative: true });
+    const missing = await negative.service.trigger({ deliveredPost: delivered }, negative.sink);
+    expect(missing?.threadKey).toBe(MID);
+    expect(negative.requests.filter(uri => uri === ROOT)).toHaveLength(1);
+  });
+
+  it("fences a stale fetched post before publication, without changing a successor claim", async () => {
+    const fixture: ReturnType<typeof harness> = harness({ [ROOT]: post(ROOT, "https://root.example/u/root") }, {
+      screen: () => { fixture.claims.leases.set(ROOT, "successor"); return null; },
+    });
+    expect(await fixture.service.trigger({ postId: ROOT, includeNewThreads: true }, fixture.sink)).toBeNull();
+    expect(fixture.published).toEqual([]);
+    expect(fixture.claims.leases.get(ROOT)).toBe("successor");
+    expect(fixture.claims.posts.has(ROOT)).toBe(false);
+    expect(fixture.events.filter(event => event.kind === "pass")).toEqual([{ kind: "pass", outcome: "incomplete" }]);
+  });
+
+  it("stops admitting members when the active thread lease has been lost", async () => {
+    vi.useFakeTimers();
+    const claims = new MemoryClaims();
+    let answer!: (value: RemoteFetchResult) => void;
+    let began!: () => void;
+    const started = new Promise<void>(resolve => { began = resolve; });
+    const requests: string[] = [];
+    const published: string[] = [];
+    const child = "https://x.example/1";
+    const service = new ConversationBackfillService({
+      claims, isLocalUrl: () => false,
+      fetch: async ({ url }) => {
+        requests.push(url);
+        began();
+        return new Promise<RemoteFetchResult>(resolve => { answer = resolve; });
+      },
+    });
+    const sink: ConversationBackfillSink = { screen: async () => null, publish: async p => { published.push(p.objectId); } };
+    const running = service.trigger({ deliveredPost: post(ROOT, "https://root.example/u/root", { context: CONTEXT }), includeNewThreads: true }, sink);
+    try {
+      await started;
+      claims.threadLeases.set(ROOT, "successor");
+      await vi.advanceTimersByTimeAsync(40_000);
+      answer({ ok: true, status: 200, body: { id: CONTEXT, type: "OrderedCollection", items: [child] }, finalUrl: CONTEXT,
+        contentType: "application/activity+json", cached: false });
+      const result = await running;
+      expect(result?.incomplete).toBe(true);
+      expect(result?.truncated).toBe(false);
+      expect(requests).toEqual([CONTEXT]);
+      expect(published).toEqual([]);
+      expect(claims.threadLeases.get(ROOT)).toBe("successor");
+      expect(claims.retries).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reads each branch under a first post of ours by itself, from its highest post down", async () => {
     const OURS = "https://local.example/notes/1";
     const branch = (host: string) => ({ top: `https://${host}/1`, answer: `https://${host}/2` });
@@ -493,6 +579,37 @@ describe("ConversationBackfillService", () => {
     const told: string[] = [];
     for (const id of [gone, tomb, lost]) await service.readPost(id!, { ...sink, gone: async (uri) => { told.push(uri); } });
     expect(told).toEqual([gone, tomb]);
+  });
+
+  it("requires a same-origin withdrawal and retries when a removal sink rejects", async () => {
+    const id="https://root.example/notes/gone", foreign="https://foreign.example/gone";
+    const served: Record<string, Served> = {[id]: {status:410,finalUrl:foreign}};
+    const h=harness(served);
+    const told:string[]=[];
+    const sink = {...h.sink,gone:async (uri:string)=>{told.push(uri); if(told.length===1)throw Error("receipt unavailable");}};
+    expect(await h.service.readPost(id,sink)).toBe(false);
+    expect(told).toEqual([]);
+    expect(h.claims.posts.has(id)).toBe(false);
+    served[id]={status:410,finalUrl:id};
+    expect(await h.service.readPost(id,sink)).toBe(false);
+    expect(told).toEqual([id]);
+    expect(h.claims.posts.has(id)).toBe(false);
+    expect(await h.service.readPost(id,sink)).toBe(false);
+    expect(told).toEqual([id,id]);
+    expect(h.claims.posts.get(id)).toEqual({negative:true});
+  });
+
+  it("refuses a Tombstone or successful post served by a foreign final origin", async () => {
+    const gone=ROOT+"/deleted", live=ROOT+"/live", foreign="https://foreign.example/response";
+    const h=harness({[gone]:{id:gone,type:"Tombstone"},[live]:post(live,"https://root.example/u/root")},
+      {finalUrls:{[gone]:foreign,[live]:foreign}});
+    const told:string[]=[];
+    const sink={...h.sink,gone:async(id:string)=>{told.push(id);}};
+    expect(await h.service.readPost(gone,sink)).toBe(false);
+    expect(await h.service.readPost(live,sink)).toBe(false);
+    expect(told).toEqual([]);
+    expect(h.published).toEqual([]);
+    expect(h.claims.posts.size).toBe(0);
   });
 
   it("tells who asked when no pass could start", async () => {

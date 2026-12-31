@@ -26,6 +26,9 @@ function workload(members: number, route: Route, paged = false) {
   const docs = new Map<string, Record<string, unknown>>();
   const ids = Array.from({ length: members }, (_, i) => ORIGIN + "/" + i);
   const threadClaims = new Set<string>();
+  const threadLeases = new Map<string, string>();
+  const objectLeases = new Map<string, string>();
+  let serial = 0;
   const known = new Map<string, KnownPost | null>();
   const published = new Set<string>();
   const requests: string[] = [];
@@ -49,18 +52,38 @@ function workload(members: number, route: Route, paged = false) {
   }
   const claims: ConversationBackfillClaims = {
     async claimThread(id) {
-      if (threadClaims.has(id)) return false;
+      if (threadClaims.has(id) || threadLeases.has(id)) return null;
       threadClaims.add(id);
+      const token = String(++serial);
+      threadLeases.set(id, token);
+      return token;
+    },
+    async renewThread(id, token) { return threadLeases.get(id) === token; },
+    async finishThread(id, token) {
+      if (threadLeases.get(id) !== token) return false;
+      threadLeases.delete(id);
       return true;
     },
-    async retryThreadIn() { /* no wall-clock sleep in this corpus */ },
-    async claimObject(id): Promise<ObjectClaim> {
-      if (known.has(id)) return { claimed: false, known: known.get(id) ?? null };
-      known.set(id, null);
-      return { claimed: true };
+    async claimObject(id, force = false): Promise<ObjectClaim> {
+      const previous = known.get(id) ?? null;
+      if (objectLeases.has(id)) return { claimed: false, known: previous, pending: true };
+      if (known.has(id) && !force) return { claimed: false, known: previous, pending: false };
+      const token = String(++serial);
+      objectLeases.set(id, token);
+      return { claimed: true, token, previous };
     },
-    async rememberObject(id, pointers) { known.set(id, pointers); },
-    async releaseObject(id) { known.delete(id); },
+    async renewObject(id, token) { return objectLeases.get(id) === token; },
+    async rememberObject(id, token, pointers) {
+      if (objectLeases.get(id) !== token) return false;
+      known.set(id, pointers);
+      objectLeases.delete(id);
+      return true;
+    },
+    async releaseObject(id, token) {
+      if (objectLeases.get(id) !== token) return false;
+      objectLeases.delete(id);
+      return true;
+    },
     async knownObject(id) { return known.get(id) ?? null; },
   };
   const service = new ConversationBackfillService({
