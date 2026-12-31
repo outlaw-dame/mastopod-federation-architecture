@@ -1,0 +1,60 @@
+name: Valkey 9.2 candidate native stream qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/valkey-9-2-candidate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-streams:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Readback native acknowledgement semantics on isolated Valkey
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=valkey/valkey:9.2.2-alpine
+          trap 'docker rm -f valkey-native-proof >/dev/null 2>&1 || true' EXIT
+          docker pull "$image"
+          docker image inspect --format '{{json .RepoDigests}}' "$image"
+          docker run -d --name valkey-native-proof --network none "$image" valkey-server --save "" --appendonly no --maxmemory 64mb --maxmemory-policy noeviction
+          cli() { docker exec valkey-native-proof valkey-cli --raw "$@"; }
+          json() { docker exec valkey-native-proof valkey-cli --json "$@"; }
+          for i in $(seq 1 30); do if cli ping 2>/dev/null | grep -qx PONG; then break; fi; sleep 1; done
+          test "$(cli ping)" = PONG
+          cli info server | tr -d '\r' | grep -qx 'valkey_version:9.2.2'
+          # Single-group actual acknowledgement and retention.
+          test "$(cli XADD single 1000-0 payload alpha)" = 1000-0
+          test "$(cli XADD single 1001-0 payload beta)" = 1001-0
+          test "$(cli XGROUP CREATE single jobs 0)" = OK
+          json XREADGROUP GROUP jobs worker COUNT 1 STREAMS single '>' | jq -e 'tostring | contains("1000-0")'
+          json XACKDEL single jobs ACKED IDS 1 1000-0 | jq -e '. == [1]'
+          test "$(cli XLEN single)" = 1
+          json XACKDEL single jobs ACKED IDS 1 1001-0 | jq -e '. == [-1]'
+          test "$(cli XLEN single)" = 1
+          # Two groups: an unread job must remain deliverable to the second group.
+          test "$(cli XADD multigroup 1000-0 payload shared)" = 1000-0
+          test "$(cli XGROUP CREATE multigroup a 0)" = OK
+          test "$(cli XGROUP CREATE multigroup b 0)" = OK
+          json XREADGROUP GROUP a alpha COUNT 1 STREAMS multigroup '>' | jq -e 'tostring | contains("1000-0")'
+          json XACKDEL multigroup a ACKED IDS 1 1000-0 | jq -e '. == [2]'
+          test "$(cli XLEN multigroup)" = 1
+          json XDELEX multigroup ACKED IDS 1 1000-0 | jq -e '. == [2]'
+          json XREADGROUP GROUP b beta COUNT 1 STREAMS multigroup '>' | jq -e 'tostring | contains("1000-0")'
+          json XACKDEL multigroup b ACKED IDS 1 1000-0 | jq -e '. == [1]'
+          test "$(cli XLEN multigroup)" = 0
+          json XPENDING multigroup a | jq -e '.[0] == 0'
+          json XPENDING multigroup b | jq -e '.[0] == 0'
+          # Acknowledge-aware deletion is NOT ownership fencing: command has no
+          # consumer identity parameter; an old worker may act after reassignment.
+          test "$(cli XADD stale 1000-0 payload job)" = 1000-0
+          test "$(cli XGROUP CREATE stale jobs 0)" = OK
+          json XREADGROUP GROUP jobs old COUNT 1 STREAMS stale '>' | jq -e 'tostring | contains("1000-0")'
+          json XAUTOCLAIM stale jobs new 0 0-0 COUNT 10 | jq -e '.[1][0][0] == "1000-0"'
+          json XPENDING stale jobs - + 1 | jq -e '.[0][1] == "new"'
+          json XACKDEL stale jobs ACKED IDS 1 1000-0 | jq -e '. == [1]'
+          test "$(cli XLEN stale)" = 0
+          echo 'PASS: exact single-group deletion, unread-group preservation, multi-group completion, stale-worker limitation'
+          echo 'No application integration or performance promotion from this primitive-only proof.'
