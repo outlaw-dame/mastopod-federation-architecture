@@ -132,7 +132,8 @@ describe("outbound not-before scheduling", () => {
     const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
     try {
-      await worker.run("msg-retry", job(now));
+      await worker.run("msg-retry", { ...job(now), meta: { apdmFirstQueuedAtMs: now } });
+      expect(worker.deliveries).toBe(1);
       expect(q.enqueueOutbound).toHaveBeenCalledTimes(1);
       expect(q.enqueueOutbound).toHaveBeenCalledWith(expect.objectContaining({ attempt: 1, notBeforeMs: now + 126_000 }));
       expect(q.ack).toHaveBeenCalledWith("outbound", "msg-retry");
