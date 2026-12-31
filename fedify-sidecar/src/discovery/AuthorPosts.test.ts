@@ -98,6 +98,40 @@ it("says when nothing could be read, and never asks a blocked server", async () 
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
+it("lists what a community passed on: posts by anyone, not comments, each with its time", async () => {
+  const group = "https://c.example/c/games";
+  const announce = (object: unknown, extra: object = {}) => ({ type: "Announce", actor: group, object, ...extra });
+  const page = (n: number, extra: object = {}) => ({ type: "Page", id: `https://b.example/post/${n}`, published: ago(n), ...extra });
+  const { posts, brought, fetch } = setup({
+    docs: {
+      [group]: { id: group, type: "Group", outbox: `${group}/outbox` },
+      [`${group}/outbox`]: {
+        orderedItems: [
+          announce({ type: "Create", object: page(1) }),
+          announce("https://d.example/notes/2", { published: ago(2) }),
+          announce(page(3, { inReplyTo: "https://b.example/post/1" })),
+          announce({ type: "Like", object: "https://b.example/post/1" }, { published: ago(3) }),
+          announce(page(4), { actor: "https://e.example/c/other" }),
+          announce(page(-5)),
+        ],
+      },
+      [ACTOR]: { id: ACTOR, type: "Person", outbox: `${ACTOR}/outbox` },
+    },
+  });
+  const listed = [
+    { uri: "https://b.example/post/1", at: ago(1) },
+    { uri: "https://d.example/notes/2", at: ago(2) },
+    { uri: "https://b.example/post/-5", at: ago(0) },
+  ];
+  expect(await posts.community(group)).toEqual({ posts: listed, read: true });
+  await vi.waitFor(() => expect(brought()).toEqual(listed.map(({ uri }) => uri)));
+  // Asked again soon, its server is left alone.
+  expect(await posts.community(group)).toEqual({ posts: listed, read: true });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(await posts.community(ACTOR)).toEqual({ posts: [], read: false });
+  expect(await posts.community("https://blocked.example/c/games")).toEqual({ posts: [], read: false });
+});
+
 it("takes in no more than the hour allows", async () => {
   const { posts, bring, store } = setup({ feeds: { "": { feed: [entry(1), entry(2)] } } });
   store.set(`discovery:author-posts:hour:v1:${NOW / 3_600_000}`, "2000");
