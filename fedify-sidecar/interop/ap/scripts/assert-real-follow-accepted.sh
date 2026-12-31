@@ -299,6 +299,10 @@ while [ "${attempt}" -le "${ATTEMPTS}" ]; do
   fi
   attempt=$((attempt + 1))
 done
+if [ "${TARGET}" = mitra ]; then
+  AP_INTEROP_ACTOR_URI="${ACTOR_URI}" AP_INTEROP_USERNAME="${LOCAL_USERNAME}" \
+    AP_INTEROP_PASSWORD_FILE="${SCRIPT_DIR}/../runtime/minimitra/password" node "${SCRIPT_DIR}/probe-nomadic-actor.mjs" >&2 || true
+fi
 
 if [ "${query_failures}" -eq "${ATTEMPTS}" ]; then
   echo "${TARGET} persistence verification failed on every attempt; the remote state is unknown" >&2
