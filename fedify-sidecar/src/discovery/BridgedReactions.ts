@@ -140,7 +140,7 @@ export class BridgedReactions {
 }
 
 /** Mastodon's address for a post of its own; null for other software, and for Bridgy's copies, which nobody lists. */
-function statusApi(uri: string): { url: string; id: string } | null {
+export function statusApi(uri: string): { url: string; id: string } | null {
   const id = httpsUrl(uri) && !originalOfBridgedPost(uri) ? MASTODON_POST.exec(new URL(uri).pathname)?.[1] : undefined;
   return id ? { url: `${new URL(uri).origin}/api/v1/statuses/${id}`, id } : null;
 }

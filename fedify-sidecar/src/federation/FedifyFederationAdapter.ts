@@ -1,3 +1,4 @@
+import { parseRetryAfterMs } from "../utils/http-retry-after.js";
 /**
  * FedifyFederationAdapter
  *
@@ -387,27 +388,6 @@ async function readLimitedResponseBody(
   return result;
 }
 
-function parseRetryAfterMs(value: string | string[] | undefined): number | undefined {
-  if (Array.isArray(value)) {
-    return parseRetryAfterMs(value[0]);
-  }
-  if (typeof value !== "string" || value.trim().length === 0) {
-    return undefined;
-  }
-
-  const trimmed = value.trim();
-  const seconds = Number.parseInt(trimmed, 10);
-  if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(seconds * 1000, 12 * 60 * 60 * 1000);
-  }
-
-  const retryAt = Date.parse(trimmed);
-  if (!Number.isFinite(retryAt)) {
-    return undefined;
-  }
-
-  return Math.min(Math.max(retryAt - Date.now(), 0), 12 * 60 * 60 * 1000);
-}
 
 // ---------------------------------------------------------------------------
 // FedifyFederationAdapter

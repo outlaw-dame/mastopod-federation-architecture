@@ -34,13 +34,18 @@ import { oauthScopesAllowServiceCall, serviceCallOfRoute } from '../xrpc/AtChatP
  * account grants them (OAuthScopeExpander), so a token holds only concrete
  * scopes; one left in a token opens nothing.
  *
- * OAuth never yields `full` (account-management) access here. `account:` and
- * `identity:handle` open nothing here: a token carrying only those is refused
- * rather than over-granted. A scope that is not
- * well formed grants nothing.
+ *   - `identity:handle` / `identity?attr=handle` grant a change of handle.
+ *
+ * OAuth never yields `full` (account-management) access here. `account:` opens
+ * nothing here: a token carrying only that is refused rather than
+ * over-granted. A scope that is not well formed grants nothing.
  */
 
 export const OAUTH_IDENTITY_SCOPES: ReadonlySet<string> = new Set(['identity:*', 'identity?attr=*']);
+
+/** These grant a change of handle and nothing else. */
+const OAUTH_HANDLE_SCOPES: ReadonlySet<string> = new Set(['identity:handle', 'identity?attr=handle']);
+const UPDATE_HANDLE_ROUTE = '/xrpc/com.atproto.identity.updateHandle';
 
 /** The PLC identity methods an identity-scoped token may call. */
 export const OAUTH_IDENTITY_ROUTES: ReadonlySet<string> = new Set([
@@ -48,6 +53,7 @@ export const OAUTH_IDENTITY_ROUTES: ReadonlySet<string> = new Set([
   '/xrpc/com.atproto.identity.signPlcOperation',
   '/xrpc/com.atproto.identity.submitPlcOperation',
   '/xrpc/com.atproto.identity.getRecommendedDidCredentials',
+  UPDATE_HANDLE_ROUTE,
 ]);
 
 export function splitOAuthScope(scope: unknown): string[] {
@@ -102,13 +108,17 @@ function hasIdentityScope(scopeList: readonly string[]): boolean {
   return scopeList.some((scope) => OAUTH_IDENTITY_SCOPES.has(scope));
 }
 
+function hasHandleScope(scopeList: readonly string[]): boolean {
+  return scopeList.some((scope) => OAUTH_HANDLE_SCOPES.has(scope));
+}
+
 export function resolveOAuthPdsAccess(
   scopeList: readonly string[],
 ): AtSessionContext['scope'] | null {
   if (!scopeList.includes('atproto')) return null;
   if (scopeList.includes('transition:generic')) return 'app_password_restricted';
   // Identity-only: a session that oauthScopesAllowRoute confines to the PLC identity methods.
-  if (hasIdentityScope(scopeList)) return 'app_password_restricted';
+  if (hasIdentityScope(scopeList) || hasHandleScope(scopeList)) return 'app_password_restricted';
   // Space-only: a session that oauthScopesAllowRoute confines to the space methods.
   if (hasSpaceScope(scopeList)) return 'app_password_restricted';
   // Granular: a session that oauthScopesAllowRoute confines to the methods these grants name.
@@ -139,6 +149,7 @@ export function oauthScopesAllowRoute(
     const mime = (contentType ?? '').split(';', 1)[0]!.trim().toLowerCase();
     return mime !== '' && new ScopePermissions(scopeList).allowsBlob({ mime });
   }
+  if (path === UPDATE_HANDLE_ROUTE && hasHandleScope(scopeList)) return true;
   const call = serviceCallOfRoute(path, ANSWERED_HERE.has(path) ? undefined : atprotoProxy);
   if (call) return oauthScopesAllowServiceCall(scopeList, call);
   return OAUTH_IDENTITY_ROUTES.has(path) && hasIdentityScope(scopeList);

@@ -12,6 +12,7 @@
  */
 import { createHash } from "node:crypto";
 import { type ApReader, asArray, httpsUrl, record } from "./AccountConsent.js";
+import type { OldPostOriginals } from "./OldPostOriginals.js";
 import { type PodCounts, readPodCounts } from "./CountsRefresh.js";
 import { reactionTarget } from "./ReactedPosts.js";
 
@@ -38,6 +39,8 @@ export class OwnPosts {
 
   constructor(private readonly deps: {
     ap: ApReader;
+    /** For posts brought along from another server. */
+    originals?: Pick<OldPostOriginals, "withOriginal">;
     redis: OwnPostsRedis;
     /** Whether an address is on a Pod here. */
     isOurs: (uri: string) => boolean;
@@ -111,7 +114,7 @@ export class OwnPosts {
 
   private async read(uri: string, onlyIfKnown: boolean): Promise<boolean> {
     try {
-      const found = await readPodCounts(this.deps.ap, uri);
+      const found = await readPodCounts(this.deps.ap, uri, this.deps.originals);
       const passed = found ? await this.deps.pass(found.post, found.counts, { onlyIfKnown }) : false;
       if (found) this.deps.logger?.info?.("own posts: counts read", { ...found.counts, passed });
       return passed;

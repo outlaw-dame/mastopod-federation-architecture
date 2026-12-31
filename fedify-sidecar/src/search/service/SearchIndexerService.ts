@@ -224,7 +224,10 @@ export class SearchIndexerService {
     const aliasCache: SearchDocAliasCache = config.redis
       ? new RedisSearchDocAliasCache(config.redis)
       : new InMemorySearchDocAliasCache();
-    const dedupService = new DefaultSearchDedupService(aliasCache);
+    const dedupService = new DefaultSearchDedupService(
+      aliasCache,
+      async (docId) => (await this.contentStore.get(docId)) !== null,
+    );
     this.outboxIntentDeduper = new OutboxIntentDeduper({
       prefix: 'search:completed-outbox-intent:v1',
       ttlSeconds: config.outboxIntentDedupTtlSec,

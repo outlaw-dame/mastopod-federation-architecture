@@ -18,6 +18,7 @@ on:
       - 'fedify-sidecar/src/delivery/inbound-worker.ts'
       - 'fedify-sidecar/src/interop/ap/ApConversationBackfillProof.ts'
       - 'fedify-sidecar/src/interop/ap/conversationBackfillEvidence.ts'
+      - 'fedify-sidecar/src/interop/ap/conversationBackfillBudgetEvidence.ts'
       - 'fedify-sidecar/src/index.ts'
 
 concurrency:
@@ -65,10 +66,17 @@ jobs:
               echo
               jq -r '"- ok: \(.ok)", "- Stream2 events for this thread: \(.eventsSeen)", "- metrics: \(.metrics | tojson)", "- delivered reply seen: \(.delivered.seen)", "- blocked post published: \(.blockedPublished)"' "${result}"
               echo
+              jq -r '"- fixture correctness grade: \(.quality.grade) (performance grade: \(.quality.performanceGrade))", "- expected/observed members: \(.quality.expectedMembers)/\(.quality.observedMembers)", "- precision / recall: \(.quality.precision)/\(.quality.recall)", "- duplicate Creates: \(.quality.duplicateCreateEvents)", "- sibling origin likes expected/observed: \(.quality.siblingLikes.expected)/\(.quality.siblingLikes.observed)"' "${result}"
               echo '| post | read from | route | likes |'
               echo '|---|---|---|---|'
               jq -r '.backfilled[] | "| \(.role) | \(.authorUri) | \(.route) | \(.counts.likeCount // "n/a") |"' "${result}"
               jq -r '.failures[]? | "- failure: \(.)"' "${result}"
+              echo
+              echo '### Controlled budget evidence (in-memory corpus; no live performance grade)'
+              jq -r '"- 100-page resumption grade: \(.controlledBudget.paged.resumptionGrade)", (.controlledBudget.paged.passes[] | "- pass \(.pass): \(.uniqueMembers)/1000 members, \(.requests) requests, page 51 requested: \(.page51Requested)")' "${result}"
+              echo '| members | route | median requests | coverage | truncated |'
+              echo '|---:|---|---:|---:|---|'
+              jq -r '.controlledBudget.scenarios[] | "| \(.members) | \(.route) | \(.median.requests) | \(.median.recall) | \(.median.truncated) |"' "${result}"
             } >> "${GITHUB_STEP_SUMMARY}"
           fi
 

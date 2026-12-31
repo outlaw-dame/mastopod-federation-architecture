@@ -109,6 +109,42 @@ try {
   assert(Number(await client.sendCommand(["XLEN", readyStreamKey])) === 1, "Due intent was not XADDed to ready Stream");
   assert(await client.sendCommand(["ZSCORE", delayedKey, intent.intentId]) === null, "Promoted schedule entry was not removed");
   assert(await client.sendCommand(["HGET", payloadKey, intent.intentId]) === null, "Promoted payload was not removed");
+  const promotedZero = (await client.xRange(readyStreamKey, "-", "+"))[0]?.message;
+  assert(promotedZero?.targets === "[]", "Zero targets did not retain the exact original JSON array");
+  assert(promotedZero.createdAt === String(intent.createdAt) && promotedZero.attempt === "1" &&
+    promotedZero.notBeforeMs === String(dueAt) && promotedZero.lastError === intent.lastError,
+    "Promotion changed the original age, attempt, deadline or error receipt");
+
+  // Old-format delayed JSON, not a new writer encoding. Exercise escaped
+  // quote/backslash content, nested targets and nonempty exact array values.
+  const target = { inboxUrl: "https://remote.example/inbox", deliveryUrl: "https://remote.example/inbox",
+    targetDomain: "remote.example" };
+  const ordinary = { ...intent, intentId: "nonempty-intent", activity: JSON.stringify({ content: 'escaped "\\targets": []' }),
+    targets: [target], meta: { visibility: "public", nested: { targets: {} } } };
+  const ordinaryPayload = JSON.stringify(ordinary);
+  await client.hSet(payloadKey, ordinary.intentId, ordinaryPayload);
+  await client.zAdd(delayedKey, { score: dueAt, value: ordinary.intentId });
+  assert(await scheduler.promoteDue(dueAt + 1) === 1, "Nonempty targets failed to promote");
+  const nonempty = (await client.xRange(readyStreamKey, "-", "+"))[1]?.message;
+  assert(nonempty?.targets === JSON.stringify(ordinary.targets), "Nonempty targets changed during promotion");
+  assert(nonempty.activity === ordinary.activity, "Nonempty activity payload changed during promotion");
+
+  // cjson accepts {} as a table and duplicate JSON keys; neither can be
+  // guessed to mean zero targets. Both must use incumbent corrupt DLQ.
+  for (const [id, build] of [
+    ["malformed-empty-target-object", (base: string) => base.replace('"targets":[]', '"targets":{}')],
+    ["malformed-nonempty-target-object", (base: string) => base.replace('"targets":[]', '"targets":{"0":{}}')],
+    ["duplicate-targets", (base: string) => base.replace('"targets":[]', '"targets":[],"targets":[]')],
+    ["escaped-duplicate-targets", (base: string) => base.replace('"targets":[]', '"targets":[],"targ\\u0065ts":[]')],
+    ["top-level-number", (_base: string) => "5"],
+  ] as const) {
+    const payload = build(JSON.stringify({ ...intent, intentId: id }));
+    await client.hSet(payloadKey, id, payload);
+    await client.zAdd(delayedKey, { score: dueAt, value: id });
+  }
+  assert(await scheduler.promoteDue(dueAt + 1) === 0, "A malformed target shape was promoted");
+  assert(await client.xLen(readyStreamKey) === 2, "Malformed target leaked into ready queue");
+  assert(await client.xLen(dlqStreamKey) === 5, "Malformed target was not quarantined");
 
   const corruptId = "corrupt-intent";
   await client.sendCommand(["HSET", payloadKey, corruptId, "{not-json"]);
@@ -120,7 +156,7 @@ try {
 
   assert(quarantinedPromotionCount === 0, "Corrupt delayed payload was counted as a successful promotion");
   assert(readyAfterCorrupt === readyBeforeCorrupt, "Corrupt delayed payload leaked into ready Stream");
-  assert(dlqLen === 1, `Corrupt delayed payload was not quarantined to DLQ: XLEN=${dlqLen}`);
+  assert(dlqLen === 6, `Corrupt delayed payload was not quarantined to DLQ: XLEN=${dlqLen}`);
   assert(await client.sendCommand(["ZSCORE", delayedKey, corruptId]) === null, "Corrupt schedule entry was not removed after DLQ quarantine");
 
   console.log(JSON.stringify({

@@ -1,0 +1,140 @@
+/**
+ * Repeatable controlled workload for the actual ConversationBackfillService.
+ * The fetch adapter is an in-memory corpus: request counts and coverage are
+ * meaningful algorithmic measurements, not real origin latency, DB or CPU
+ * capacity qualification. Resumption failure stays visible as its own grade.
+ */
+import {
+  ConversationBackfillService,
+  DEFAULT_CONVERSATION_BACKFILL_LIMITS,
+  type ConversationBackfillClaims,
+  type ConversationBackfillSink,
+  type KnownPost,
+  type ObjectClaim,
+} from "../../federation/conversation-backfill/ConversationBackfillService.js";
+import type { RemoteFetchRequest, RemoteFetchResult } from "../../remote-fetch/RemoteFetchService.js";
+
+const ORIGIN = "https://fixture.example";
+const ROOT = ORIGIN + "/0";
+const PUBLIC = "https://www.w3.org/ns/activitystreams#Public";
+type Route = "context" | "replies";
+const post = (id: string, pointers: Record<string, unknown>) => ({
+  id, type: "Note", attributedTo: ORIGIN + "/u", to: [PUBLIC], content: "fixture", ...pointers,
+});
+
+function workload(members: number, route: Route, paged = false) {
+  const docs = new Map<string, Record<string, unknown>>();
+  const ids = Array.from({ length: members }, (_, i) => ORIGIN + "/" + i);
+  const threadClaims = new Set<string>();
+  const known = new Map<string, KnownPost | null>();
+  const published = new Set<string>();
+  const requests: string[] = [];
+  const context = ROOT + "/context";
+  const replies = ROOT + "/replies";
+  docs.set(ROOT, post(ROOT, route === "context" ? { context, replies } : { replies }));
+  if (route === "context") {
+    if (!paged) docs.set(context, { id: context, type: "OrderedCollection", orderedItems: ids });
+    else {
+      docs.set(context, { id: context, type: "OrderedCollection", first: context + "/1" });
+      for (let page = 0; page < Math.ceil(members / 10); page++) {
+        const id = context + "/" + (page + 1);
+        docs.set(id, { id, type: "OrderedCollectionPage", orderedItems: ids.slice(page * 10, page * 10 + 10),
+          ...(page + 1 < Math.ceil(members / 10) ? { next: context + "/" + (page + 2) } : {}) });
+      }
+    }
+  } else docs.set(replies, { id: replies, type: "Collection", items: ids.slice(1) });
+  for (const id of ids.slice(1)) {
+    docs.set(id, post(id, { inReplyTo: ROOT, replies: id + "/replies", ...(route === "context" ? { context } : {}) }));
+    docs.set(id + "/replies", { id: id + "/replies", type: "Collection", items: [] });
+  }
+  const claims: ConversationBackfillClaims = {
+    async claimThread(id) {
+      if (threadClaims.has(id)) return false;
+      threadClaims.add(id);
+      return true;
+    },
+    async retryThreadIn() { /* no wall-clock sleep in this corpus */ },
+    async claimObject(id): Promise<ObjectClaim> {
+      if (known.has(id)) return { claimed: false, known: known.get(id) ?? null };
+      known.set(id, null);
+      return { claimed: true };
+    },
+    async rememberObject(id, pointers) { known.set(id, pointers); },
+    async releaseObject(id) { known.delete(id); },
+    async knownObject(id) { return known.get(id) ?? null; },
+  };
+  const service = new ConversationBackfillService({
+    claims, isLocalUrl: () => false,
+    fetch: async ({ url }: RemoteFetchRequest): Promise<RemoteFetchResult> => {
+      requests.push(url);
+      const body = docs.get(url);
+      return body
+        ? { ok: true, status: 200, body: structuredClone(body), contentType: "application/activity+json", cached: false, finalUrl: url }
+        : { ok: false, status: 404, reason: "remote-status" };
+    },
+  });
+  const sink: ConversationBackfillSink = {
+    screen: async () => null,
+    publish: async p => { published.add(p.objectId); },
+  };
+  return {
+    requests, published, threadClaims,
+    run: () => service.trigger({ postId: ROOT, includeNewThreads: true }, sink),
+  };
+}
+
+export async function measureConversationBudget() {
+  const limits = DEFAULT_CONVERSATION_BACKFILL_LIMITS;
+  const scenarios = [];
+  for (const members of [10, 100, 500, 1000]) {
+    for (const route of ["context", "replies"] as const) {
+      const samples = [];
+      for (let i = 0; i < 5; i++) {
+        const fixture = workload(members, route);
+        const started = performance.now();
+        const result = await fixture.run();
+        if (!result) throw new Error("controlled backfill did not run");
+        if (result.requests !== fixture.requests.length || result.requests > limits.maxRequests) {
+          throw new Error("controlled backfill request accounting or budget mismatch");
+        }
+        if (fixture.published.size > limits.maxItems) throw new Error("controlled backfill item budget exceeded");
+        samples.push({
+          fixtureWallMs: performance.now() - started,
+          requests: fixture.requests.length, uniqueMembers: fixture.published.size,
+          recall: fixture.published.size / members, truncated: result.truncated,
+        });
+      }
+      const sorted = [...samples].sort((a, b) => a.fixtureWallMs - b.fixtureWallMs);
+      scenarios.push({ members, route, repeats: samples.length, samples, median: sorted[2]! });
+    }
+  }
+  const paged = workload(1000, "context", true);
+  const passes = [];
+  for (let pass = 1; pass <= 3; pass++) {
+    // Model the 15-minute thread cooldown elapsing but the 6-hour object
+    // cache remaining warm. This is not wall-clock or live replica recovery.
+    paged.threadClaims.clear();
+    const before = paged.requests.length;
+    const result = await paged.run();
+    if (!result) throw new Error("paged workload did not run");
+    const requested = paged.requests.slice(before);
+    if (result.requests !== requested.length || result.requests > limits.maxRequests) throw new Error("paged budget mismatch");
+    passes.push({
+      pass, requests: result.requests, uniqueMembers: paged.published.size,
+      recall: paged.published.size / 1000, truncated: result.truncated,
+      page51Requested: requested.includes(ROOT + "/context/51"),
+    });
+  }
+  return {
+    scope: "in-memory-origin-fixture-actual-service",
+    performanceGrade: "U" as const,
+    limits,
+    scenarios,
+    paged: {
+      expectedMembers: 1000, pageCount: 100, pageSize: 10, passes,
+      // Distinct from the current legacy real-peer correctness gate. Known
+      // continuation limitations must not be misreported as qualified.
+      resumptionGrade: paged.published.size === 1000 ? "A" as const : "F" as const,
+    },
+  };
+}
