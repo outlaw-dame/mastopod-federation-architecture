@@ -197,8 +197,13 @@ async function runOldPosts({ step, needs, state, pod, remote, marker, until, pod
   });
 
   await step('old-posts-tell-no-one', async () => {
-    // The old server's own user follows the Pod, so a copy that was sent out would be on that server by now.
     if (!needs('podAccount')) throw new Error('the server never had the Pod account');
+    // The old server's own user follows the Pod. Deliveries wait in a queue, so a new post goes after the copies: once it
+    // has arrived, any copy that was queued before it has had its turn, and a while more for one that was put off.
+    const m = marker('afterimport');
+    await pod.post(`<p>Pod post ${m}</p>`);
+    await until('a new post', () => remote.findPost(state.podAccount, m));
+    await sleep(10_000);
     const sent = await remote.findPost(state.podAccount, tag);
     if (sent) throw new Error(`the server received a copy: ${sent.uri || sent.id}`);
   });
