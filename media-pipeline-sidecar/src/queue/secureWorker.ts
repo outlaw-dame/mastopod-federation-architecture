@@ -1,9 +1,9 @@
 import { hostname } from 'node:os';
 import { config } from '../config/config';
 import { logger } from '../logger';
-import { pushToDlq } from './dlq';
+import { MediaStreams } from '../contracts/MediaStreams';
 import { logJobDone, logJobFailed } from './jobOutcome';
-import { ackAndDelete, isStreamCapacityError } from './streamRetention';
+import { ackOwnedAndDelete, moveOwnedToDlq, isStreamCapacityError, ensureSingleWorkGroup } from './streamRetention';
 import { initRedis, redis } from './redisClient';
 import { assertPrivateMediaConfig } from '../storage/filebaseClient';
 import { canScheduleRetry, drainDueRetries, retryAttemptForMessage, scheduleRetry } from './retryScheduler';
@@ -41,6 +41,7 @@ export async function runSecureWorker(params: {
   // private media (shared bucket, IPFS provider, missing signing secret).
   assertPrivateMediaConfig();
   await initRedis();
+  await ensureSingleWorkGroup(params.stream, params.group);
   // Blocking reads get a connection of their own. XREADGROUP BLOCK holds the
   // connection it runs on, so on the shared client it would stall every other
   // command, and every other worker when several run in one process
@@ -52,14 +53,9 @@ export async function runSecureWorker(params: {
   await blockingRedis.connect();
   const consumerId = `${params.consumer}-${hostname()}-${process.pid}`;
   let failureStreak = 0;
+  let claimCursor = '0-0';
   const readCount = params.readCount ?? config.workerReadCount;
   const blockMs = params.blockMs ?? config.workerBlockMs;
-
-  try {
-    await redis.xGroupCreate(params.stream, params.group, '0', { MKSTREAM: true });
-  } catch {
-    // group already exists
-  }
 
   try {
     while (!params.stopSignal?.aborted) {
@@ -71,16 +67,17 @@ export async function runSecureWorker(params: {
           params.group,
           consumerId,
           config.pendingMinIdleMs,
-          '0-0',
+          claimCursor,
           { COUNT: Math.max(readCount, config.pendingClaimBatchSize) }
         );
 
+        claimCursor = reclaimed.nextId;
         const reclaimedMessages = reclaimed.messages
           .filter((message): message is WorkerEnvelope => Boolean(message))
           .map((message) => ({ id: message.id, message: message.message }));
 
         if (reclaimedMessages.length > 0) {
-          await processMessages(params, reclaimedMessages);
+          await processMessages({ ...params, consumer: consumerId }, reclaimedMessages);
         }
 
         const result = await blockingRedis.xReadGroup(
@@ -90,7 +87,7 @@ export async function runSecureWorker(params: {
           { COUNT: readCount, BLOCK: blockMs }
         );
 
-        if (!result) continue;
+        if (!result) { failureStreak = 0; continue; }
         if (params.stopSignal?.aborted) {
           break;
         }
@@ -101,7 +98,7 @@ export async function runSecureWorker(params: {
             message: message.message
           }));
           if (streamMessages.length > 0) {
-            await processMessages(params, streamMessages);
+            await processMessages({ ...params, consumer: consumerId }, streamMessages);
           }
         }
 
@@ -143,20 +140,15 @@ async function processMessages(
   }
 
   if (params.batchHandler && messages.length > 1) {
+    let result: BatchHandlerResult | void = undefined;
+    let handled = false;
     try {
-      const result = await params.batchHandler(messages);
-      const handledMessageIds = result?.handledMessageIds ?? messages.map((message) => message.id);
-      const failedMessages = result?.failedMessages ?? [];
-
-      if (handledMessageIds.length > 0) {
-        await ackMessageIds(params.stream, params.group, handledMessageIds);
-      }
-
-      for (const failedMessage of failedMessages) {
-        await processMessage(params.stream, params.group, failedMessage, params.handler);
-      }
-      return;
+      result = await params.batchHandler(messages);
+      handled = true;
     } catch (err) {
+      // Backpressure must leave the original batch pending. Do not replay it
+      // within the same pass or spend a business retry on capacity.
+      if (isStreamCapacityError(err)) throw err;
       logger.warn({
         stream: params.stream,
         group: params.group,
@@ -165,16 +157,28 @@ async function processMessages(
         code: errorCode(err)
       }, 'worker-batch-fallback-to-single');
     }
+    if (handled) {
+      const handledMessageIds = result?.handledMessageIds ?? messages.map((message) => message.id);
+      const failedMessages = result?.failedMessages ?? [];
+      // An uncertain ACK is infrastructure failure, not a handler failure.
+      // Do not rerun a successfully handled batch in the same pass.
+      await ackOwnedAndDelete(params.stream, params.group, params.consumer, handledMessageIds);
+      for (const failedMessage of failedMessages) {
+        await processMessage(params.stream, params.group, params.consumer, failedMessage, params.handler);
+      }
+      return;
+    }
   }
 
   for (const envelope of messages) {
-    await processMessage(params.stream, params.group, envelope, params.handler);
+    await processMessage(params.stream, params.group, params.consumer, envelope, params.handler);
   }
 }
 
 async function processMessage(
   stream: string,
   group: string,
+  consumer: string,
   envelope: WorkerEnvelope,
   handler: (message: Record<string, string>) => Promise<void>
 ): Promise<void> {
@@ -182,8 +186,6 @@ async function processMessage(
   const job = { stream, group, messageId: envelope.id, retryAttempt: retryAttemptForMessage(envelope.message) };
   try {
     await handler(envelope.message);
-    await ackMessageIds(stream, group, [envelope.id]);
-    logJobDone(logger, job, startedAtMs);
   } catch (err) {
     if (isStreamCapacityError(err)) {
       // A downstream stream or the DLQ is full: backpressure, not a media
@@ -194,8 +196,10 @@ async function processMessage(
     const retryAttempts = retryAttemptForMessage(envelope.message);
 
     if (retryable && canScheduleRetry(envelope.message)) {
-      try {
-        const scheduled = await scheduleRetry(stream, envelope.message, err);
+      // Parking and ACK are one owner-fenced operation. A transport failure
+      // may mean it committed; propagate to the loop (never fall into DLQ).
+      const scheduled = await scheduleRetry(stream, group, consumer, envelope.id, envelope.message, err);
+      if (scheduled) {
         logger.warn({
           stream,
           group,
@@ -204,18 +208,8 @@ async function processMessage(
           dueAt: new Date(scheduled.dueAtMs).toISOString(),
           errorCode: errorCode(err)
         }, 'worker-message-scheduled-retry');
-        await ackMessageIds(stream, group, [envelope.id]);
-        return;
-      } catch (scheduleError) {
-        logger.error({
-          stream,
-          group,
-          messageId: envelope.id,
-          retryAttempt: retryAttempts + 1,
-          error: errorMessage(scheduleError),
-          errorCode: errorCode(scheduleError)
-        }, 'worker-message-retry-schedule-failed');
       }
+      return;
     }
 
     const dlqPayload = {
@@ -231,6 +225,7 @@ async function processMessage(
       payload: JSON.stringify(sanitizeMessageForDlq(envelope.message))
     };
 
+    if (!await moveOwnedToDlq(stream, group, consumer, envelope.id, MediaStreams.DLQ, config.dlqMaxLen, dlqPayload)) return;
     logJobFailed(logger, job, {
       error: dlqPayload.error,
       errorCode: dlqPayload.errorCode,
@@ -238,18 +233,13 @@ async function processMessage(
       retryable,
       retriesExhausted: retryable && !canScheduleRetry(envelope.message)
     });
-    await pushToDlq(dlqPayload);
-    await ackMessageIds(stream, group, [envelope.id]);
-  }
-}
-
-async function ackMessageIds(stream: string, group: string, messageIds: string[]): Promise<void> {
-  if (messageIds.length === 0) {
     return;
   }
-
-  // Single-group work streams delete acknowledged entries (no MAXLEN trim).
-  await ackAndDelete(stream, group, messageIds);
+  // Once the handler succeeds, ACK errors go to the loop's backoff, not to
+  // the business retry/DLQ path. A pending entry may still be reclaimed.
+  if (await ackOwnedAndDelete(stream, group, consumer, [envelope.id])) {
+    logJobDone(logger, job, startedAtMs);
+  }
 }
 
 function calculateBackoffMs(failureStreak: number): number {

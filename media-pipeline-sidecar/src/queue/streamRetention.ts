@@ -68,6 +68,89 @@ export async function ackAndDelete(stream: string, group: string, ids: string[])
   await redis.eval(ACK_AND_DELETE, { keys: [stream], arguments: [group, ...ids] });
 }
 
+/** Enforce single-group deletion semantics before starting any worker.
+ * The check and creation share one server operation, including concurrent startup. */
+export async function ensureSingleWorkGroup(stream: string, group: string): Promise<void> {
+  await redis.eval(`
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  local groups = redis.call('XINFO', 'GROUPS', KEYS[1])
+  if #groups > 0 then
+    if #groups ~= 1 then return redis.error_reply('ERR media work stream has multiple consumer groups') end
+    for i = 1, #groups[1], 2 do
+      if groups[1][i] == 'name' and groups[1][i+1] == ARGV[1] then return 1 end
+    end
+    return redis.error_reply('ERR media work stream has a different consumer group')
+  end
+end
+redis.call('XGROUP', 'CREATE', KEYS[1], ARGV[1], '0', 'MKSTREAM')
+return 1
+`, { keys: [stream], arguments: [group] });
+}
+
+// All owner-checked transitions inspect the exact pending ID, not merely the
+// group. A stale worker must not ACK/delete work reclaimed by another replica.
+const OWNERSHIP_GUARD = `
+local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1)
+if #pending ~= 1 or pending[1][1] ~= ARGV[3] or pending[1][2] ~= ARGV[2] then
+  return 0
+end
+`;
+const OWNED_ACK = `
+local count = 0
+for i = 3, #ARGV do
+  local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[i], ARGV[i], 1)
+  if #pending == 1 and pending[1][1] == ARGV[i] and pending[1][2] == ARGV[2] then
+    redis.call('XACK', KEYS[1], ARGV[1], ARGV[i])
+    redis.call('XDEL', KEYS[1], ARGV[i])
+    count = count + 1
+  end
+end
+return count
+`;
+const OWNED_PARK = OWNERSHIP_GUARD + `
+redis.call('ZADD', KEYS[2], ARGV[4], ARGV[5])
+redis.call('XACK', KEYS[1], ARGV[1], ARGV[3])
+redis.call('XDEL', KEYS[1], ARGV[3])
+return 1
+`;
+const OWNED_DLQ = OWNERSHIP_GUARD + `
+if redis.call('XLEN', KEYS[2]) + 1 > tonumber(ARGV[4]) then
+  return redis.error_reply('${STREAM_AT_CAPACITY} DLQ full')
+end
+local args = { KEYS[2], '*' }
+for i = 5, #ARGV do args[#args + 1] = ARGV[i] end
+redis.call('XADD', unpack(args))
+redis.call('XACK', KEYS[1], ARGV[1], ARGV[3])
+redis.call('XDEL', KEYS[1], ARGV[3])
+return 1
+`;
+
+export async function ackOwnedAndDelete(stream: string, group: string, consumer: string, ids: string[]): Promise<number> {
+  if (!ids.length) return 0;
+  return Number(await redis.eval(OWNED_ACK, { keys: [stream], arguments: [group, consumer, ...ids] }));
+}
+
+/** Park a retry, ACK and delete in one broker transition. A lost response may
+ * mean it committed; replaying the same source ID is harmless. */
+export async function parkOwnedRetry(
+  stream: string, group: string, consumer: string, id: string, retrySet: string, dueAt: number, member: string
+): Promise<boolean> {
+  return Number(await redis.eval(OWNED_PARK, {
+    keys: [stream, retrySet], arguments: [group, consumer, id, String(dueAt), member]
+  })) === 1;
+}
+
+export async function moveOwnedToDlq(
+  stream: string, group: string, consumer: string, id: string, dlq: string, capacity: number,
+  payload: Record<string, string>
+): Promise<boolean> {
+  const fields = Object.entries(payload);
+  if (!fields.length || !Number.isSafeInteger(capacity) || capacity < 1) throw Error('Invalid DLQ admission');
+  const args = [group, consumer, id, String(capacity)];
+  for (const [field, value] of fields) args.push(field, String(value));
+  return Number(await redis.eval(OWNED_DLQ, { keys: [stream, dlq], arguments: args })) === 1;
+}
+
 /**
  * Atomically promote due retries while the stream has room. Due retries that
  * do not fit stay in the retry set. Malformed members are discarded (as before).
