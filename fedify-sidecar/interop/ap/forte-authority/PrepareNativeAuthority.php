@@ -6,6 +6,30 @@ if (PHP_SAPI !== 'cli' || getenv('FORTE_MANAGED_FIXTURE') !== 'disposable-confir
     exit(2);
 }
 if (!is_file('boot.php') || !is_file('.htconfig.php')) exit(2);
+ini_set('display_errors','0');
+ini_set('log_errors','0');
+final class FixtureFailure extends RuntimeException {}
+$fixturePhase = 'native-cli-startup';
+function fixture_phase(string $phase): void {
+    global $fixturePhase;
+    $fixturePhase=$phase;
+    fwrite(STDERR,"native PHP phase: $phase\n");
+}
+set_exception_handler(function(Throwable $error): void {
+    // Native exceptions can contain application content or credentials; never log them.
+    $detail=$error instanceof FixtureFailure ? $error->getMessage() : get_class($error).' '.basename($error->getFile()).':'.$error->getLine();
+    fwrite(STDERR,"native PHP failure: $detail\n");
+    exit(1);
+});
+register_shutdown_function(function(): void {
+    global $fixturePhase;
+    $error=error_get_last();
+    if ($error && in_array($error['type'],[E_ERROR,E_PARSE,E_CORE_ERROR,E_COMPILE_ERROR,E_USER_ERROR],true)) {
+        fwrite(STDERR,'native PHP fatal: '.$fixturePhase.' '.basename($error['file']).':'.$error['line'].' code='.$error['type']."\n");
+    }
+    fwrite(STDERR,"native PHP final phase: $fixturePhase\n");
+});
+fixture_phase('native-cli-startup');
 require_once('include/cli_startup.php');
 use Code\Lib\Account;
 use Code\Lib\Activity;
@@ -14,8 +38,9 @@ use Code\Lib\Config;
 use Code\Lib\JcsEddsa2022;
 cli_startup();
 function check_fixture($value, string $label): void {
-    if (!$value) throw new RuntimeException($label);
+    if (!$value) throw new FixtureFailure($label);
 }
+fixture_phase('native-db-schema-and-site-authority');
 check_fixture(z_root() === 'https://forte-managed.test', 'unexpected fixture origin');
 check_fixture((int)Config::Get('system', 'directory_mode') === DIRECTORY_MODE_STANDALONE, 'isolated directory required');
 check_fixture(!Config::Get('system','object_sign_mldsa'), 'single suite fixture only');
@@ -24,6 +49,7 @@ Channel::create_system();
 check_fixture(Channel::get_system(), 'native system channel creation');
 check_fixture((int)Config::Get('system','db_version') === DB_UPDATE_VERSION, 'native schema revision');
 if (($argv[1] ?? '') === 'withdraw') {
+    fixture_phase('native-channel-withdrawal');
     check_fixture(Account::account_total() === 2, 'refuse nonfixture account store');
     $a = Channel::from_username('fixturealpha');
     $b = Channel::from_username('fixturebeta');
@@ -37,12 +63,14 @@ if (($argv[1] ?? '') === 'withdraw') {
 check_fixture(Account::account_total() === 0, 'refuse nonempty account store');
 $public = [];
 foreach (['fixturealpha', 'fixturebeta'] as $nick) {
+    fixture_phase('native-account-create-'.$nick);
     $credential = bin2hex(random_bytes(24));
     $result = Account::create(['email'=>$nick.'@forte-managed.test', 'password'=>$credential, 'password2'=>$credential]);
     unset($credential);
     check_fixture($result['success'] ?? false, 'native account creation');
     $accountId = (int)$result['account']['account_id'];
     unset($result);
+    fixture_phase('native-channel-create-'.$nick);
     $result = Channel::create(['account_id'=>$accountId, 'nickname'=>$nick, 'name'=>'Managed Fixture '.$nick,
         'permissions_role'=>'social', 'publish'=>0]);
     check_fixture($result['success'] ?? false, 'native channel creation');
@@ -57,6 +85,7 @@ foreach (['fixturealpha', 'fixturebeta'] as $nick) {
     $root = null;
     $posts = [];
     foreach (['root','reply'] as $kind) {
+        fixture_phase('native-post-create-'.$nick.'-'.$kind);
         $uuid = new_uuid();
         $mid = Channel::getDidResolver($channel).'/item/'.$uuid;
         $item = ['uuid'=>$uuid, 'mid'=>$mid, 'parent_mid'=>$root ?? $mid, 'thr_parent'=>$root ?? $mid,
@@ -77,6 +106,7 @@ foreach (['fixturealpha', 'fixturebeta'] as $nick) {
     }
     // Re-sign deliberately wrong public documents using this genuine native key.
     // These are explicit test vectors, not the actor's native HTTP representation.
+    fixture_phase('native-signed-negative-vectors-'.$nick);
     $profile = array_merge(Activity::ap_context(), Activity::actorEncode($channel, true));
     $profileSigner = new JcsEddsa2022();
     $negative = [];
@@ -109,4 +139,5 @@ foreach (['fixturealpha', 'fixturebeta'] as $nick) {
     unset($channel);
 }
 check_fixture($public[0]['did'] !== $public[1]['did'], 'separate actual native keys');
+fixture_phase('native-public-manifest-complete');
 echo json_encode(['origin'=>z_root(), 'actors'=>$public, 'context'=>Activity::ap_context()['@context']], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), PHP_EOL;

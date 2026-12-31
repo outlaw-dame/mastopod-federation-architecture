@@ -5,6 +5,14 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import canonicalize from 'canonicalize';
 import { base58btc } from 'multiformats/bases/base58';
+let phase='manifest-input';
+process.on('uncaughtException',(error)=>{
+  // Assertions can include raw profile content in Error.message; print only
+  // the controlled phase and local fixture source location, never actual/expected.
+  const line=String(error?.stack??'').match(/\.proof-forte-[^\s/:]+\.mjs:(\d+:\d+)/)?.[1]??'unknown';
+  console.error(`native authority failure phase=${phase} class=${error?.name??'Error'} fixtureLine=${line}`);
+  process.exit(1);
+});
 const ORIGIN = 'https://forte-managed.test';
 const AS = 'https://www.w3.org/ns/activitystreams';
 const PUBLIC = `${AS}#Public`;
@@ -61,29 +69,35 @@ const manifest=JSON.parse(await readFile(process.argv[2],'utf8'));assert.equal(m
 assert.ok(manifest.context.includes(AS));assert.ok(manifest.context.includes('https://w3id.org/fep/c390'));
 const evidence=process.argv[3];assert.ok(evidence);
 if(process.argv[4]==='withdrawn'){
+  phase='prior-raw-signatures';
   const [a,b]=manifest.actors;
   const old=JSON.parse(await readFile(evidence,'utf8'));
   // Immutable prior signatures remain valid, but current fresh HTTPS actor is authoritative.
   actorAuthority(old.actor,a.actor,a.did,manifest.context);
   createAuthority(old.reply,a,manifest.context,a.posts.reply,'reply');
+  phase='fresh-withdrawn-actor-http';
   const response=await fetch(a.actor,{redirect:'error',cache:'no-store',headers:{Accept:'application/activity+json','Cache-Control':'no-cache'},signal:AbortSignal.timeout(15000)});
   assert.equal(response.url,a.actor);assert.ok([404,410].includes(response.status));await response.body?.cancel();
+  phase='unaffected-native-actor';
   actorAuthority(await exactFetch(b.actor),b.actor,b.did,manifest.context);
   createAuthority(await exactFetch(b.posts.reply.id),b,manifest.context,b.posts.reply,'reply');
   console.log('native actor withdrawn: prior signed actor and reply still cryptographically valid offline, actual fresh actor 404/410; unaffected independent actor and reply still verify after restart');
   process.exit(0);
 }
 const actual=[];
-for(const author of manifest.actors){const actor=await exactFetch(author.actor);actorAuthority(actor,author.actor,author.did,manifest.context);const posts={};for(const kind of ['root','reply']){posts[kind]=await exactFetch(author.posts[kind].id);createAuthority(posts[kind],author,manifest.context,author.posts[kind],kind);}actual.push({author,actor,posts});}
+for(const [i,author] of manifest.actors.entries()){phase=`native-actor-http-${i}`;const actor=await exactFetch(author.actor);phase=`native-actor-crypto-${i}`;actorAuthority(actor,author.actor,author.did,manifest.context);const posts={};for(const kind of ['root','reply']){phase=`native-${kind}-http-${i}`;posts[kind]=await exactFetch(author.posts[kind].id);phase=`native-${kind}-crypto-${i}`;createAuthority(posts[kind],author,manifest.context,author.posts[kind],kind);}actual.push({author,actor,posts});}
 const [a,b]=actual;assert.notEqual(a.author.did,b.author.did);
 // Genuine native signatures deliberately sign incorrect current authority.
 // Verify JCS first: denial must not be merely a broken signature.
+phase='native-signed-negative-profiles';
 for(const {author} of actual){for(const [name,profile] of Object.entries(author.negativeProfiles)){singleProof(profile,author.did,manifest.context);assert.throws(()=>actorAuthority(profile,author.actor,author.did,manifest.context),name);}}
+phase='cross-identity-negatives';
 assert.throws(()=>actorAuthority(b.actor,a.author.actor,a.author.did,manifest.context));
 assert.throws(()=>createAuthority(a.posts.reply,b.author,manifest.context,a.author.posts.reply,'reply'));
 for(const modify of [x=>{x.assertionMethod=x.assertionMethod.filter(k=>k.publicKeyMultibase!==a.author.did.slice(8));},x=>{x.assertionMethod.push(x.assertionMethod.find(k=>k.publicKeyMultibase===a.author.did.slice(8)));},x=>{x.attachment.find(k=>k.type==='VerifiableIdentityStatement').alsoKnownAs=b.author.actor;},x=>{x.attachment.find(k=>k.type==='VerifiableIdentityStatement').subject=b.author.did;},x=>{x.id=b.author.actor;}]){const changed=structuredClone(a.actor);modify(changed);assert.throws(()=>actorAuthority(changed,a.author.actor,a.author.did,manifest.context));}
 for(const modify of [x=>{x.object.content='tampered'},x=>{x.actor=b.author.actor},x=>{x.object.inReplyTo=b.author.posts.root.note},x=>{x.proof.verificationMethod=b.author.did}]){const changed=structuredClone(a.posts.reply);modify(changed);assert.throws(()=>createAuthority(changed,a.author,manifest.context,a.author.posts.reply,'reply'));}
 // Re-fetch the actual actor rather than accepting the one previously read.
+phase='fresh-current-actor-reread';
 actorAuthority(await exactFetch(a.author.actor),a.author.actor,a.author.did,manifest.context);
 await writeFile(evidence,JSON.stringify({actor:a.actor,reply:a.posts.reply}),{mode:0o600});
 console.log('qualified native HTTP actor/profile statements and stored root/reply Create raw signatures: two independent native keys; cross-author, missing/duplicate assertion, altered c390, wrong actor/parent/content/key denied');

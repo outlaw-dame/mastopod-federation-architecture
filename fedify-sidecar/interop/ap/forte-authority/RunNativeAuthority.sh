@@ -20,7 +20,20 @@ work=$(mktemp -d "${RUNNER_TEMP}/forte-managed.XXXXXX")
 nonce=$(basename "$work" | tr '[:upper:].' '[:lower:]-')
 network="$nonce-net"; db="$nonce-db"; app="$nonce-app"; tag="$nonce-image"
 verifyfile="$SIDECAR_DIR/.proof-forte-$nonce.mjs"
+phase=fixture-initialization
+step(){ phase="$1"; printf 'native fixture phase: %s\n' "$phase"; }
 cleanup(){
+  rc=$?
+  if (( rc != 0 )); then
+    printf 'native fixture failed: phase=%s exit=%d\n' "$phase" "$rc" >&2
+    for container in "$app" "$db"; do
+      docker inspect --format '{{.Name}} state={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$container" 2>/dev/null || true
+    done
+    # Report only whether native output was produced, never dump raw stdout/logs.
+    for f in manifest.json withdrawal.out old-authority.json; do
+      if [[ -f "$work/$f" ]]; then printf '%s bytes=%s\n' "$f" "$(wc -c < "$work/$f")" >&2; fi
+    done
+  fi
   docker rm -fv "$app" "$db" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
   docker image rm "$tag" >/dev/null 2>&1 || true
@@ -80,20 +93,29 @@ cat > "$work/apache.conf" <<'APACHE'
 </VirtualHost>
 APACHE
 printf '*\n!Dockerfile\n!PrepareNativeAuthority.php\n!src/\n!src/**\n' > "$work/.dockerignore"
+step build-native-php-and-composer
 docker build --build-arg "PHP_IMAGE=$PHP_IMAGE" --build-arg "COMPOSER_IMAGE=$COMPOSER_IMAGE" -t "$tag" "$work"
 docker image inspect --format '{{.Id}}' "$tag"
 docker run --rm --network none "$tag" php --version
 docker run --rm --network none "$tag" composer --version
 docker run --rm --network none "$tag" php -m
 # Fresh database and app on one internal network; no external runtime federation.
+step isolated-network-and-postgres-start
 docker network create --internal "$network" >/dev/null
 password=$(openssl rand -hex 32)
 docker run -d --name "$db" --network "$network" --network-alias forte-db \
   -e POSTGRES_USER=forte_fixture -e POSTGRES_DB=forte_fixture -e "POSTGRES_PASSWORD=$password" "$POSTGRES_IMAGE" >/dev/null
-for i in {1..60}; do docker exec "$db" pg_isready -U forte_fixture -d forte_fixture >/dev/null 2>&1 && break; sleep 1; done
-docker exec "$db" pg_isready -U forte_fixture -d forte_fixture >/dev/null
-docker exec -i "$db" psql -X -v ON_ERROR_STOP=1 -U forte_fixture -d forte_fixture < "$work/src/install/schema_postgres.sql" >/dev/null
+step postgres-permanent-tcp-readiness
+# The official image starts a temporary socket-only server during init. Wait
+# for its permanent TCP listener, then verify actual authenticated database.
+for i in {1..60}; do docker exec "$db" pg_isready -h 127.0.0.1 -U forte_fixture -d forte_fixture >/dev/null 2>&1 && break; sleep 1; done
+docker exec "$db" pg_isready -h 127.0.0.1 -U forte_fixture -d forte_fixture >/dev/null
+[[ $(docker exec -e "PGPASSWORD=$password" "$db" psql -h 127.0.0.1 -X -At -v ON_ERROR_STOP=1 -U forte_fixture -d forte_fixture -c 'SELECT current_database()') == forte_fixture ]]
+step postgres-native-schema-import
+docker exec -i -e "PGPASSWORD=$password" "$db" psql -h 127.0.0.1 -X -v ON_ERROR_STOP=1 -U forte_fixture -d forte_fixture < "$work/src/install/schema_postgres.sql" >/dev/null
+[[ $(docker exec -e "PGPASSWORD=$password" "$db" psql -h 127.0.0.1 -X -At -v ON_ERROR_STOP=1 -U forte_fixture -d forte_fixture -c "SELECT count(*) FROM account") == 0 ]]
 # Native config, never print credentials. Only dummy local account, no mail/SMS/relay.
+step native-config-and-apache-start
 cat > "$work/htconfig.php" <<PHP
 <?php
 \$db_host='forte-db'; \$db_port=5432; \$db_user='forte_fixture'; \$db_pass='$password'; \$db_data='forte_fixture'; \$db_type=1; \$db_vrsn='18';
@@ -127,30 +149,44 @@ docker run -d --name "$app" --network "$network" --network-alias forte-managed.t
   -v "$work/htconfig.php:/var/www/html/.htconfig.php:ro" \
   -v "$work/apache.conf:/etc/apache2/sites-enabled/forte-fixture.conf:ro" \
   "$tag" sh -ec 'update-ca-certificates >/dev/null; apache2-foreground' >/dev/null
-ready=false
+step native-apache-trusted-https-readiness
+ready=false; status=000
 for i in {1..40}; do
-  if curl --silent --show-error --cacert "$work/ca.crt" --max-time 3 --output /dev/null https://forte-managed.test/; then ready=true; break; fi
+  if status=$(curl --silent --show-error --cacert "$work/ca.crt" --max-time 3 --output /dev/null --write-out '%{http_code}' https://forte-managed.test/) && [[ "$status" =~ ^[23][0-9][0-9]$ ]]; then ready=true; break; fi
   sleep 1
 done
+printf 'native HTTPS root HTTP status=%s\n' "$status"
 [[ "$ready" == true ]]
 # Native schema starts empty, native helper creates only disposable identities/posts.
 # No direct account/key/item inserts and no outbound transport.
+step native-db-and-account-post-bootstrap
+# PHP emits only explicit fixture labels or sanitized exception class/file/line.
+# Preserve original stdout privately for exact JSON, never echo it on failure.
+docker exec --user www-data "$app" php -l /opt/forte-proof/PrepareNativeAuthority.php
 docker exec --user www-data -e FORTE_MANAGED_FIXTURE=disposable-confirmed "$app" php /opt/forte-proof/PrepareNativeAuthority.php > "$work/manifest.json"
+step native-public-manifest-parse
+node -e 'try {const m=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));if(m.actors?.length!==2)throw Error()} catch {console.error("invalid native public manifest");process.exit(1)}' "$work/manifest.json"
 # Retrieve actual native actor and activity HTTPS responses, independently verify signatures.
+step native-http-authority-and-crypto
 cp "$FORTE_FIXTURE_DIR/VerifyNativeAuthority.mjs" "$verifyfile"
 NODE_EXTRA_CA_CERTS="$work/ca.crt" node "$verifyfile" "$work/manifest.json" "$work/old-authority.json"
 # Genuine native actor withdrawal; this is not a mutation of a copied public map.
 # Exact named local alpha only, both DID identities explicitly fenced in helper.
 mapfile -t dids < <(node -e 'for(const a of JSON.parse(require("node:fs").readFileSync(process.argv[1])).actors) console.log(a.did)' "$work/manifest.json")
 [[ ${#dids[@]} == 2 ]]
-docker exec --user www-data -e FORTE_MANAGED_FIXTURE=disposable-confirmed "$app" php /opt/forte-proof/PrepareNativeAuthority.php withdraw "${dids[0]}" "${dids[1]}"
+step native-channel-withdrawal
+docker exec --user www-data -e FORTE_MANAGED_FIXTURE=disposable-confirmed "$app" php /opt/forte-proof/PrepareNativeAuthority.php withdraw "${dids[0]}" "${dids[1]}" > "$work/withdrawal.out"
+step native-app-restart
 docker restart "$app" >/dev/null
-ready=false
+step native-apache-trusted-https-readiness
+ready=false; status=000
 for i in {1..40}; do
-  if curl --silent --show-error --cacert "$work/ca.crt" --max-time 3 --output /dev/null https://forte-managed.test/; then ready=true; break; fi
+  if status=$(curl --silent --show-error --cacert "$work/ca.crt" --max-time 3 --output /dev/null --write-out '%{http_code}' https://forte-managed.test/) && [[ "$status" =~ ^[23][0-9][0-9]$ ]]; then ready=true; break; fi
   sleep 1
 done
+printf 'native HTTPS root HTTP status=%s\n' "$status"
 [[ "$ready" == true ]]
+step native-fresh-authority-after-withdrawal
 NODE_EXTRA_CA_CERTS="$work/ca.crt" node "$verifyfile" "$work/manifest.json" "$work/old-authority.json" withdrawn
 # Phase 1 only: actual actor/GET wire. Native inbox, follow, remote managed reply and
 # managed receiver/store receipt remain separate phase-2 gates. A native
