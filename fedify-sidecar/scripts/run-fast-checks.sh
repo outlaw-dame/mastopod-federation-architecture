@@ -172,6 +172,7 @@ npm exec -- vitest run \
   src/interop/ap/FixtureMetadata.test.ts \
   src/interop/ap/FixtureBoundaryRunner.test.ts \
   src/interop/ap/FixtureCorpus.test.ts \
+  src/interop/ap/conversationBackfillEvidence.test.ts \
   src/search/tests/PublicContentMapping.test.ts \
   src/search/tests/StandardSiteSearch.test.ts \
   src/feed/tests/PodHydrationService.test.ts \

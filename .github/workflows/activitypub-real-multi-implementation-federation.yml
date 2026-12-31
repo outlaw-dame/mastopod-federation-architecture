@@ -401,6 +401,28 @@ jobs:
                 fedify-sidecar/interop/ap/scripts/bootstrap-pixelfed-account.sh
               ;;
             misskey|catodon|sharkey)
+              if [[ "${TARGET}" == catodon ]]; then
+                # The external registry has returned HTTP 429 during manifest pull,
+                # before the native fixture starts. Retry the same pinned image only;
+                # no substitute image, skipped lane, or relaxed federation assertion.
+                pull_log="$(mktemp)"
+                pulled=false
+                for delay in 0 60 120 240; do
+                  if (( delay > 0 )); then sleep "${delay}"; fi
+                  if docker pull "${MISSKEY_IMAGE}" 2>&1 | tee "${pull_log}"; then
+                    pulled=true
+                    break
+                  fi
+                  if ! grep -Eiq '429 Too Many Requests|toomanyrequests' "${pull_log}"; then
+                    break
+                  fi
+                done
+                rm -f "${pull_log}"
+                if [[ "${pulled}" != true ]]; then
+                  echo "Unable to pull pinned Catodon image" >&2
+                  exit 1
+                fi
+              fi
               fedify-sidecar/interop/ap/scripts/prepare-misskey-config.sh
               AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_MISSKEY_OVERLAY="${MISSKEY_OVERLAY}" \
               AP_INTEROP_MISSKEY_USERNAME="${TARGET_USERNAME}" \
