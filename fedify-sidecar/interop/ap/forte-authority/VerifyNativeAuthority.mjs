@@ -3,13 +3,14 @@
 import { createPublicKey, createHash, verify } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
+import { lookup } from 'node:dns/promises';
 import canonicalize from 'canonicalize';
 import { base58btc } from 'multiformats/bases/base58';
 let phase='manifest-input';
 process.on('uncaughtException',(error)=>{
   // Assertions can include raw profile content in Error.message; print only
   // the controlled phase and local fixture source location, never actual/expected.
-  const line=String(error?.stack??'').match(/\.proof-forte-[^\s/:]+\.mjs:(\d+:\d+)/)?.[1]??'unknown';
+  const line=String(error?.stack??'').match(/VerifyNativeAuthority\.mjs:(\d+:\d+)/)?.[1]??'unknown';
   console.error(`native authority failure phase=${phase} class=${error?.name??'Error'} fixtureLine=${line}`);
   process.exit(1);
 });
@@ -59,7 +60,12 @@ function createAuthority(activity,author,context,post,kind) {
   assert.ok([...list(activity.to),...list(activity.cc)].map(ref).includes(PUBLIC),'native public Create');
   singleProof(activity,author.did,context);
 }
+async function exactDns() {
+  const a=await lookup('forte-managed.test',{all:true,family:4});
+  assert.ok(process.env.FORTE_EXPECTED_IP);assert.equal(a.length,1);assert.equal(a[0].address,process.env.FORTE_EXPECTED_IP);
+}
 async function exactFetch(url) {
+  await exactDns();
   assert.ok(url.startsWith(ORIGIN+'/'));const res=await fetch(url,{redirect:'error',cache:'no-store',headers:{Accept:'application/activity+json','Cache-Control':'no-cache'},signal:AbortSignal.timeout(15000)});
   assert.equal(res.url,url);assert.equal(res.status,200);assert.match(res.headers.get('content-type')??'',/application\/(activity\+json|ld\+json)/i);
   const reader=res.body.getReader();let count=0;const chunks=[];try {while(true){const {value,done}=await reader.read();if(done)break;count+=value.length;assert.ok(count<=256*1024);chunks.push(value);}}finally{await reader.cancel().catch(()=>{});}
@@ -76,6 +82,7 @@ if(process.argv[4]==='withdrawn'){
   actorAuthority(old.actor,a.actor,a.did,manifest.context);
   createAuthority(old.reply,a,manifest.context,a.posts.reply,'reply');
   phase='fresh-withdrawn-actor-http';
+  await exactDns();
   const response=await fetch(a.actor,{redirect:'error',cache:'no-store',headers:{Accept:'application/activity+json','Cache-Control':'no-cache'},signal:AbortSignal.timeout(15000)});
   assert.equal(response.url,a.actor);assert.ok([404,410].includes(response.status));await response.body?.cancel();
   phase='unaffected-native-actor';
