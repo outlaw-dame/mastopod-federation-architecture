@@ -49,7 +49,7 @@ if [ -z "${TARGET}" ] || [ -z "${ACTOR_URI}" ]; then
 fi
 
 case "${TARGET}" in
-  mastodon|gotosocial|akkoma|pleroma|pixelfed|bonfire|misskey|catodon|sharkey|iceshrimp|lemmy|piefed|friendica|castopod|inkwell|peertube|writefreely|wafrn) ;;
+  mastodon|gotosocial|akkoma|pleroma|pixelfed|bonfire|misskey|catodon|sharkey|iceshrimp|mitra|lemmy|piefed|friendica|castopod|inkwell|peertube|writefreely|wafrn) ;;
   *) fail "unsupported target '${TARGET}'" ;;
 esac
 case "${EXPECTED_COUNT}:${ATTEMPTS}:${DELAY_SECONDS}" in
@@ -123,6 +123,11 @@ query_count() {
       # Iceshrimp.NET keeps Misskey's tables for follows and users.
       compose exec -T iceshrimp-db /bin/sh -lc \
         "psql -U iceshrimp -d iceshrimp -v ON_ERROR_STOP=1 -tAc \"select count(*) from \\\"following\\\" f join \\\"user\\\" follower on follower.id=f.\\\"followerId\\\" join \\\"user\\\" target on target.id=f.\\\"followeeId\\\" where follower.uri='${actor_sql}' and target.username='${username_sql}' and target.host is null;\""
+      ;;
+    mitra)
+      # The nomadic account's own program knows its followers; Mitra only passes the follow on.
+      AP_INTEROP_ACTOR_URI="${ACTOR_URI}" AP_INTEROP_USERNAME="${LOCAL_USERNAME}" \
+        AP_INTEROP_PASSWORD_FILE="${SCRIPT_DIR}/../runtime/minimitra/password" node "${SCRIPT_DIR}/count-nomadic-followers.mjs"
       ;;
     piefed)
       # PieFed: a community follow is a membership row once it is accepted (pending ones are join requests); instance 1 is the local one.
@@ -294,6 +299,8 @@ while [ "${attempt}" -le "${ATTEMPTS}" ]; do
   fi
   attempt=$((attempt + 1))
 done
+# Says which half is missing: the follow at the nomadic account, or its approval at the Pod.
+if [ "${TARGET}" = mitra ]; then query_count >&2 || true; fi
 
 if [ "${query_failures}" -eq "${ATTEMPTS}" ]; then
   echo "${TARGET} persistence verification failed on every attempt; the remote state is unknown" >&2

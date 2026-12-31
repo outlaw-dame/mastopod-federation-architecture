@@ -104,6 +104,15 @@ jobs:
             # The bootstrap sets the actor's real address (/users/<id>, as Misskey names them).
             actor_uri: https://iceshrimp.test/@interop
             remote_version: Iceshrimp.NET latest (iceshrimp.dev/iceshrimp/iceshrimp.net:latest; version and digest in the evidence)
+          # Mitra with a nomadic account (FEP-ef61): its address holds a did:key, its key stays on the person's own
+          # computer (Minimitra), and Mitra only passes its posts and follows on.
+          - target: mitra
+            target_host: mitra.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.mitra.yml
+            # The registration sets the actor's real address (/.well-known/apgateway/did:key:.../actor).
+            actor_uri: https://mitra.test/@interop
+            remote_version: Mitra 6.2.0 with a nomadic account from Minimitra 0.7.0 (image digest and checksum in the evidence)
           # PieFed: the threadiverse in Python, built from its own source at a pinned commit.
           - target: piefed
             target_host: piefed.test
@@ -156,8 +165,9 @@ jobs:
             remote_version: WAFRN main of 2026-12-26 (codeberg.org/wafrn/wafrn-backend sha256:8223bc91c926d2d8508fc0fec13ca47858e22fed28a00758bff8270ed0f94958)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      # ActivityPods master of 2026-12-28, with activity-pods #807 (quotes both ways, Mastodon's deletes, quote approvals).
-      ACTIVITYPODS_SHA: '7ef57da295aeed7a4ce186f92d8a7a7c1fbb36ad'
+      # ActivityPods of 2026-12-31, the head of activity-pods #890: with #884 and #886 (Mitra and other strict servers can
+      # read a Pod's actor), #889 (sign-up without w3id.org) and #890 (new threads reach Akkoma).
+      ACTIVITYPODS_SHA: 'ebd16a024c8e1cfe80500f62d8dcc99b2f6f463f'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
@@ -175,6 +185,7 @@ jobs:
       WAFRN_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
       LEMMY_OVERLAY: fedify-sidecar/interop/ap/docker-compose.lemmy.yml
       ICESHRIMP_OVERLAY: fedify-sidecar/interop/ap/docker-compose.iceshrimp.yml
+      MITRA_OVERLAY: fedify-sidecar/interop/ap/docker-compose.mitra.yml
       PIEFED_OVERLAY: fedify-sidecar/interop/ap/docker-compose.piefed.yml
       PIEFED_SOURCE_COMMIT: 786a342f6a76ef3d1c4a32b64d6f3911ea9bc6f7
       PIEFED_IMAGE: ap-piefed:786a342f6a76ef3d1c4a32b64d6f3911ea9bc6f7
@@ -461,6 +472,11 @@ jobs:
               # Pinned by tag: record the exact image and version it ran.
               docker image inspect --format '{{json .RepoDigests}}' iceshrimp.dev/iceshrimp/iceshrimp.net:latest | tee "${EVIDENCE_DIR}/image-digest.json"
               ;;
+            mitra)
+              AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_MITRA_OVERLAY="${MITRA_OVERLAY}" \
+                fedify-sidecar/interop/ap/scripts/bootstrap-mitra.sh
+              docker image inspect --format '{{json .RepoDigests}}' codeberg.org/silverpill/mitra:6.2.0 | tee "${EVIDENCE_DIR}/image-digest.json"
+              ;;
             piefed)
               AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_PIEFED_OVERLAY="${PIEFED_OVERLAY}" \
               AP_INTEROP_PIEFED_COMMUNITY="${TARGET_USERNAME}" \
@@ -517,6 +533,14 @@ jobs:
           AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_REAL_OVERLAY="${REAL_OVERLAY}" \
             fedify-sidecar/interop/ap/scripts/configure-proof-router-hosts.sh "${TARGET_HOST}" "${ACTIVITYPODS_HOST}" \
             | tee "${EVIDENCE_DIR}/proof-router-hosts.json"
+          if [[ "${TARGET}" == mitra ]]; then
+            # The nomadic account registers over TLS, so only once the router is up.
+            AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_MITRA_OVERLAY="${MITRA_OVERLAY}" \
+            AP_INTEROP_MITRA_USERNAME="${TARGET_USERNAME}" \
+              fedify-sidecar/interop/ap/scripts/register-nomadic-account.sh
+            . fedify-sidecar/interop/ap/runtime/mitra-actor.env
+            echo "TARGET_ACTOR_URI=${TARGET_ACTOR_URI}" >> "${GITHUB_ENV}"
+          fi
           readiness_uri="${TARGET_ACTOR_URI}"
           readiness_accept='application/activity+json'
           if [[ "${TARGET}" == gotosocial || "${TARGET}" =~ ^(misskey|catodon|sharkey|iceshrimp)$ || "${TARGET}" == bonfire ]]; then
@@ -904,6 +928,12 @@ jobs:
             misskey|catodon|sharkey) docker compose -f "${COMPOSE_FILE}" -f "${MISSKEY_OVERLAY}" logs --no-color misskey-app misskey-db 2>/dev/null || true ;;
             lemmy) docker compose -f "${COMPOSE_FILE}" -f "${LEMMY_OVERLAY}" logs --no-color lemmy-app 2>/dev/null || true ;;
             iceshrimp) docker compose -f "${COMPOSE_FILE}" -f "${ICESHRIMP_OVERLAY}" logs --no-color iceshrimp-app 2>/dev/null | grep -v 'Migrations >' || true ;;
+            mitra)
+              docker compose -f "${COMPOSE_FILE}" -f "${MITRA_OVERLAY}" logs --no-color mitra-app 2>/dev/null || true
+              echo "::group::the nomadic account's own program"
+              cat fedify-sidecar/interop/ap/runtime/minimitra/server.log 2>/dev/null || true
+              echo "::endgroup::"
+              ;;
             piefed) docker compose -f "${COMPOSE_FILE}" -f "${PIEFED_OVERLAY}" logs --no-color piefed-app piefed-celery 2>/dev/null | grep -v 'PLUGIN DEBUG\|in hooks:' || true ;;
             friendica)
               docker compose -f "${COMPOSE_FILE}" -f "${FRIENDICA_OVERLAY}" logs --no-color friendica-app friendica-worker 2>/dev/null || true
@@ -955,6 +985,10 @@ jobs:
           done
           docker rm -f "ap-real-redpanda-${TARGET}" >/dev/null 2>&1 || true
           docker compose -f "${COMPOSE_FILE}" -f "${REAL_OVERLAY}" --profile real-activitypods down -v || true
+          if [[ "${TARGET}" == mitra ]]; then
+            kill "$(cat fedify-sidecar/interop/ap/runtime/minimitra/server.pid)" 2>/dev/null || true
+            docker compose -f "${COMPOSE_FILE}" -f "${MITRA_OVERLAY}" down -v || true
+          fi
           if [[ "${TARGET}" == pixelfed ]]; then
             docker compose -f "${COMPOSE_FILE}" -f "${PIXELFED_OVERLAY}" down -v || true
           fi
