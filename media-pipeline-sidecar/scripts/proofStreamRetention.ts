@@ -6,6 +6,8 @@
  */
 import { config } from '../src/config/config';
 import { scheduleRetry } from '../src/queue/retryScheduler';
+import { fetchMediaResponseOnce } from '../src/utils/remoteFetchRetry';
+import { RemoteMediaCache, remoteSourceId, type RemoteCacheStore } from '../src/remote/remoteMediaCache';
 import { initRedis, redis } from '../src/queue/redisClient';
 import {
   ackAndDelete,
@@ -25,6 +27,11 @@ const group = 'media';
 const owned = `${stream}:owned`;
 const scheduled = `${owned}:retry`;
 const dlq = `${owned}:dlq`;
+const origin = `${stream}:origin-delay`;
+const originRetry = `${origin}:retry`;
+const cachePrefix = `${stream}:cache`;
+const cacheSource = 'https://fixture.invalid/test-media';
+const cacheClaim = `${cachePrefix}:fetching:${remoteSourceId(cacheSource)}`;
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`PROOF FAILED: ${message}`);
@@ -130,9 +137,48 @@ try {
 
   console.log(JSON.stringify({ ownerFencing: true, duplicateParking: 0, duplicateDlq: 0, retainedAtCapacity: true,
     retryPayloadExact: true, secondGroupDenied: true, remainingPending: 0 }));
+
+  await ensureSingleWorkGroup(origin, group);
+  const originSource = await appendWithAdmission(origin, { n: 'throttled' }, 3);
+  await redis.xReadGroup(group, 'origin-worker', [{ key: origin, id: '>' }], { COUNT: 1 });
+  let calls = 0;
+  const observedAt = Date.now();
+  let originError: unknown;
+  try {
+    await fetchMediaResponseOnce(async () => {
+      calls++;
+      return { status: 429, headers: { get: () => '120' } };
+    }, () => observedAt);
+  } catch (err) { originError = err; }
+  assert(calls === 1 && originError, 'nested HTTP retries were attempted');
+  const retry = await scheduleRetry(origin, group, 'origin-worker', originSource, { n: 'throttled' }, originError);
+  assert(retry && retry.attempt === 1 && retry.dueAtMs >= observedAt + 120000 && retry.dueAtMs <= observedAt + 133000,
+    'origin floor not preserved by actual scheduler');
+  assert(await promoteDueRetries(originRetry, origin, 3, 3, retry.dueAtMs - 1) === 0, 'origin retry ran early');
+  assert(await promoteDueRetries(originRetry, origin, 3, 3, retry.dueAtMs) === 1, 'origin retry failed at due time');
+  const originRead = await redis.xReadGroup(group, 'origin-worker', [{ key: origin, id: '>' }], { COUNT: 1 });
+  const nextOrigin = originRead?.[0]?.messages[0];
+  assert(nextOrigin && nextOrigin.message._retryAttempt === '1', 'durable attempt changed');
+  assert(await scheduleRetry(origin, group, 'origin-worker', nextOrigin.id,
+    { ...nextOrigin.message, _retryAttempt: String(config.workerMaxScheduledRetries) }, originError) === null,
+    'exhausted source resurrected scheduled work');
+  assert(await redis.zCard(originRetry) === 0 && await redis.xLen(origin) === 1, 'exhausted source was silently removed');
+  assert(await ackOwnedAndDelete(origin, group, 'origin-worker', [nextOrigin.id]) === 1, 'proof cleanup failed');
+
+  const remote = new RemoteMediaCache(redis as unknown as RemoteCacheStore, { retentionDays: 45, keyPrefix: cachePrefix });
+  assert(await remote.claimFetch(cacheSource, 20), 'initial source claim failed');
+  await remote.deferFetch(cacheSource, 1800);
+  const ttl = await redis.ttl(cacheClaim);
+  assert(ttl >= 1798 && ttl <= 1800, 'source claim not held through origin cooldown');
+  await remote.deferFetch(cacheSource, 60);
+  assert(await redis.ttl(cacheClaim) >= 1796 && !await remote.claimFetch(cacheSource), 'shorter cooldown overwrote existing claim');
+  console.log(JSON.stringify({ originHttpAttempts: calls, durableAttempt: retry.attempt, originFloorMs: 120000,
+    scheduledDelayMs: retry.dueAtMs - observedAt, noEarlyPromotion: true, exhaustedRetryNotResurrected: true,
+    sourceClaimTtlSeconds: ttl, shorterCooldownDidNotOverride: true }));
+
 } finally {
   if (redis.isOpen) {
-    await redis.del([stream, retrySet, owned, scheduled, dlq]).catch(() => undefined);
+    await redis.del([stream, retrySet, owned, scheduled, dlq, origin, originRetry, cacheClaim]).catch(() => undefined);
     await redis.quit().catch(() => undefined);
   }
 }

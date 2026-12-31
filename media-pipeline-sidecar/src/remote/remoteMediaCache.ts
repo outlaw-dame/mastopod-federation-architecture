@@ -43,7 +43,7 @@ export interface RemoteCacheStore {
   sCard(key: string): Promise<number>;
   sMembers(key: string): Promise<string[]>;
   incr(key: string): Promise<number>;
-  expire(key: string, seconds: number): Promise<boolean | number>;
+  expire(key: string, seconds: number, mode?: 'GT'): Promise<boolean | number>;
   hSetNX(key: string, field: string, value: string): Promise<boolean | number>;
   hGet(key: string, field: string): Promise<string | null | undefined>;
   hDel(key: string, field: string): Promise<number>;
@@ -233,6 +233,17 @@ export class RemoteMediaCache {
   async claimFetch(sourceUrl: string, ttlSeconds = 600): Promise<boolean> {
     const result = await this.store.set(this.key('fetching', remoteSourceId(sourceUrl)), '1', { NX: true, EX: ttlSeconds });
     return result === 'OK';
+  }
+
+  /** Keep a remote-source fetch claim through a durable retry cooldown.
+   * Existing claims may only be lengthened (Redis/Valkey EXPIRE GT); a
+   * concurrently acquired claim is never overwritten. */
+  async deferFetch(sourceUrl: string, ttlSeconds: number): Promise<void> {
+    const key = this.key('fetching', remoteSourceId(sourceUrl));
+    const seconds = Math.max(60, Math.ceil(ttlSeconds));
+    if (!await this.store.expire(key, seconds, 'GT')) {
+      await this.store.set(key, '1', { NX: true, EX: seconds });
+    }
   }
 
   /**
