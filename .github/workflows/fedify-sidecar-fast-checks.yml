@@ -106,6 +106,15 @@ jobs:
           REDIS_URL: redis://127.0.0.1:6379
         run: npm exec -- tsx scripts/proof-outbox-intent-delay-scheduler.ts
 
+      - name: Prove delayed zero-target worker consumes and acknowledges on real Valkey
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: development
+          APDM_COMPLETION_MARKER_V2_CUTOVER: fresh
+          REDIS_URL: redis://127.0.0.1:6379/15
+          DELAYED_ZERO_TARGET_DISPOSABLE: confirmed
+        run: node --import tsx scripts/proof-delayed-zero-target-worker.ts
+
       - name: Prove delete-on-ack queue retention on real Valkey
         working-directory: fedify-sidecar
         env:
