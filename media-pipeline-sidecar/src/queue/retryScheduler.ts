@@ -2,8 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { config } from '../config/config';
 import { errorCode, errorMessage } from '../utils/errorHandling';
 import { calculateExponentialBackoffDelayMs } from '../utils/retry';
-import { promoteDueRetries } from './streamRetention';
-import { redis } from './redisClient';
+import { parkOwnedRetry, promoteDueRetries } from './streamRetention';
 
 const RETRY_ATTEMPT_FIELD = '_retryAttempt';
 const RETRY_AT_FIELD = '_retryAt';
@@ -28,9 +27,13 @@ export function canScheduleRetry(message: Record<string, string>): boolean {
 
 export async function scheduleRetry(
   stream: string,
+  group: string,
+  consumer: string,
+  sourceId: string,
   message: Record<string, string>,
   error: unknown
-): Promise<{ attempt: number; dueAtMs: number }> {
+): Promise<{ attempt: number; dueAtMs: number } | null> {
+  if (!canScheduleRetry(message)) return null;
   const nextAttempt = retryAttemptForMessage(message) + 1;
   const delayMs = calculateExponentialBackoffDelayMs(
     nextAttempt - 1,
@@ -47,13 +50,9 @@ export async function scheduleRetry(
     [RETRY_LAST_ERROR_MESSAGE_FIELD]: truncateRetryErrorMessage(errorMessage(error))
   };
 
-  await redis.zAdd(retrySetKey(stream), [{
-    score: dueAtMs,
-    value: JSON.stringify({
-      id: randomUUID(),
-      message: scheduledMessage
-    } satisfies ScheduledRetryMember)
-  }]);
+  const parked = await parkOwnedRetry(stream, group, consumer, sourceId, retrySetKey(stream), dueAtMs,
+    JSON.stringify({ id: randomUUID(), message: scheduledMessage } satisfies ScheduledRetryMember));
+  if (!parked) return null;
 
   return {
     attempt: nextAttempt,
