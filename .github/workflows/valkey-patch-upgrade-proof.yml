@@ -16,12 +16,12 @@ jobs:
         run: |
           set -euo pipefail
           volume=valkey-patch-proof-data
-          old=valkey/valkey:9.1.4-alpine
-          candidate=valkey/valkey:9.1.5-alpine
+          old=valkey/valkey:9.1.4-alpine@sha256:56729e68bdda139cbd3f6a2538683dc3523325fc5711ea1a379938f1b37893f0
+          candidate=valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc
           trap 'docker rm -f valkey-patch-proof >/dev/null 2>&1 || true; docker volume rm "$volume" >/dev/null 2>&1 || true' EXIT
           docker pull "$old"
           docker pull "$candidate"
-          docker image inspect --format '{{json .RepoDigests}}' "$old" "$candidate"
+          docker image inspect --format '{{json .RepoDigests}} {{.Id}} {{.Architecture}}' "$old" "$candidate"
           docker volume create "$volume"
           start() {
             docker run -d --name valkey-patch-proof --network none -v "$volume:/data" "$1" valkey-server --dir /data --appendonly yes --appendfsync everysec --maxmemory 64mb --maxmemory-policy noeviction
