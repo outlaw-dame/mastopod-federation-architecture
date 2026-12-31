@@ -98,7 +98,8 @@ describe("ActivityPub RedPanda stream origin authority", () => {
 
     await worker.runEnvelope("message-1", makeEnvelope(activity, actorUri));
 
-    expect(queue.getCachedActorDoc).toHaveBeenCalledWith(actorUri);\n    expect(redpanda.publishToStream1).not.toHaveBeenCalled();
+    expect(queue.getCachedActorDoc).toHaveBeenCalledWith(actorUri);
+    expect(redpanda.publishToStream1).not.toHaveBeenCalled();
     expect(redpanda.publishToStream2).toHaveBeenCalledTimes(1);
     expect(redpanda.publishToStream2).toHaveBeenCalledWith(
       expect.objectContaining({
