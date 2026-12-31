@@ -8,11 +8,12 @@ import { validateMediaPayload } from '../ingest/mimeValidation';
 import { logger } from '../logger';
 import { enqueue } from '../queue/producer';
 import { runSecureWorker } from '../queue/secureWorker';
+import { canScheduleRetry } from '../queue/retryScheduler';
 import { assertSafeRemoteUrl, createRemoteFetchDispatcher } from '../security/ssrfGuard';
 import { deleteFromFilebase, uploadTransientToFilebase } from '../storage/filebaseClient';
-import { NonRetryableMediaPipelineError, RetryableMediaPipelineError, isLikelyTransientError } from '../utils/errorHandling';
+import { MediaPipelineError, NonRetryableMediaPipelineError, isLikelyTransientError } from '../utils/errorHandling';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
-import { retryAsync } from '../utils/retry';
+import { fetchMediaResponseOnce } from '../utils/remoteFetchRetry';
 import { normalizeVisibility, privateStoreEnabled } from '../storage/mediaObjectLayout';
 import { isRemoteOwner, remoteMediaCache } from '../remote/remoteMediaProxy';
 import { mediaFederationBlocks } from '../remote/federationBlocks';
@@ -68,28 +69,10 @@ runSecureWorker({
         const safeUrl = await assertSafeRemoteUrl(message.sourceUrl);
         await refuseBlockedMediaHost(safeUrl);
         const urlSignals = await runSafetyAdapters(safetyAdapters, { visibility: message.visibility === 'public' ? 'public' : 'private', url: safeUrl.toString() });
-        const res = await retryAsync(async () => {
-          const response = await fetchWithValidatedRedirects(safeUrl, {
-            timeoutMs: config.requestTimeoutMs,
-            maxRedirects: 4
-          });
-
-          if (response.status >= 500 || response.status === 429) {
-            await response.body?.cancel().catch(() => undefined);
-            throw new RetryableMediaPipelineError({
-              code: 'FETCH_TRANSIENT_FAILURE',
-              message: `Transient fetch failure: ${response.status}`,
-              statusCode: response.status
-            });
-          }
-
-          return response;
-        }, {
-          retries: 3,
-          baseDelayMs: 400,
-          maxDelayMs: 4000,
-          shouldRetry: isLikelyTransientError
-        });
+        const res = await fetchMediaResponseOnce(() => fetchWithValidatedRedirects(safeUrl, {
+          timeoutMs: config.requestTimeoutMs,
+          maxRedirects: 4
+        }));
 
         if (!res.ok) {
           await res.body?.cancel().catch(() => undefined);
@@ -199,10 +182,20 @@ runSecureWorker({
         await deleteTransientObject(transientObjectKey, message.traceId);
       }
       // A remote source that failed for good is not fetched again on every view.
-      if (isRemoteOwner(message.ownerId) && message.sourceUrl && !isLikelyTransientError(error)) {
-        await (await remoteMediaCache())
-          .markFailed(message.sourceUrl, config.remoteMediaFailureTtlSeconds)
-          .catch(() => undefined);
+      if (isRemoteOwner(message.ownerId) && message.sourceUrl) {
+        const originWaitSeconds = error instanceof MediaPipelineError && error.retryNotBeforeMs !== undefined
+          ? Math.ceil(Math.max(0, error.retryNotBeforeMs - Date.now()) / 1000) : 0;
+        if (!isLikelyTransientError(error) || !canScheduleRetry(message)) {
+          await remoteMediaCache()
+            .then(cache => cache.markFailed(message.sourceUrl!, Math.max(config.remoteMediaFailureTtlSeconds, originWaitSeconds)))
+            .catch(() => undefined);
+        } else if (originWaitSeconds > 0) {
+          // Keep the existing source claim through the accepted origin floor,
+          // scheduler jitter (<=60s) and ordinary ten-minute fetch lease. The
+          // durable retry does not consult this claim; it is for new view dedupe.
+          await remoteMediaCache().then(cache => cache.deferFetch(message.sourceUrl!, originWaitSeconds + 660))
+            .catch(() => undefined);
+        }
       }
       throw error;
     } finally {
