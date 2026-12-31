@@ -225,10 +225,11 @@ export class OldPostsPublisher {
     const failures: unknown[] = [];
     let next = 0;
     let through = 0;
-    let halted = false;
+    const halt = new Error("Another instance goes on, or this one stops");
 
     const one = async (op: AtCommitV1["ops"][number], earlier: Array<Promise<void> | undefined>): Promise<void> => {
       await Promise.all(earlier);
+      if (this.stopped || !(await this.holdLock(false))) throw halt;
       const uri = op.uri ?? "";
       const started = this.now();
       if (!writtenAfter(op.rkey, op.record as Record<string, unknown>, state.movedAt)) {
@@ -244,20 +245,19 @@ export class OldPostsPublisher {
       if (added) await pause(this.deps.pauseMs ?? Math.max(MIN_PAUSE_MS, (this.now() - started) / 2));
     };
     const lane = async (): Promise<void> => {
-      while (next < ops.length && failures.length === 0 && !halted) {
+      while (next < ops.length && failures.length === 0) {
         const op = ops[next++]!;
-        if (this.stopped || !(await this.holdLock(false))) {
-          halted = true;
-          return;
-        }
         const work = one(op, namedBy(op.record).map((uri) => begun.get(uri)));
+        // Known before anything is waited for, so that a post that names this one finds it.
         begun.set(op.uri ?? "", work);
         await work.catch((error: unknown) => failures.push(error));
       }
     };
+    // No failure ends this early: the account is let go only when nothing of it is on its way any more.
     await Promise.all(Array.from({ length: AT_ONCE }, lane));
-    if (failures.length > 0) throw failures[0];
-    return !halted;
+    const failure = failures.find((error) => error !== halt);
+    if (failure) throw failure;
+    return failures.length === 0;
   }
 
   private async withProfile(

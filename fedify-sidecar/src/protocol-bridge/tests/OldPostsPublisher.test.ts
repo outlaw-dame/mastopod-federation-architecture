@@ -263,6 +263,29 @@ describe("the posts an account that moves here brings along", () => {
     expect(await t.waiting()).toEqual([]);
   });
 
+  it("lets the account go only when no post is on its way any more", async () => {
+    t = setup(Array.from({ length: 6 }, (_, n) => post(day(n), `post ${n}`)));
+    const publisher = await t.moveIn();
+    const answer = t.deliver.getMockImplementation()!;
+    const lock = "protocol-bridge:old-posts:lock";
+    const heldAtTheEnd: boolean[] = [];
+    t.deliver.mockImplementation(async (event) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      heldAtTheEnd.push(t.redis.values.has(lock));
+      return answer(event);
+    });
+    const get = t.redis.get;
+    let looks = 0;
+    t.redis.get = async (key: string) => {
+      if (key === lock && (looks += 1) === 3) throw new Error("Redis went away");
+      return get(key);
+    };
+    await publisher.run();
+    expect(heldAtTheEnd).toEqual([true, true]);
+    expect(t.redis.values.has(lock)).toBe(false);
+    expect(await t.waiting()).toEqual([DID]);
+  });
+
   it("gives another account its turn after a page", async () => {
     t = setup(Array.from({ length: 60 }, (_, n) => post(day(n), `post ${n}`)));
     const publisher = await t.moveIn();
