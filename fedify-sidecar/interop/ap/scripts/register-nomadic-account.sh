@@ -14,6 +14,9 @@ URL=https://codeberg.org/silverpill/-/packages/generic/minimitra/v0.7.0/files/20
 SHA256=536f45e51a004c3feb2d58dc41e5cc32049434650b9a5ef4017625040f02e48a
 
 printf '%s' "${USERNAME}" | LC_ALL=C grep -Eq '^[a-z0-9_]{1,20}$' || { echo "Invalid username" >&2; exit 2; }
+# This script changes folder, and the workflow gives paths from the repository's.
+COMPOSE_FILE=$(realpath "${COMPOSE_FILE}")
+OVERLAY=$(realpath "${OVERLAY}")
 compose() { docker compose -f "${COMPOSE_FILE}" -f "${OVERLAY}" "$@"; }
 
 rm -rf "${RUNTIME_DIR}"
