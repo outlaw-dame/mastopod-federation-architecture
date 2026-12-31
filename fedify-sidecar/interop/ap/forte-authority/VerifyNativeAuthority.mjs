@@ -1,0 +1,89 @@
+// Inactive, independent test oracle only. Uses the incumbent sidecar's pinned
+// canonicalize + multiformats dependency, not its admission or proof methods.
+import { createPublicKey, createHash, verify } from 'node:crypto';
+import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
+import canonicalize from 'canonicalize';
+import { base58btc } from 'multiformats/bases/base58';
+const ORIGIN = 'https://forte-managed.test';
+const AS = 'https://www.w3.org/ns/activitystreams';
+const PUBLIC = `${AS}#Public`;
+const same = (a,b) => canonicalize(a) === canonicalize(b);
+const list = x => Array.isArray(x) ? x : x == null ? [] : [x];
+const digest = x => createHash('sha256').update(canonicalize(x)).digest();
+const ref = x => typeof x==='string'?x:x?.id;
+function publicKey(did) {
+  assert.match(did,/^did:key:z[1-9A-HJ-NP-Za-km-z]+$/);
+  const value=did.slice(8), bytes=Buffer.from(base58btc.decode(value));
+  assert.equal(base58btc.encode(bytes),value);
+  assert.equal(bytes.length,34); assert.deepEqual([...bytes.subarray(0,2)],[0xed,0x01]);
+  return createPublicKey({key:Buffer.concat([Buffer.from('302a300506032b6570032100','hex'),bytes.subarray(2)]),format:'der',type:'spki'});
+}
+function singleProof(doc,did,context) {
+  const proofs=list(doc.proof); assert.equal(proofs.length,1);
+  const p=proofs[0]; assert.equal(p.type,'DataIntegrityProof'); assert.equal(p.cryptosuite,'eddsa-jcs-2022');
+  assert.equal(p.proofPurpose,'assertionMethod'); assert.equal(p.verificationMethod,did);
+  assert.ok(Number.isFinite(Date.parse(p.created))); assert.ok(Date.parse(p.created)<=Date.now()+5*60_000);
+  // The c390 embedded raw statement has no @context; actor/activity do. No mutation.
+  if(context===undefined){assert.equal(doc['@context'],undefined);assert.equal(p['@context'],undefined);}
+  else {assert.ok(same(doc['@context'],context));assert.ok(same(p['@context'],context));}
+  assert.equal(doc.signature,undefined); const {proof,...unsecured}=doc;
+  const {proofValue,...options}=p; const sig=base58btc.decode(proofValue);
+  assert.equal(sig.length,64);assert.equal(base58btc.encode(sig),proofValue);
+  assert.ok(verify(null,Buffer.concat([digest(options),digest(unsecured)]),publicKey(did),sig),'raw native proof invalid');
+}
+function actorAuthority(actor, expectedActor, did, context) {
+  assert.equal(expectedActor,`${ORIGIN}/.well-known/apgateway/${did}/actor`);
+  assert.equal(actor.id,expectedActor); assert.equal(actor.type,'Person'); publicKey(did);
+  singleProof(actor,did,context);
+  const matches=list(actor.assertionMethod).filter(x=>x?.id===`${expectedActor}#ed25519multikey` || x?.publicKeyMultibase===did.slice(8));
+  assert.equal(matches.length,1,'unique current exact Ed25519 assertion');
+  const [key]=matches; assert.deepEqual([key.id,key.type,key.controller,key.publicKeyMultibase], [`${expectedActor}#ed25519multikey`,'Multikey',expectedActor,did.slice(8)]);
+  assert.equal(key.revoked,undefined);assert.equal(key.expires,undefined);
+  const statements=list(actor.attachment).filter(x=>x?.type==='VerifiableIdentityStatement'); assert.equal(statements.length,1);
+  const [statement]=statements; assert.equal(statement.subject,did);assert.equal(statement.alsoKnownAs,expectedActor);
+  singleProof(statement,did,undefined);
+}
+function createAuthority(activity,author,context,post,kind) {
+  assert.equal(activity.id,post.id);assert.equal(activity.type,'Create');assert.equal(ref(activity.actor),author.actor);
+  const note=activity.object;assert.equal(note?.type,'Note');assert.equal(note.id,post.note);assert.equal(ref(note.attributedTo),author.actor);
+  if(kind==='reply')assert.equal(ref(note.inReplyTo),post.root);
+  assert.ok([...list(activity.to),...list(activity.cc)].map(ref).includes(PUBLIC),'native public Create');
+  singleProof(activity,author.did,context);
+}
+async function exactFetch(url) {
+  assert.ok(url.startsWith(ORIGIN+'/'));const res=await fetch(url,{redirect:'error',cache:'no-store',headers:{Accept:'application/activity+json','Cache-Control':'no-cache'},signal:AbortSignal.timeout(15000)});
+  assert.equal(res.url,url);assert.equal(res.status,200);assert.match(res.headers.get('content-type')??'',/application\/(activity\+json|ld\+json)/i);
+  const reader=res.body.getReader();let count=0;const chunks=[];try {while(true){const {value,done}=await reader.read();if(done)break;count+=value.length;assert.ok(count<=256*1024);chunks.push(value);}}finally{await reader.cancel().catch(()=>{});}
+  return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));
+}
+const manifest=JSON.parse(await readFile(process.argv[2],'utf8'));assert.equal(manifest.origin,ORIGIN);assert.equal(manifest.actors.length,2);
+assert.ok(manifest.context.includes(AS));assert.ok(manifest.context.includes('https://w3id.org/fep/c390'));
+const evidence=process.argv[3];assert.ok(evidence);
+if(process.argv[4]==='withdrawn'){
+  const [a,b]=manifest.actors;
+  const old=JSON.parse(await readFile(evidence,'utf8'));
+  // Immutable prior signatures remain valid, but current fresh HTTPS actor is authoritative.
+  actorAuthority(old.actor,a.actor,a.did,manifest.context);
+  createAuthority(old.reply,a,manifest.context,a.posts.reply,'reply');
+  const response=await fetch(a.actor,{redirect:'error',cache:'no-store',headers:{Accept:'application/activity+json','Cache-Control':'no-cache'},signal:AbortSignal.timeout(15000)});
+  assert.equal(response.url,a.actor);assert.ok([404,410].includes(response.status));await response.body?.cancel();
+  actorAuthority(await exactFetch(b.actor),b.actor,b.did,manifest.context);
+  createAuthority(await exactFetch(b.posts.reply.id),b,manifest.context,b.posts.reply,'reply');
+  console.log('native actor withdrawn: prior signed actor and reply still cryptographically valid offline, actual fresh actor 404/410; unaffected independent actor and reply still verify after restart');
+  process.exit(0);
+}
+const actual=[];
+for(const author of manifest.actors){const actor=await exactFetch(author.actor);actorAuthority(actor,author.actor,author.did,manifest.context);const posts={};for(const kind of ['root','reply']){posts[kind]=await exactFetch(author.posts[kind].id);createAuthority(posts[kind],author,manifest.context,author.posts[kind],kind);}actual.push({author,actor,posts});}
+const [a,b]=actual;assert.notEqual(a.author.did,b.author.did);
+// Genuine native signatures deliberately sign incorrect current authority.
+// Verify JCS first: denial must not be merely a broken signature.
+for(const {author} of actual){for(const [name,profile] of Object.entries(author.negativeProfiles)){singleProof(profile,author.did,manifest.context);assert.throws(()=>actorAuthority(profile,author.actor,author.did,manifest.context),name);}}
+assert.throws(()=>actorAuthority(b.actor,a.author.actor,a.author.did,manifest.context));
+assert.throws(()=>createAuthority(a.posts.reply,b.author,manifest.context,a.author.posts.reply,'reply'));
+for(const modify of [x=>{x.assertionMethod=x.assertionMethod.filter(k=>k.publicKeyMultibase!==a.author.did.slice(8));},x=>{x.assertionMethod.push(x.assertionMethod.find(k=>k.publicKeyMultibase===a.author.did.slice(8)));},x=>{x.attachment.find(k=>k.type==='VerifiableIdentityStatement').alsoKnownAs=b.author.actor;},x=>{x.attachment.find(k=>k.type==='VerifiableIdentityStatement').subject=b.author.did;},x=>{x.id=b.author.actor;}]){const changed=structuredClone(a.actor);modify(changed);assert.throws(()=>actorAuthority(changed,a.author.actor,a.author.did,manifest.context));}
+for(const modify of [x=>{x.object.content='tampered'},x=>{x.actor=b.author.actor},x=>{x.object.inReplyTo=b.author.posts.root.note},x=>{x.proof.verificationMethod=b.author.did}]){const changed=structuredClone(a.posts.reply);modify(changed);assert.throws(()=>createAuthority(changed,a.author,manifest.context,a.author.posts.reply,'reply'));}
+// Re-fetch the actual actor rather than accepting the one previously read.
+actorAuthority(await exactFetch(a.author.actor),a.author.actor,a.author.did,manifest.context);
+await writeFile(evidence,JSON.stringify({actor:a.actor,reply:a.posts.reply}),{mode:0o600});
+console.log('qualified native HTTP actor/profile statements and stored root/reply Create raw signatures: two independent native keys; cross-author, missing/duplicate assertion, altered c390, wrong actor/parent/content/key denied');

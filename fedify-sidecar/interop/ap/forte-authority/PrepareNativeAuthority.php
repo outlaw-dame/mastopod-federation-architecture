@@ -1,0 +1,112 @@
+<?php
+// Source-pinned disposable Forte proof. Run from a freshly installed, isolated
+// official Forte webroot using the native CLI startup and native account API.
+// Output contains only public actor/activity IDs and hashes, never credentials.
+if (PHP_SAPI !== 'cli' || getenv('FORTE_MANAGED_FIXTURE') !== 'disposable-confirmed') {
+    exit(2);
+}
+if (!is_file('boot.php') || !is_file('.htconfig.php')) exit(2);
+require_once('include/cli_startup.php');
+use Code\Lib\Account;
+use Code\Lib\Activity;
+use Code\Lib\Channel;
+use Code\Lib\Config;
+use Code\Lib\JcsEddsa2022;
+cli_startup();
+function check_fixture($value, string $label): void {
+    if (!$value) throw new RuntimeException($label);
+}
+check_fixture(z_root() === 'https://forte-managed.test', 'unexpected fixture origin');
+check_fixture((int)Config::Get('system', 'directory_mode') === DIRECTORY_MODE_STANDALONE, 'isolated directory required');
+check_fixture(!Config::Get('system','object_sign_mldsa'), 'single suite fixture only');
+check_fixture(!Config::Get('system','accept_unsigned_relay'), 'unsigned relay forbidden');
+Channel::create_system();
+check_fixture(Channel::get_system(), 'native system channel creation');
+check_fixture((int)Config::Get('system','db_version') === DB_UPDATE_VERSION, 'native schema revision');
+if (($argv[1] ?? '') === 'withdraw') {
+    check_fixture(Account::account_total() === 2, 'refuse nonfixture account store');
+    $a = Channel::from_username('fixturealpha');
+    $b = Channel::from_username('fixturebeta');
+    check_fixture($a && $b && $a['channel_account_id'] !== $b['channel_account_id'], 'two exact separate fixture channels');
+    check_fixture(Channel::getDid($a) === ($argv[2] ?? '') && Channel::getDid($b) === ($argv[3] ?? ''), 'exact fixture actor authority');
+    Channel::channel_remove((int)$a['channel_id'], true, false);
+    check_fixture(!Channel::from_username('fixturealpha') && Channel::from_username('fixturebeta'), 'native withdrawn channel readback');
+    echo "withdrawal committed in isolated native fixture\n";
+    exit(0);
+}
+check_fixture(Account::account_total() === 0, 'refuse nonempty account store');
+$public = [];
+foreach (['fixturealpha', 'fixturebeta'] as $nick) {
+    $credential = bin2hex(random_bytes(24));
+    $result = Account::create(['email'=>$nick.'@forte-managed.test', 'password'=>$credential, 'password2'=>$credential]);
+    unset($credential);
+    check_fixture($result['success'] ?? false, 'native account creation');
+    $accountId = (int)$result['account']['account_id'];
+    unset($result);
+    $result = Channel::create(['account_id'=>$accountId, 'nickname'=>$nick, 'name'=>'Managed Fixture '.$nick,
+        'permissions_role'=>'social', 'publish'=>0]);
+    check_fixture($result['success'] ?? false, 'native channel creation');
+    $channel = Channel::from_id((int)$result['channel']['channel_id']);
+    unset($result);
+    check_fixture($channel && (int)$channel['channel_account_id'] === $accountId, 'native channel readback');
+    $profiles = q('SELECT id FROM profile WHERE uid=%d AND is_default=1', (int)$channel['channel_id']);
+    check_fixture(is_array($profiles) && count($profiles) === 1, 'native default profile persisted');
+    $actor = Channel::getDidResolver($channel, true);
+    $did = Channel::getDid($channel);
+    check_fixture($actor === 'https://forte-managed.test/.well-known/apgateway/'.$did.'/actor', 'native actor gateway identity');
+    $root = null;
+    $posts = [];
+    foreach (['root','reply'] as $kind) {
+        $uuid = new_uuid();
+        $mid = Channel::getDidResolver($channel).'/item/'.$uuid;
+        $item = ['uuid'=>$uuid, 'mid'=>$mid, 'parent_mid'=>$root ?? $mid, 'thr_parent'=>$root ?? $mid,
+            'body'=>'Disposable managed authority '.$kind.' '.$nick, 'verb'=>ACTIVITY_POST,
+            'obj_type'=>ACTIVITY_OBJ_NOTE, 'item_private'=>0, 'allow_cid'=>'', 'allow_gid'=>'',
+            'deny_cid'=>'', 'deny_gid'=>'', 'item_wall'=>0, 'target'=>null];
+        $created = post_activity_item($item, false, $channel, $channel, false);
+        check_fixture($created['success'] ?? false, 'native post creation');
+        $rows = q('SELECT mid,parent_mid,thr_parent,author_xchan,owner_xchan,item_private,item_deleted FROM item WHERE uid=%d AND mid=\'%s\'',
+            (int)$channel['channel_id'], dbesc($mid));
+        check_fixture(is_array($rows) && count($rows) === 1, 'native item exact readback');
+        $row = $rows[0];
+        check_fixture($row['mid'] === $mid && $row['parent_mid'] === ($root ?? $mid)
+            && $row['thr_parent'] === ($root ?? $mid) && $row['author_xchan'] === $channel['channel_hash']
+            && (int)$row['item_private'] === 0 && (int)$row['item_deleted'] === 0, 'native author/parent/public item');
+        $root ??= $mid;
+        $posts[$kind] = ['id'=>str_replace('/item/','/activity/',$mid), 'note'=>$mid, 'root'=>$root];
+    }
+    // Re-sign deliberately wrong public documents using this genuine native key.
+    // These are explicit test vectors, not the actor's native HTTP representation.
+    $profile = array_merge(Activity::ap_context(), Activity::actorEncode($channel, true));
+    $profileSigner = new JcsEddsa2022();
+    $negative = [];
+    foreach (['missing-current','duplicate-current','wrong-controller','wrong-statement-actor','wrong-statement-subject'] as $case) {
+        $bad = $profile;
+        $keys = $bad['assertionMethod'];
+        $local = array_values(array_filter($keys, fn($k) => ($k['id'] ?? '') === $actor.'#ed25519multikey'));
+        check_fixture(count($local) === 1, 'native current key shape');
+        if ($case === 'missing-current') {
+            $bad['assertionMethod'] = array_values(array_filter($keys, fn($k) => ($k['id'] ?? '') !== $actor.'#ed25519multikey'));
+        } elseif ($case === 'duplicate-current') {
+            $bad['assertionMethod'][] = $local[0];
+        } elseif ($case === 'wrong-controller') {
+            foreach ($bad['assertionMethod'] as &$key) if (($key['id'] ?? '') === $actor.'#ed25519multikey') $key['controller'] = 'https://forte-managed.test/unrelated';
+            unset($key);
+        } else {
+            foreach ($bad['attachment'] as &$statement) if (($statement['type'] ?? '') === 'VerifiableIdentityStatement') {
+                if ($case === 'wrong-statement-actor') $statement['alsoKnownAs'] = 'https://forte-managed.test/unrelated';
+                else $statement['subject'] = 'did:key:zFixtureMismatch';
+                unset($statement['proof']);
+                $statement['proof'] = $profileSigner->sign($statement, $channel);
+            }
+            unset($statement);
+        }
+        unset($bad['proof']);
+        $bad['proof'] = $profileSigner->sign($bad, $channel);
+        $negative[$case] = $bad;
+    }
+    $public[] = ['actor'=>$actor, 'did'=>$did, 'posts'=>$posts, 'negativeProfiles'=>$negative];
+    unset($channel);
+}
+check_fixture($public[0]['did'] !== $public[1]['did'], 'separate actual native keys');
+echo json_encode(['origin'=>z_root(), 'actors'=>$public, 'context'=>Activity::ap_context()['@context']], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), PHP_EOL;
