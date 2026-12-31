@@ -19,6 +19,7 @@
  */
 
 import { parseManagedOriginalWitness, isSyntheticManagedEnvelope, type ManagedOriginalWitness } from "../delivery/managed-original-witness-codec.js";
+import type { DisposableManagedSourceBinding } from "./managed-outbox-admission-proof.js";
 import { isFederationSuspended } from "../federation-blocks/active.js";
 import { createClient, RedisClientType } from "redis";
 import { logger } from "../utils/logger.js";
@@ -688,6 +689,27 @@ export class RedisStreamsQueue {
   // ==========================================================================
   // Outbox Intent Queue Operations
   // ==========================================================================
+
+  /** Inactive controlled proof; existing native serializer/state/stream. */
+  async qualifyDisposableManagedOutboxAdmission(intent:OutboxIntent,source:DisposableManagedSourceBinding,readOnly=false){
+    if(!this.isConnected)throw new Error("Queue not connected");
+    const {deriveDisposableManagedOutboxBinding,qualifyDisposableManagedAdmission}=await import("./managed-outbox-admission-proof.js");
+    const receipt=await qualifyDisposableManagedAdmission(this.redis as any,this.outboxIntentStateKey(intent.intentId),
+      this.outboxIntentStreamKey,intent,source,this.serializeOutboxIntent(intent),this.maxStreamLength,readOnly);
+    if(!receipt)return null;
+    const stored=await this.redis.xRange(this.outboxIntentStreamKey,receipt.messageId,receipt.messageId,{COUNT:1});
+    if(stored.length===1){
+      const observed=this.deserializeOutboxIntent(receipt.messageId,stored[0]!.message);
+      const exact=deriveDisposableManagedOutboxBinding(observed,source);
+      if(exact.bindingDigest!==receipt.bindingDigest||exact.rawSha!==receipt.rawSha){
+        throw new Error("Managed stored envelope digest mismatch");
+      }
+    }else{
+      // A generic completedAt is not a digest-bound managed worker receipt.
+      throw new Error("Managed admission source not retained");
+    }
+    return receipt;
+  }
 
   async enqueueOutboxIntent(intent: OutboxIntent): Promise<string> {
     if (!this.isConnected) throw new Error("Queue not connected");
