@@ -15,7 +15,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          image=valkey/valkey:9.2.2-alpine
+          image=valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c
           trap 'docker rm -f valkey-native-proof >/dev/null 2>&1 || true' EXIT
           docker pull "$image"
           docker image inspect --format '{{json .RepoDigests}}' "$image"
@@ -58,3 +58,44 @@ jobs:
           test "$(cli XLEN stale)" = 0
           echo 'PASS: exact single-group deletion, unread-group preservation, multi-group completion, stale-worker limitation'
           echo 'No application integration or performance promotion from this primitive-only proof.'
+  application-comparison:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            fedify-sidecar/package-lock.json
+            media-pipeline-sidecar/package-lock.json
+      - name: Install existing locked application dependencies
+        run: |
+          npm ci --prefix fedify-sidecar
+          npm ci --prefix media-pipeline-sidecar
+      - name: Compare actual queue and media compatibility on fresh pinned servers on one runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f valkey-app-compare >/dev/null 2>&1 || true' EXIT
+          for image in \
+            valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+            valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c; do
+            docker pull "$image"
+            docker run -d --name valkey-app-compare --publish 127.0.0.1:6379:6379 "$image" valkey-server --save "" --appendonly no --maxmemory 128mb --maxmemory-policy noeviction
+            for i in $(seq 1 40); do if docker exec valkey-app-compare valkey-cli ping 2>/dev/null | grep -qx PONG; then break; fi; sleep 1; done
+            test "$(docker exec valkey-app-compare valkey-cli ping)" = PONG
+            docker exec valkey-app-compare valkey-cli info server | grep '^valkey_version:'
+            docker image inspect --format '{{json .RepoDigests}}' "$image"
+            (cd fedify-sidecar && REDIS_URL=redis://127.0.0.1:6379 npm exec -- tsx scripts/proof-stream-delete-on-ack.ts)
+            (cd fedify-sidecar && REDIS_URL=redis://127.0.0.1:6379 npm exec -- tsx scripts/proof-outbox-intent-delay-scheduler.ts)
+            (cd media-pipeline-sidecar && REDIS_URL=redis://127.0.0.1:6379 npm exec -- tsx scripts/proofStreamRetention.ts)
+            E2E_REDIS_URL=redis://127.0.0.1:6379/14 npm --prefix media-pipeline-sidecar run test:e2e
+            docker exec valkey-app-compare valkey-cli info memory | grep -E '^used_memory(_rss|_peak)?:'
+            docker exec valkey-app-compare valkey-cli info stats | grep -E '^(total_commands_processed|evicted_keys|total_error_replies):'
+            docker rm -f valkey-app-compare
+          done
+          echo 'Compatibility evidence only. Sequential disposable test runs are not production throughput or steady-state memory benchmarks.'
