@@ -20,6 +20,7 @@ describe('taking in an account that moves here', () => {
   let store: InMemoryAtActorPreferencesStore;
   let active: boolean;
   const publish = vi.fn(async () => undefined);
+  const addOldPosts = vi.fn(async () => undefined);
 
   beforeEach(async () => {
     active = false;
@@ -41,6 +42,7 @@ describe('taking in an account that moves here', () => {
         return { did, active, ...(active ? {} : { status: 'deactivated' }) };
       },
       maxBlobBytes: 1_000,
+      addOldPosts,
     });
     await app.ready();
   });
@@ -96,6 +98,12 @@ describe('taking in an account that moves here', () => {
     active = true;
     expect((await post('preferences', { did: DID, preferences: [] })).statusCode).toBe(409);
     expect((await post('forget', { did: DID })).statusCode).toBe(409);
+  });
+
+  it('has the old posts put on the fediverse profile, also when the preferences could not be announced', async () => {
+    // No binding is known here, so the announcement fails, and the Pod asks again.
+    expect((await post('finished', { canonicalAccountId: 'acct-1' })).statusCode).not.toBe(200);
+    expect(addOldPosts).toHaveBeenCalledWith('acct-1');
   });
 
   it('forgets a move that was called off', async () => {
