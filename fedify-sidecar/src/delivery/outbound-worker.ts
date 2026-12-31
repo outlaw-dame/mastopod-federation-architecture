@@ -14,6 +14,8 @@
 
 import { notePeerDomain } from "../federation-blocks/active.js";
 import { HandlerProgress } from "./handler-progress.js";
+import { MAX_ACCEPTED_RETRY_AFTER_MS, parseRetryAfterMs } from "../utils/http-retry-after.js";
+export { parseRetryAfterMs } from "../utils/http-retry-after.js";
 import { isRedisStreamCapacityError } from "../queue/redis-stream-retention.js";
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
@@ -108,7 +110,6 @@ type NormalizedOutboundWorkerConfig = OutboundWorkerConfig & {
 
 export interface DeliveryResult extends OutboundDeliveryResult {}
 
-const MAX_RETRY_AFTER_MS = 60 * 60 * 1000;
 const MAX_ERROR_TEXT_LENGTH = 512;
 const MAX_RESPONSE_BODY_LOG_LENGTH = 2048;
 export const MAX_RESPONSE_BODY_READ_BYTES = 8 * 1024;
@@ -184,22 +185,46 @@ export async function readBoundedResponseBody(
   return Buffer.concat(chunks, totalBytes).toString("utf8");
 }
 
-export function parseRetryAfterMs(
-  retryAfterHeader: string | undefined,
-  nowMs: number = Date.now(),
-): number | undefined {
-  if (!retryAfterHeader) return undefined;
+/**
+ * Preserve ordinary tier minima (except the preceding-minute jitter at the
+ * two-hour tier cap). A valid origin floor may extend the ordinary cap, up to
+ * twelve hours; bounded additive jitter never shortens it.
+ */
+export function outboundRetryDelayMs(attempt: number, retryAfterMs = 0, random = Math.random): number {
+  const base = backoffMs(attempt);
+  const originFloor = Number.isFinite(retryAfterMs) ? Math.max(0, retryAfterMs) : 0;
+  if (originFloor > MAX_ACCEPTED_RETRY_AFTER_MS) throw Error("Retry-After exceeds automatic policy");
+  const ordinaryCap = backoffMs(7);
+  const nominal = Math.max(base, originFloor);
+  const spread = Math.min(60_000, Math.ceil(nominal * 0.1));
+  const floor = nominal === ordinaryCap && originFloor < ordinaryCap ? Math.max(originFloor, nominal - spread) : nominal;
+  const cap = originFloor >= ordinaryCap ? MAX_ACCEPTED_RETRY_AFTER_MS : ordinaryCap;
+  const ceiling = Math.min(cap, nominal + spread);
+  const sampled = random();
+  const sample = Number.isFinite(sampled) ? Math.min(1, Math.max(0, sampled)) : 0;
+  return floor + Math.floor((ceiling - floor) * sample);
+}
 
-  const asSeconds = Number.parseInt(retryAfterHeader, 10);
-  if (Number.isFinite(asSeconds) && asSeconds >= 0) {
-    return Math.min(asSeconds * 1000, MAX_RETRY_AFTER_MS);
+/** Expiry-only work uses the existing durable delayed store; its original
+ * first-enqueue timestamp is unchanged. The residence guard is strictly
+ * exceeded before promotion can lead to an external POST. If the DLQ is
+ * full, the expired original stays pending and no origin attempt occurs.
+ * Tradeoff: a valid beyond-policy floor may occupy the existing delayed
+ * lane for the remaining bounded residence (<=48h plus accepted clock
+ * skew). Immediate DLQ is unsafe on full-DLQ replay under the existing
+ * contract because there is no owner-fenced terminal marker for Fedify. */
+export function planOutboundRetry(
+  attempt: number, retryAfterMs: number | undefined, nowMs: number, firstQueuedAtMs: number, random = Math.random,
+): { notBeforeMs: number; expiryOnly: boolean; reason?: string } {
+  const expiredAtMs = firstQueuedAtMs + APDM_OUTBOUND_MESSAGE_MAX_RESIDENCE_MS + 1;
+  if (retryAfterMs !== undefined && retryAfterMs > MAX_ACCEPTED_RETRY_AFTER_MS) {
+    return { notBeforeMs: expiredAtMs, expiryOnly: true, reason: "Retry-After exceeds twelve-hour automatic policy" };
   }
-
-  const asDateMs = Date.parse(retryAfterHeader);
-  if (Number.isNaN(asDateMs)) return undefined;
-
-  const delta = Math.max(0, asDateMs - nowMs);
-  return Math.min(delta, MAX_RETRY_AFTER_MS);
+  const retryAtMs = nowMs + outboundRetryDelayMs(attempt, retryAfterMs, random);
+  if (retryAtMs >= expiredAtMs) {
+    return { notBeforeMs: expiredAtMs, expiryOnly: true, reason: "Retry-After or retry tier exceeds remaining queue residence" };
+  }
+  return { notBeforeMs: retryAtMs, expiryOnly: false };
 }
 
 export function isSafeTargetInboxUrl(targetInbox: string): boolean {
@@ -637,23 +662,25 @@ export class OutboundWorker {
               lastError: result.error,
             });
           } else {
-            const delay = result.retryAfterMs != null
-              ? Math.max(backoffMs(nextAttempt), result.retryAfterMs)
-              : backoffMs(nextAttempt);
+            const retryPlan = planOutboundRetry(nextAttempt, result.retryAfterMs, Date.now(),
+              typeof firstQueuedAtMs === "number" ? firstQueuedAtMs : deliveryStartedAt);
             const retryJob: OutboundJob = {
               ...job,
               attempt: nextAttempt,
-              notBeforeMs: Date.now() + delay,
-              lastError: result.error,
+              notBeforeMs: retryPlan.notBeforeMs,
+              lastError: retryPlan.expiryOnly ? retryPlan.reason : result.error,
             };
+            // The existing delayed store retains the replacement before ACK.
+            // Expiry-only entries can only reach the residence/DLQ guard, not
+            // the origin; there is no second retry/terminal queue.
             await this.queue.enqueueOutbound(retryJob);
             await this.queue.ack("outbound", messageId);
-            metrics.deliveryRetries.inc({ domain: job.targetDomain });
-            logger.info("Delivery failed, scheduled retry", {
+            if (!retryPlan.expiryOnly) metrics.deliveryRetries.inc({ domain: job.targetDomain });
+            logger.info(retryPlan.expiryOnly ? "Delivery failed, scheduled expiry-only disposition" : "Delivery failed, scheduled retry", {
               jobId: job.jobId,
               attempt: nextAttempt,
               retryAt: new Date(retryJob.notBeforeMs).toISOString(),
-              error: sanitizeErrorText(result.error),
+              error: sanitizeErrorText(retryJob.lastError),
             });
           }
         }
@@ -828,13 +855,7 @@ export class OutboundWorker {
       }, () => this.assertExternalPostAllowed(job));
 
       const statusCode = response.statusCode;
-      const retryAfterMs = parseRetryAfterMs(
-        typeof response.headers["retry-after"] === "string"
-          ? response.headers["retry-after"]
-          : Array.isArray(response.headers["retry-after"])
-            ? response.headers["retry-after"][0]
-            : undefined,
-      );
+      const retryAfterMs = parseRetryAfterMs(response.headers["retry-after"]);
       const responseBody = sanitizeResponseBodySnippet(
         await readBoundedResponseBody(response.body as DestroyableResponseBody),
       );
