@@ -1,0 +1,60 @@
+name: Managed nested Add AOF proof
+
+on:
+  pull_request:
+    paths:
+      - 'fedify-sidecar/src/delivery/tests/ManagedAddNestedAofProof.ts'
+      - 'fedify-sidecar/src/queue/sidecar-redis-queue*.ts'
+      - 'fedify-sidecar/src/queue/redis-stream-payload-codec.ts'
+      - 'fedify-sidecar/src/queue/redis-stream-retention.ts'
+      - 'fedify-sidecar/src/delivery/outbound-delivery-claims.ts'
+      - 'fedify-sidecar/package-lock.json'
+      - 'docs/fep-171b-managed-add-nested-aof-proof.md'
+      - '.github/workflows/managed-add-nested-aof-proof.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: managed-add-nested-aof-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nested-real-aof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: fedify-sidecar/package-lock.json
+      - working-directory: fedify-sidecar
+        run: npm ci
+      # The test owns each actual child PID, random loopback port and AOF
+      # directory so it can SIGKILL that process four times. Do not kill a
+      # shared runner Redis service or infer that a killed Docker CLI killed
+      # the broker. Same qualified 9.1.5 upstream release; verified source
+      # checkout, no cached compiler output or runtime dependency additions.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: valkey-io/valkey
+          ref: 0c5bff54799b795a4c8c960a93a54febaa907ed2
+          path: valkey-proof-source
+          persist-credentials: false
+      - name: Compile exact disposable broker
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C valkey-proof-source rev-parse HEAD)" = 0c5bff54799b795a4c8c960a93a54febaa907ed2
+          make -C valkey-proof-source -j2 BUILD_TLS=no MALLOC=libc OPT=-O2 valkey-server
+          valkey-proof-source/src/valkey-server --version | grep -F 'v=9.1.5 sha=0c5bff54'
+      - name: Actual owner and inner JCS, queue AOF crash recovery, local Remove
+        working-directory: fedify-sidecar
+        env:
+          MANAGED_FIXTURE_VALKEY_SERVER: ${{ github.workspace }}/valkey-proof-source/src/valkey-server
+        run: node --import tsx --test src/delivery/tests/ManagedAddNestedAofProof.ts
