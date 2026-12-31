@@ -13,6 +13,7 @@ on:
       - 'fedify-sidecar/src/delivery/tests/ManagedOriginalWitnessAofProof.ts'
       - 'fedify-sidecar/src/delivery/tests/ManagedOutboxAdmissionAofProof.ts'
       - 'fedify-sidecar/src/delivery/tests/ManagedOutboxLifecycleAofProof.ts'
+      - 'fedify-sidecar/src/delivery/tests/ManagedProviderReceiptLoopbackProof.ts'
       - 'fedify-sidecar/src/queue/**'
       - 'fedify-sidecar/src/security/activitypub-egress-policy.ts'
       - 'fedify-sidecar/package-lock.json'
@@ -187,6 +188,52 @@ jobs:
           node --import tsx src/delivery/tests/ManagedOutboxLifecycleAofProof.ts promote
           replace
           node --import tsx src/delivery/tests/ManagedOutboxLifecycleAofProof.ts completed
+      - name: Check out exact disposable provider handoff fixture source
+        uses: actions/checkout@v4
+        with:
+          repository: outlaw-dame/activity-pods
+          ref: e9be7682e7435bb5d1499c36116147c672a69e57
+          path: managed-provider-receipt-fixture
+      - name: Install exact provider locked production dependencies for Bull proof
+        working-directory: managed-provider-receipt-fixture/pod-provider/backend
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+      - name: Actual controlled provider Bull retry and digest-bound sidecar HTTP receipt replacement
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: development
+          APDM_COMPLETION_MARKER_V2_CUTOVER: fresh
+          MANAGED_OUTBOX_ADMISSION_DISPOSABLE: confirmed
+          MANAGED_PROVIDER_RECEIPT_DISPOSABLE: confirmed
+          MANAGED_PROVIDER_PROOF_DIR: ${{ github.workspace }}/managed-provider-receipt-fixture
+          MANAGED_RECEIPT_REDIS_URL: redis://:disposable-managed-receipt@127.0.0.1:30505
+          MANAGED_RECEIPT_EVIDENCE: ${{ runner.temp }}/managed-provider-receipt.json
+        run: |
+          set -euo pipefail
+          docker volume create managed-provider-receipt-aof
+          cleanup() {
+            docker rm -f managed-provider-receipt-valkey >/dev/null 2>&1 || true
+            docker volume rm managed-provider-receipt-aof >/dev/null 2>&1 || true
+            rm -f "$MANAGED_RECEIPT_EVIDENCE"
+          }
+          trap cleanup EXIT
+          start() {
+            docker run -d --name managed-provider-receipt-valkey --publish 127.0.0.1:30505:6379 \
+              --mount source=managed-provider-receipt-aof,target=/data \
+              valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+              valkey-server --bind 0.0.0.0 --requirepass disposable-managed-receipt --appendonly yes --appendfsync always --save '' --dir /data
+            for attempt in {1..30}; do
+              if docker exec -e VALKEYCLI_AUTH=disposable-managed-receipt managed-provider-receipt-valkey valkey-cli ping | grep -qx PONG; then
+                docker exec managed-provider-receipt-valkey valkey-server --version | grep -F 'v=9.1.5'; return 0
+              fi
+              sleep 1
+            done
+            return 1
+          }
+          start
+          node --import tsx src/delivery/tests/ManagedProviderReceiptLoopbackProof.ts prepare
+          docker rm -f managed-provider-receipt-valkey
+          start
+          node --import tsx src/delivery/tests/ManagedProviderReceiptLoopbackProof.ts verify
       - name: Remove isolated key material
         if: always()
         run: |
