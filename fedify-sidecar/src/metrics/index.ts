@@ -339,7 +339,7 @@ export const apConversationBackfillPosts = new Counter({
 
 export const apConversationBackfillPasses = new Counter({
   name: "fedify_ap_conversation_backfill_passes_total",
-  help: "Conversation backfill passes by outcome (done, skipped-busy, skipped-source-rate, skipped-cooldown, no-thread, error)",
+  help: "Conversation backfill pass outcomes (done without an observed cutoff or transient failure; truncated; incomplete; skipped-busy; skipped-source-rate; skipped-cooldown; no-thread; error)",
   labelNames: ["outcome"] as const,
   registers: [registry],
 });

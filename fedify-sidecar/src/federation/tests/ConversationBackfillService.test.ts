@@ -3,6 +3,7 @@ import {
   ConversationBackfillService,
   verifyOriginPost,
   type ConversationBackfillClaims,
+  type ConversationBackfillEvent,
   type ConversationBackfillSink,
   type KnownPost,
   type ObjectClaim,
@@ -48,6 +49,7 @@ type Served = Record<string, unknown> | { status: number; reason?: RemoteFetchRe
 
 function harness(served: Record<string, Served>, options: { screen?: (p: VerifiedOriginPost) => string | null; limits?: any } = {}) {
   const requests: string[] = [];
+  const events: ConversationBackfillEvent[] = [];
   const published: Array<{ id: string; route: string; counts: unknown }> = [];
   const claims = new MemoryClaims();
   const fetch = async ({ url }: RemoteFetchRequest): Promise<RemoteFetchResult> => {
@@ -64,6 +66,7 @@ function harness(served: Record<string, Served>, options: { screen?: (p: Verifie
     claims,
     isLocalUrl: (url) => new URL(url).hostname === "local.example",
     limits: { fetchConcurrency: 1, ...options.limits },
+    onEvent: (event) => events.push(event),
   });
   const sink: ConversationBackfillSink = {
     screen: async (p) => options.screen?.(p) ?? null,
@@ -71,7 +74,7 @@ function harness(served: Record<string, Served>, options: { screen?: (p: Verifie
       published.push({ id: p.objectId, route, counts: p.counts });
     },
   };
-  return { service, sink, requests, published, claims };
+  return { service, sink, requests, published, claims, events };
 }
 
 describe("verifyOriginPost", () => {
@@ -277,12 +280,13 @@ describe("ConversationBackfillService", () => {
       [CONTEXT]: { id: CONTEXT, type: "OrderedCollection", orderedItems: items },
     };
     for (const id of items) served[id] = post(id, "https://x.example/u/x", { inReplyTo: ROOT });
-    const { service, sink, requests } = harness(served, { limits: { maxRequests: 5 } });
+    const { service, sink, requests, events } = harness(served, { limits: { maxRequests: 5 } });
 
     const result = await service.trigger({ postId: ROOT, includeNewThreads: true }, sink);
 
     expect(requests.length).toBe(5);
     expect(result?.truncated).toBe(true);
+    expect(events.filter((event) => event.kind === "pass")).toEqual([{ kind: "pass", outcome: "truncated" }]);
   });
 
   it("stops on an inReplyTo loop", async () => {
@@ -400,11 +404,85 @@ describe("ConversationBackfillService", () => {
   it("lets a thread be read again soon when a server it needed didn't answer", async () => {
     const root = post(ROOT, "https://root.example/u/root", { replies: `${ROOT}/replies` });
     const down = harness({ [ROOT]: root, [`${ROOT}/replies`]: { status: 503 } });
-    await down.service.trigger({ postId: ROOT, includeNewThreads: true }, down.sink);
+    const result = await down.service.trigger({ postId: ROOT, includeNewThreads: true }, down.sink);
+    expect(result?.incomplete).toBe(true);
+    expect(down.events.filter((event) => event.kind === "pass")).toEqual([{ kind: "pass", outcome: "incomplete" }]);
     expect(down.claims.retries).toEqual([ROOT]);
     const missing = harness({ [ROOT]: root });
     await missing.service.trigger({ postId: ROOT, includeNewThreads: true }, missing.sink);
     expect(missing.claims.retries).toEqual([]);
+    expect(missing.events.filter((event) => event.kind === "pass")).toEqual([{ kind: "pass", outcome: "done" }]);
+  });
+
+  it("reports transient member failures without changing the thread cooldown", async () => {
+    const child = "https://x.example/1";
+    const fixture = harness({
+      [ROOT]: post(ROOT, "https://root.example/u/root", { context: CONTEXT }),
+      [CONTEXT]: { id: CONTEXT, type: "OrderedCollection", orderedItems: [child] },
+      [child]: { status: 503 },
+    });
+    const result = await fixture.service.trigger({ postId: ROOT, includeNewThreads: true }, fixture.sink);
+    expect(result?.incomplete).toBe(true);
+    expect(result?.truncated).toBe(false);
+    expect(fixture.events.filter((event) => event.kind === "pass")).toEqual([{ kind: "pass", outcome: "incomplete" }]);
+    expect(fixture.claims.retries).toEqual([]);
+    expect(fixture.claims.posts.has(child)).toBe(false);
+  });
+
+  it("reports an ancestor budget cutoff, rather than a finished pass", async () => {
+    const fixture = harness({
+      [MID]: post(MID, "https://mid.example/u/mid", { inReplyTo: ROOT }),
+      [ROOT]: post(ROOT, "https://root.example/u/root", { inReplyTo: "https://earlier.example/1" }),
+    }, { limits: { maxAncestors: 1 } });
+    const result = await fixture.service.trigger({ postId: MID, includeNewThreads: true }, fixture.sink);
+    expect(result?.truncated).toBe(true);
+    expect(fixture.events.filter((event) => event.kind === "pass")).toEqual([{ kind: "pass", outcome: "truncated" }]);
+  });
+
+  it("marks an unfinished collection page chain as truncated", async () => {
+    const page = CONTEXT + "/1";
+    const next = CONTEXT + "/2";
+    const child = "https://x.example/1";
+    const fixture = harness({
+      [ROOT]: post(ROOT, "https://root.example/u/root", { context: CONTEXT }),
+      [CONTEXT]: { id: CONTEXT, type: "OrderedCollection", first: page },
+      [page]: { id: page, type: "OrderedCollectionPage", orderedItems: [child, child], next },
+      [next]: { id: next, type: "OrderedCollectionPage", orderedItems: [MID] },
+      [child]: post(child, "https://x.example/u/x", { inReplyTo: ROOT }),
+    }, { limits: { maxPagesPerCollection: 1 } });
+    const result = await fixture.service.trigger({ postId: ROOT, includeNewThreads: true }, fixture.sink);
+    expect(result?.truncated).toBe(true);
+    expect(fixture.events.filter((event) => event.kind === "pass")).toEqual([{ kind: "pass", outcome: "truncated" }]);
+    expect(fixture.requests).toEqual([ROOT, CONTEXT, page, child]);
+  });
+
+  it("reports a failed member publication while preserving successful siblings", async () => {
+    const failed = "https://x.example/1";
+    const sibling = "https://x.example/2";
+    const fixture = harness({
+      [ROOT]: post(ROOT, "https://root.example/u/root", { context: CONTEXT }),
+      [CONTEXT]: { id: CONTEXT, type: "OrderedCollection", orderedItems: [failed, sibling] },
+      [failed]: post(failed, "https://x.example/u/x", { inReplyTo: ROOT }),
+      [sibling]: post(sibling, "https://x.example/u/x", { inReplyTo: ROOT }),
+    });
+    const result = await fixture.service.trigger({ postId: ROOT, includeNewThreads: true }, {
+      ...fixture.sink,
+      publish: async (p, route, key) => {
+        if (p.objectId === failed) throw new Error("temporary sink failure");
+        await fixture.sink.publish(p, route, key);
+      },
+    });
+    expect(result?.incomplete).toBe(true);
+    expect(fixture.events.filter((event) => event.kind === "pass")).toEqual([{ kind: "pass", outcome: "incomplete" }]);
+    expect(fixture.published.map((p) => p.id)).toEqual([ROOT, sibling]);
+    expect(fixture.claims.posts.has(failed)).toBe(false);
+    expect(fixture.claims.retries).toEqual([]);
+  });
+
+  it("reports a transient seed fetch as incomplete, not no-thread", async () => {
+    const fixture = harness({ [ROOT]: { status: 503 } });
+    expect(await fixture.service.trigger({ postId: ROOT, includeNewThreads: true }, fixture.sink)).toBeNull();
+    expect(fixture.events.filter((event) => event.kind === "pass")).toEqual([{ kind: "pass", outcome: "incomplete" }]);
   });
 
   it("says which posts their own servers call deleted, and not those it merely can't find", async () => {
