@@ -1,0 +1,217 @@
+name: Valkey 9.2 candidate native stream qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/valkey-9-2-candidate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-streams:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Readback native acknowledgement semantics on isolated Valkey
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c
+          trap 'docker rm -f valkey-native-proof >/dev/null 2>&1 || true' EXIT
+          docker pull "$image"
+          docker image inspect --format '{{json .RepoDigests}}' "$image"
+          docker run -d --name valkey-native-proof --network none "$image" valkey-server --save "" --appendonly no --maxmemory 64mb --maxmemory-policy noeviction
+          cli() { docker exec valkey-native-proof valkey-cli --raw "$@"; }
+          json() { docker exec valkey-native-proof valkey-cli --json "$@"; }
+          for i in $(seq 1 30); do if cli ping 2>/dev/null | grep -qx PONG; then break; fi; sleep 1; done
+          test "$(cli ping)" = PONG
+          cli info server | tr -d '\r' | grep -qx 'valkey_version:9.2.2'
+          # Single-group actual acknowledgement and retention.
+          test "$(cli XADD single 1000-0 payload alpha)" = 1000-0
+          test "$(cli XADD single 1001-0 payload beta)" = 1001-0
+          test "$(cli XGROUP CREATE single jobs 0)" = OK
+          json XREADGROUP GROUP jobs worker COUNT 1 STREAMS single '>' | jq -e 'tostring | contains("1000-0")'
+          json XACKDEL single jobs ACKED IDS 1 1000-0 | jq -e '. == [1]'
+          test "$(cli XLEN single)" = 1
+          json XACKDEL single jobs ACKED IDS 1 1001-0 | jq -e '. == [-1]'
+          test "$(cli XLEN single)" = 1
+          # Two groups: an unread job must remain deliverable to the second group.
+          test "$(cli XADD multigroup 1000-0 payload shared)" = 1000-0
+          test "$(cli XGROUP CREATE multigroup a 0)" = OK
+          test "$(cli XGROUP CREATE multigroup b 0)" = OK
+          json XREADGROUP GROUP a alpha COUNT 1 STREAMS multigroup '>' | jq -e 'tostring | contains("1000-0")'
+          json XACKDEL multigroup a ACKED IDS 1 1000-0 | jq -e '. == [2]'
+          test "$(cli XLEN multigroup)" = 1
+          json XDELEX multigroup ACKED IDS 1 1000-0 | jq -e '. == [2]'
+          json XREADGROUP GROUP b beta COUNT 1 STREAMS multigroup '>' | jq -e 'tostring | contains("1000-0")'
+          json XACKDEL multigroup b ACKED IDS 1 1000-0 | jq -e '. == [1]'
+          test "$(cli XLEN multigroup)" = 0
+          json XPENDING multigroup a | jq -e '.[0] == 0'
+          json XPENDING multigroup b | jq -e '.[0] == 0'
+          # Acknowledge-aware deletion is NOT ownership fencing: command has no
+          # consumer identity parameter; an old worker may act after reassignment.
+          test "$(cli XADD stale 1000-0 payload job)" = 1000-0
+          test "$(cli XGROUP CREATE stale jobs 0)" = OK
+          json XREADGROUP GROUP jobs old COUNT 1 STREAMS stale '>' | jq -e 'tostring | contains("1000-0")'
+          json XAUTOCLAIM stale jobs new 0 0-0 COUNT 10 | jq -e '.[1][0][0] == "1000-0"'
+          json XPENDING stale jobs - + 1 | jq -e '.[0][1] == "new"'
+          json XACKDEL stale jobs ACKED IDS 1 1000-0 | jq -e '. == [1]'
+          test "$(cli XLEN stale)" = 0
+          echo 'PASS: exact single-group deletion, unread-group preservation, multi-group completion, stale-worker limitation'
+          echo 'No application integration or performance promotion from this primitive-only proof.'
+  application-comparison:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            fedify-sidecar/package-lock.json
+            media-pipeline-sidecar/package-lock.json
+      - name: Install existing locked application dependencies
+        run: |
+          npm ci --prefix fedify-sidecar
+          npm ci --prefix media-pipeline-sidecar
+      - name: Compare actual queue and media compatibility on fresh pinned servers on one runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f valkey-app-compare >/dev/null 2>&1 || true' EXIT
+          for image in \
+            valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+            valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c; do
+            docker pull "$image"
+            docker run -d --name valkey-app-compare --publish 127.0.0.1:6379:6379 "$image" valkey-server --save "" --appendonly no --maxmemory 128mb --maxmemory-policy noeviction
+            for i in $(seq 1 40); do if docker exec valkey-app-compare valkey-cli ping 2>/dev/null | grep -qx PONG; then break; fi; sleep 1; done
+            test "$(docker exec valkey-app-compare valkey-cli ping)" = PONG
+            docker exec valkey-app-compare valkey-cli info server | grep '^valkey_version:'
+            docker image inspect --format '{{json .RepoDigests}}' "$image"
+            (cd fedify-sidecar && REDIS_URL=redis://127.0.0.1:6379 npm exec -- tsx scripts/proof-stream-delete-on-ack.ts)
+            (cd fedify-sidecar && REDIS_URL=redis://127.0.0.1:6379 npm exec -- tsx scripts/proof-outbox-intent-delay-scheduler.ts)
+            (cd media-pipeline-sidecar && REDIS_URL=redis://127.0.0.1:6379 npm exec -- tsx scripts/proofStreamRetention.ts)
+            E2E_REDIS_URL=redis://127.0.0.1:6379/14 npm --prefix media-pipeline-sidecar run test:e2e
+            docker exec valkey-app-compare valkey-cli info memory | grep -E '^used_memory(_rss|_peak)?:'
+            docker exec valkey-app-compare valkey-cli info stats | grep -E '^(total_commands_processed|evicted_keys|total_error_replies):'
+            docker rm -f valkey-app-compare
+          done
+          echo 'Compatibility evidence only. Sequential disposable test runs are not production throughput or steady-state memory benchmarks.'
+  persisted-roundtrip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        versionCheck: [strict, relaxed]
+    name: Persisted rollback (${{ matrix.versionCheck }})
+    steps:
+      - name: Prove legacy-format same-volume upgrade and rollback on disposable data
+        shell: bash
+        env:
+          ROLLBACK_VERSION_CHECK: ${{ matrix.versionCheck }}
+        run: |
+          set -euo pipefail
+          patch=valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc
+          candidate=valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c
+          volume=valkey-roundtrip-proof
+          trap 'docker rm -f valkey-roundtrip >/dev/null 2>&1 || true; docker volume rm "$volume" >/dev/null 2>&1 || true' EXIT
+          docker pull "$patch"
+          docker pull "$candidate"
+          docker volume create "$volume"
+          cli() { docker exec valkey-roundtrip valkey-cli --raw "$@"; }
+          json() { docker exec valkey-roundtrip valkey-cli --json "$@"; }
+          start() {
+            docker run -d --name valkey-roundtrip --network none -v "$volume:/data" "$1" valkey-server --dir /data --appendonly yes --appendfsync everysec --rdbcompression yes --rdb-version-check "${2:-strict}" --maxmemory 64mb --maxmemory-policy noeviction
+            for i in $(seq 1 40); do
+              if cli ping 2>/dev/null | grep -qx PONG; then return 0; fi
+              if [ "$(docker inspect --format '{{.State.Status}}' valkey-roundtrip)" = exited ]; then break; fi
+              sleep 1
+            done
+            docker inspect --format '{{.State.Status}} exit={{.State.ExitCode}}' valkey-roundtrip
+            docker logs --tail 100 valkey-roundtrip
+            return 1
+          }
+          stop() { docker stop --time 30 valkey-roundtrip; docker rm valkey-roundtrip; }
+          start "$patch"
+          cli info server | tr -d '\r' | grep -qx 'valkey_version:9.1.5'
+          test "$(cli XADD pending 1000-0 payload alpha)" = 1000-0
+          test "$(cli XADD pending 1001-0 payload beta)" = 1001-0
+          test "$(cli XGROUP CREATE pending workers 0)" = OK
+          json XREADGROUP GROUP workers old COUNT 1 STREAMS pending '>' | jq -e 'tostring | contains("1000-0")'
+          test "$(cli ZADD retry 2000 first)" = 1
+          test "$(cli -n 2 SET session synthetic EX 3600)" = OK
+          stop
+          start "$candidate"
+          cli info server | tr -d '\r' | grep -qx 'valkey_version:9.2.2'
+          json XPENDING pending workers | jq -e '.[0] == 1 and .[1] == "1000-0"'
+          test "$(cli XLEN pending)" = 2
+          test "$(cli ZSCORE retry first)" = 2000
+          test "$(cli -n 2 GET session)" = synthetic
+          test "$(cli XADD pending 1002-0 payload gamma)" = 1002-0
+          test "$(cli ZADD retry 3000 second)" = 1
+          # No native 9.2 command or opt-in persistence feature on this data.
+          # Valkey docs require legacy compression and rewrite before downgrade.
+          echo "rdbcompression=$(cli CONFIG GET rdbcompression | tail -1)"
+          cli BGREWRITEAOF
+          for i in $(seq 1 40); do if cli info persistence | tr -d '\r' | grep -qx 'aof_rewrite_in_progress:0'; then break; fi; sleep 1; done
+          cli info persistence | tr -d '\r' | grep -qx 'aof_rewrite_in_progress:0'
+          cli info persistence | tr -d '\r' | grep -qx 'aof_last_bgrewrite_status:ok'
+          cli info persistence | tr -d '\r' | grep -qx 'aof_last_write_status:ok'
+          stop
+          # Relaxed is an upstream best-effort option, not a deployment recommendation.
+          # Keep the strict matrix lane as a non-compensatory rollback gate.
+          start "$patch" "$ROLLBACK_VERSION_CHECK"
+          cli info server | tr -d '\r' | grep -qx 'valkey_version:9.1.5'
+          json XPENDING pending workers | jq -e '.[0] == 1 and .[1] == "1000-0"'
+          test "$(cli XLEN pending)" = 3
+          json XRANGE pending - + | jq -e 'map(.[0]) == ["1000-0","1001-0","1002-0"] and map(.[1][1]) == ["alpha","beta","gamma"]'
+          test "$(cli -n 2 GET session)" = synthetic
+          test "$(cli -n 2 TTL session)" -gt 0
+          test "$(cli ZSCORE retry first)" = 2000
+          test "$(cli ZSCORE retry second)" = 3000
+          json XAUTOCLAIM pending workers replacement 0 0-0 COUNT 10 | jq -e '.[1][0][0] == "1000-0" and .[1][0][1][1] == "alpha"'
+          echo 'PASS: same-volume 9.1.5→9.2.2→9.1.5, legacy compression, candidate writes, exact pending/unread/delayed/session state. No claim of rollback after native 9.2 commands or new formats.'
+  sorted-set-comparison:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Measure bounded synthetic scheduler-style sorted-set memory on the same runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f valkey-zset-proof >/dev/null 2>&1 || true' EXIT
+          for image in \
+            valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+            valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c; do
+            docker pull "$image"
+            docker run -d --name valkey-zset-proof --network none "$image" valkey-server --save "" --appendonly no --maxmemory 64mb --maxmemory-policy noeviction
+            cli() { docker exec valkey-zset-proof valkey-cli --raw "$@"; }
+            for i in $(seq 1 30); do if cli ping 2>/dev/null | grep -qx PONG; then break; fi; sleep 1; done
+            test "$(cli ping)" = PONG
+            cli info server | tr -d '\r' | grep '^valkey_version:'
+            # A bounded synthetic URI workload, not live payloads or an estimated
+            # production arrival distribution. Same cardinality and values on both.
+            python3 - <<'PY' | docker exec -i valkey-zset-proof valkey-cli --pipe | tee "$RUNNER_TEMP/zset-pipe.log"
+          import sys
+          def resp(*args):
+              data = [str(arg).encode() for arg in args]
+              return b'*%d\r\n' % len(data) + b''.join(b'$%d\r\n' % len(x) + x + b'\r\n' for x in data)
+          for i in range(100_000):
+              sys.stdout.buffer.write(resp('ZADD','scheduler',i,f'{i:06d} https://origin.example/conversations/' + 'a'*48 + f'/{i:06d}'))
+          PY
+            grep -Eiq 'errors: 0, replies: 100000' "$RUNNER_TEMP/zset-pipe.log"
+            test "$(cli ZCARD scheduler)" = 100000
+            echo "zset_members_100k_bytes=$(cli MEMORY USAGE scheduler SAMPLES 0)"
+            echo "zset_encoding=$(cli OBJECT ENCODING scheduler)"
+            test "$(cli ZREMRANGEBYSCORE scheduler -inf 49999)" = 50000
+            test "$(cli ZCARD scheduler)" = 50000
+            test "$(cli ZRANGE scheduler 0 0 WITHSCORES | tail -1)" = 50000
+            echo "zset_members_50k_after_delete_bytes=$(cli MEMORY USAGE scheduler SAMPLES 0)"
+            cli info memory | tr -d '\r' | grep -E '^used_memory(_peak)?:'
+            cli info stats | tr -d '\r' | grep '^evicted_keys:0$'
+            docker rm -f valkey-zset-proof
+          done
+          echo 'PASS: exact synthetic sorted-set membership and score ordering, memory sampled before/after deletion; not hosted savings or throughput.'
