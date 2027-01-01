@@ -123,6 +123,16 @@ describe("pack suggestions", () => {
     expect(await service.suggest(["ai"], 9)).toEqual([]);
   });
 
+  it("never puts an older read over an update that came in meanwhile", async () => {
+    const first = pack({ uri: "https://a.example/u/p", curator: "https://a.example/u", name: "AI art", terms: { ai: 3 } });
+    const { index } = await setup([first]);
+    await index.upsert({ ...first, sensitive: true, updatedAt: 2 });
+    await index.correct({ ...first, name: "AI paintings" });
+    expect(await index.candidates(["ai"], 10, 10)).toMatchObject([{ name: "AI art", sensitive: true, updatedAt: 2 }]);
+    await index.correct({ ...first, name: "AI paintings", updatedAt: 2 });
+    expect((await index.candidates(["ai"], 10, 10)).map((p) => p.name)).toEqual(["AI paintings"]);
+  });
+
   it("lets adult labels through only when asked to, and other labels never", async () => {
     const at = (id: string, val: string) => ({ uri: `at://did:plc:${id}/app.bsky.graph.starterpack/1`, creator: { did: `did:plc:${id}`, labels: [{ val }] }, listItemCount: 20 });
     const views = [at("adult", "porn"), at("gore", "gore"), at("hidden", "!hide")];

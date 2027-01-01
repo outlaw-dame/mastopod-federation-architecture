@@ -274,9 +274,15 @@ export class PackIndex {
     else await this.remove(change.uri, change.by);
   }
 
-  async upsert(pack: IndexedPack): Promise<void> {
+  /** Puts right a pack that was read at its own server, unless an update of it came in while it was being read. */
+  correct(pack: IndexedPack): Promise<void> {
+    return this.upsert(pack, pack.updatedAt);
+  }
+
+  async upsert(pack: IndexedPack, onlyRevision?: number): Promise<void> {
     const key = packKey(pack.uri);
     const before = await this.read(key);
+    if (onlyRevision !== undefined && before?.updatedAt !== onlyRevision) return;
     // A pack can only be replaced by its own curator (an Update from another server names a URI that isn't its own).
     if (before && before.curator !== pack.curator) return;
     const multi = this.redis.multi();

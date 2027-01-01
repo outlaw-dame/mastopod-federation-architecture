@@ -270,7 +270,7 @@ export class PackSuggestions {
     const adults = forAdults(now);
     entry.pack = now;
     // Its server need not have told us of a change.
-    if (now.sensitive !== pack.sensitive || now.name !== pack.name || now.description !== pack.description) await this.deps.index.upsert(now).catch(() => undefined);
+    if (now.sensitive !== pack.sensitive || now.name !== pack.name || now.description !== pack.description) await this.deps.index.correct(now).catch(() => undefined);
     const found = `${change.pack.members ?? "-"}${entry.stated ? "d" : ""}${adults ? "s" : ""}`;
     await this.deps.cache.set(key, found, "EX", ORIGIN_CHECK_TTL_SECONDS).catch(() => undefined);
     return adult || !adults;
