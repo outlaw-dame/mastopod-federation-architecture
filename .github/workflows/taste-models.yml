@@ -21,8 +21,10 @@ jobs:
         with: { persist-credentials: false }
       - env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_AI_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          NEW_ACCOUNT: ${{ secrets.CLOUDFLARE_AI_ACCOUNT_ID != '' }}
         run: |
           [ -n "$CLOUDFLARE_API_TOKEN" ] && echo "key is there" || { echo "no key"; exit 1; }
           [ -n "$CLOUDFLARE_ACCOUNT_ID" ] && echo "account is there" || { echo "no account"; exit 1; }
+          echo "account under the new name: $NEW_ACCOUNT"
           python3 fedify-sidecar/scripts/taste-trial/key.py
