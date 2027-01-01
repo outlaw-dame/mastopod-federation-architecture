@@ -9,13 +9,15 @@ const kit = (overrides: object = {}) => ({ id: ID, type: "FeaturedCollection", a
 const post = (content: string, overrides: object = {}, type = "Create") => ({ type, object: { type: "Note", to: [PUBLIC], content, ...overrides } });
 const link = (href: string) => `<p>Look <a href="${href}">here</a></p>`;
 
-function setup(answers: Record<string, object | number> = { [PAGE]: kit(), [ID]: kit() }, kits?: { uri: string }[]) {
+function setup(answers: Record<string, object | number | string> = { [PAGE]: kit(), [ID]: kit() }, kits?: { uri: string }[]) {
   const kept = new Map<string, string>();
   const apply = vi.fn(async () => undefined);
   let time = 1;
   const fetch = vi.fn(async ({ url }: { url: string }) => {
     const answer = answers[url] ?? 404;
-    return typeof answer === "number" ? { ok: false as const, status: answer, reason: "http" } : { ok: true as const, body: answer, finalUrl: url };
+    // A word: refused on this side, which has a status of its own too.
+    if (typeof answer === "string") return { ok: false as const, status: 403, reason: answer };
+    return typeof answer === "number" ? { ok: false as const, status: [403, 404, 410].includes(answer) ? answer : 502, reason: "remote-status", remoteStatus: answer } : { ok: true as const, body: answer, finalUrl: url };
   });
   const info = vi.fn();
   const links = new PackLinks({
@@ -49,14 +51,16 @@ describe("packs found by the links people share", () => {
 
   it("counts what came of the links, so that no pack can be told from a failed read", async () => {
     const other = "https://masto.example/collections/116784146949292427";
-    const { links, info } = setup({ [PAGE]: kit(), [ID]: kit(), [other]: 403 });
+    const busy = "https://busy.example/collections/116784146949292427";
+    const blocked = "https://blocked.example/collections/116784146949292427";
+    const { links, info } = setup({ [PAGE]: kit(), [ID]: kit(), [other]: 403, [busy]: 429, [blocked]: "domain-blocked" });
     links.observeBlocks(blocks("https://news.example/story"));
     links.observeActivity(post(link(PAGE)));
-    links.observeActivity(post(link(other)));
+    for (const page of [other, busy, blocked]) links.observeActivity(post(link(page)));
     await links.settled();
     info.mockClear();
     links.report();
-    expect(info).toHaveBeenCalledWith("discovery: links to packs", { at: 1, ap: 2, links: 2, read: 2, kept: 1, refused: { http_403: 1 } });
+    expect(info).toHaveBeenCalledWith("discovery: links to packs", { at: 1, ap: 4, links: 4, read: 4, kept: 1, refused: { http_403: 1, http_429: 1, "domain-blocked": 1 } });
     links.report();
     expect(info).toHaveBeenLastCalledWith("discovery: links to packs", { at: 0, ap: 0, links: 0, read: 0, kept: 0, refused: {} });
   });

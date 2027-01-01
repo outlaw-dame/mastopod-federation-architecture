@@ -177,7 +177,7 @@ export class PackLinks {
       }
     }
     // Not an answer about the page: a refusal of the moment.
-    if (!answer.ok) this.refuse(answer.status ? `http_${answer.status}` : answer.reason);
+    if (!answer.ok) this.refuse(answer.reason === "remote-status" ? `http_${answer.remoteStatus ?? answer.status}` : answer.reason);
     if (!answer.ok && answer.status !== 404 && answer.status !== 410) return;
     await this.deps.cache.set(key, "1", "EX", ONCE_SECONDS);
     if (!document) return answer.ok ? this.refuse("not_a_pack") : undefined;

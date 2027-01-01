@@ -36,7 +36,7 @@ export interface DiscoveryCache {
 export interface ApReader {
   fetch(request: { url: string; accept?: string; bypassCache?: boolean }): Promise<
     | { ok: true; body?: unknown; finalUrl: string }
-    | { ok: false; status: number; reason: string }
+    | { ok: false; status: number; reason: string; remoteStatus?: number }
   >;
 }
 
