@@ -301,10 +301,55 @@ step native-public-manifest-parse
 node -e 'try {const m=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));if(m.actors?.length!==2)throw Error()} catch {console.error("invalid native public manifest");process.exit(1)}' "$work/public/manifest.json"
 # Retrieve actual native actor and activity HTTPS responses, independently verify signatures.
 step native-http-authority-and-crypto
-if ! observe /proof/VerifyNativeAuthority.mjs /proof/evidence/manifest.json /proof/evidence/old-authority.json; then
-  apache_denial_counts
-  exit 1
-fi
+# Classify the actual filesystem route and authorization denial without
+# printing request URLs, raw server errors, or upstream rewrite rules.
+docker exec "$app" sh -ec '
+  p=/var/www/html/.well-known
+  if test -L "$p"; then state=symlink
+  elif test -d "$p"; then state=directory
+  elif test -f "$p"; then state=file
+  elif test -e "$p"; then state=other
+  else state=absent; fi
+  printf "native well-known filesystem state=%s\n" "$state"
+  cmp -s /var/www/html/htaccess.dist /var/www/html/.htaccess
+  LC_ALL=C awk '"'"'
+    tolower($1) == "rewriterule" {
+      rules++
+      if (index(tolower($2), "well-known")) wellknown++
+      if (index(tolower($3), "index.php")) frontcontroller++
+    }
+    tolower($1) == "rewritecond" && index(tolower($2), "request_filename") {
+      if (index($3, "!-f")) nonfile++
+      if (index($3, "!-d")) nondirectory++
+    }
+    END { printf "native exact rewrite categories rules=%d explicit_wellknown=%d index_php_target=%d nonfile_condition=%d nondirectory_condition=%d\n", rules, wellknown, frontcontroller, nonfile, nondirectory }
+  '"'"' /var/www/html/htaccess.dist
+'
+native_route_counts(){
+  docker logs "$app" 2>&1 | awk '
+    /AH01630:/ {
+      pos=index($0,"client denied by server configuration: ")
+      denied=pos ? substr($0,pos+length("client denied by server configuration: ")) : ""
+      sub(/, referer: .*/, "", denied)
+      sub(/\r$/, "", denied)
+      if (denied=="/var/www/html/.well-known") wellknown++
+      else if (index(denied,"/var/www/html/.well-known/")==1) descendant++
+      else if (denied=="/var/www/html/.htaccess") dotfile++
+      else if (index(denied,"uri /.well-known/")==1) uri++
+      else other++
+    }
+    END { printf "%d %d %d %d %d\n", wellknown, descendant, dotfile, uri, other }'
+}
+before_counts=$(native_route_counts)
+read -r before_wellknown before_descendant before_dotfile before_uri before_other <<< "$before_counts"
+printf 'native actor denial before wellknown_file=%d descendant=%d dotfile=%d uri=%d other=%d\n' "$before_wellknown" "$before_descendant" "$before_dotfile" "$before_uri" "$before_other"
+actor_ok=false
+if observe /proof/VerifyNativeAuthority.mjs /proof/evidence/manifest.json /proof/evidence/old-authority.json; then actor_ok=true; fi
+after_counts=$(native_route_counts)
+read -r after_wellknown after_descendant after_dotfile after_uri after_other <<< "$after_counts"
+printf 'native actor denial delta wellknown_file=%d descendant=%d dotfile=%d uri=%d other=%d\n' "$((after_wellknown-before_wellknown))" "$((after_descendant-before_descendant))" "$((after_dotfile-before_dotfile))" "$((after_uri-before_uri))" "$((after_other-before_other))"
+apache_denial_counts
+[[ "$actor_ok" == true ]]
 # Genuine native actor withdrawal; this is not a mutation of a copied public map.
 # Exact named local alpha only, both DID identities explicitly fenced in helper.
 mapfile -t dids < <(node -e 'for(const a of JSON.parse(require("node:fs").readFileSync(process.argv[1])).actors) console.log(a.did)' "$work/public/manifest.json")
