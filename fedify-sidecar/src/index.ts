@@ -382,6 +382,7 @@ import {
   resolveRelayActorUrls,
   parseLitePubRelayActorUrls,
   LOOPS_RELAY_ACTOR_URL,
+  serverRelayActorUrls,
   videoServerRelays,
 } from "./federation/relay/ApRelaySubscriptionService.js";
 import {
@@ -720,6 +721,9 @@ const config = {
   // ApRelaySubscriptionService.ts); "none" disables relay
   // subscription entirely. Feeds dropped from the list are unfollowed.
   apRelayActorUrls: resolveRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
+  // AP_SERVER_RELAY_HOSTS: Akkoma and Pleroma servers whose own relay is followed on top of that list, receive only.
+  // Unset or blank -> DEFAULT_SERVER_RELAY_HOSTS; "none" follows none of them.
+  apServerRelayActorUrls: serverRelayActorUrls(process.env["AP_SERVER_RELAY_HOSTS"], process.env["AP_RELAY_ACTOR_URLS"]),
   // AP_RELAY_LOCAL_ACTOR_URI: the local AP actor that sends Follow activities
   // to relay servers.  Must be an actor whose private key is held by
   // ActivityPods.  Defaults to https://${DOMAIN}/users/relay.
@@ -1978,6 +1982,8 @@ async function main() {
         queue!,
         {
           relayActorUrls: config.apRelayActorUrls,
+          serverRelayActorUrls: config.apServerRelayActorUrls,
+          isServerBlocked: isExcludedFromDiscovery,
           ...(tagRelaysOn || videoRelays.length ? {
             dynamicRelayActorUrls: async () => {
               const tags = tagRelaysOn ? await tagRelaysFrom.tags(tagRelayMax) : [];
@@ -2014,7 +2020,7 @@ async function main() {
         start: async () => {
           await apRelaySubscriptionService!.start();
           logger.info("AP relay subscription service started", {
-            relays: config.apRelayActorUrls,
+            relays: [...config.apRelayActorUrls, ...config.apServerRelayActorUrls],
             localActorUri: relayLocalActorUri,
           });
         },
@@ -2254,7 +2260,7 @@ async function main() {
         logger.warn("Relay Announce hydration disabled (AP_RELAY_HYDRATION=false): relayed Announce{object: URL} will not be searchable");
       }
       const relayActorUris = new Set<string>();
-      for (const url of config.apRelayActorUrls) {
+      for (const url of [...config.apRelayActorUrls, ...config.apServerRelayActorUrls]) {
         try {
           relayActorUris.add(new URL(url).href);
         } catch {

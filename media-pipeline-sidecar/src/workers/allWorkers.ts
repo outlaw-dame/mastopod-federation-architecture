@@ -1,5 +1,6 @@
 import { logger } from '../logger';
 import { mediaFederationBlocks } from '../remote/federationBlocks';
+import { checkVisualReview } from '../processing/localVisualReview';
 import { WORKER_MODULES, selectWorkers } from './workerSelection';
 import { objectStoreSettingsShape } from '../storage/credentialShape';
 
@@ -17,6 +18,8 @@ logger.info({ workers }, 'media-workers-starting');
 logger.info(objectStoreSettingsShape(), 'object-store-settings-shape');
 // Before the first file is fetched, and so that a missing list shows in the log at every start.
 await mediaFederationBlocks().fresh();
+// The workers don't wait for it: media that can't be reviewed still goes on, marked as such.
+if (workers.some((name) => name === 'process-image' || name === 'process-video')) void checkVisualReview();
 for (const name of workers) {
   // Each module starts its worker loop when imported.
   await import(WORKER_MODULES[name]);

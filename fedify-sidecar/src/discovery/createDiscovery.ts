@@ -326,7 +326,7 @@ export function createDiscovery(options: {
     process: sharedModelProcess(env),
     pictures: pictureMode(env["DISCOVERY_TOPIC_PICTURES"]),
     getPicture: async (url) => {
-      const response = await safeGet(url, { headers: { accept: "image/webp,image/jpeg,image/png", "user-agent": options.userAgent }, timeoutMs: 5000, maxBytes: 3 * 1024 * 1024 });
+      const response = await safeGet(url, { headers: { accept: "image/webp,image/jpeg,image/png", "user-agent": options.userAgent }, timeoutMs: 5000, maxBytes: 3 * 1024 * 1024, allowHop: async (hop) => !(await screenRefuses(options.profileScreen, `${hop.origin}/`, options.logger)) });
       return response?.statusCode === 200 && !response.truncated && response.contentType.startsWith("image/") ? response.body : null;
     },
     logger: options.logger,

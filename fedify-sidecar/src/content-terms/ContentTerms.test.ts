@@ -331,6 +331,18 @@ describe("content terms", () => {
       expect(await outcomes(screen)).toEqual(["cock by-use unjudged"]);
     });
 
+    it("reports a model that can't answer while those words are enforced", async () => {
+      const problems = (why: string | null, extra: Record<string, string> = {}) => {
+        const problem = vi.fn(async () => why);
+        const filter = new ContentTermFilter(resolveContentTermConfig(env({ CONTENT_TERMS: "incest", CONTENT_TERMS_BY_USE: "furry, cock", ...extra })));
+        return new ContentTermScreen(filter, null, { isSexual: async () => null, problem }).problems();
+      };
+      expect(await problems(null)).toEqual([]);
+      expect((await problems("ended with SIGKILL")).join()).toMatch(/one of 2 words doesn't answer.*ended with SIGKILL/u);
+      expect(await problems("ended", { CONTENT_TERMS_BY_USE: "" })).toEqual([]);
+      expect(await problems("ended", { CONTENT_TERMS_MODE: "off" })).toEqual([]);
+    });
+
     it("takes the author's own adult label as the answer", async () => {
       const { screen, isSexual } = setup(false);
       const record = { text: "cum", labels: { $type: "com.atproto.label.defs#selfLabels", values: [{ val: "porn" }] } };
