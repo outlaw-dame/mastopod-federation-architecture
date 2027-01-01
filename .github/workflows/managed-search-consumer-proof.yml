@@ -1,0 +1,101 @@
+name: Managed authored downstream consumer proof (inactive)
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/managed-search-consumer-proof.yml'
+      - 'fedify-sidecar/src/delivery/tests/ManagedSearchConsumerProof.ts'
+      - 'fedify-sidecar/src/delivery/tests/ManagedZeroTargetEvent*.ts'
+      - 'fedify-sidecar/src/delivery/outbox-intent-worker.ts'
+      - 'fedify-sidecar/src/queue/**'
+      - 'fedify-sidecar/src/streams/redpanda-producer.ts'
+      - 'fedify-sidecar/src/search/**'
+      - 'fedify-sidecar/src/utils/searchConsent.ts'
+      - 'fedify-sidecar/src/utils/OutboxIntentDeduper.ts'
+      - 'fedify-sidecar/package-lock.json'
+permissions:
+  contents: read
+jobs:
+  real-managed-search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: fedify-sidecar/package-lock.json
+      - run: npm ci --prefix fedify-sidecar
+      - name: Actual managed zero-target replay into canonical search consumer
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: development
+          APDM_COMPLETION_MARKER_V2_CUTOVER: fresh
+          MANAGED_OUTBOX_ADMISSION_DISPOSABLE: confirmed
+          MANAGED_EVENT_MARKER_DISPOSABLE: confirmed
+          MANAGED_EVENT_REDIS_URL: redis://:disposable-managed-event@127.0.0.1:30505
+          MANAGED_EVENT_EVIDENCE: ${{ runner.temp }}/managed-observed-event.json
+          MANAGED_EVENT_BROKER: 127.0.0.1:30502
+          OPENSEARCH_URL: http://127.0.0.1:19200
+          OPENSEARCH_SSL_VERIFY: 'false'
+          SEARCH_BACKEND: opensearch
+        run: |
+          docker volume create managed-event-aof
+          cleanup() {
+            docker rm -f managed-event-valkey managed-event-redpanda managed-search-os >/dev/null 2>&1 || true
+            docker volume rm managed-event-aof >/dev/null 2>&1 || true
+            rm -f "$MANAGED_EVENT_EVIDENCE"
+          }
+          trap cleanup EXIT
+          docker run -d --name managed-event-redpanda --publish 127.0.0.1:30502:19092 \
+            docker.redpanda.com/redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd \
+            redpanda start --overprovisioned --smp 1 --memory 768M --reserve-memory 0M --node-id 0 --check=false \
+            --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092 \
+            --advertise-kafka-addr internal://127.0.0.1:9092,external://127.0.0.1:30502
+          ready=false
+          for attempt in {1..60}; do
+            if docker exec managed-event-redpanda rpk cluster health --exit-when-healthy >/dev/null 2>&1; then ready=true; break; fi
+            sleep 1
+          done
+          test "$ready" = true
+          start() {
+            docker run -d --name managed-event-valkey --publish 127.0.0.1:30505:6379 \
+              --mount source=managed-event-aof,target=/data \
+              valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+              valkey-server --bind 0.0.0.0 --requirepass disposable-managed-event --appendonly yes --appendfsync always --save '' --dir /data
+            for attempt in {1..30}; do
+              if docker exec -e VALKEYCLI_AUTH=disposable-managed-event managed-event-valkey valkey-cli ping | grep -qx PONG; then
+                docker exec managed-event-valkey valkey-server --version | grep -F 'v=9.1.5'; return 0
+              fi
+              sleep 1
+            done
+            return 1
+          }
+          replace() {
+            docker rm -f managed-event-valkey
+            start
+          }
+          docker run -d --name managed-search-os --publish 127.0.0.1:19200:9200 \
+            -e discovery.type=single-node -e DISABLE_SECURITY_PLUGIN=true -e 'OPENSEARCH_JAVA_OPTS=-Xms768m -Xmx768m' \
+            --memory=1536m --cpus=2 opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108
+          ready=false
+          for attempt in {1..90}; do
+            if curl -fsS http://127.0.0.1:19200/_cluster/health | grep -qv '"status":"red"'; then ready=true; break; fi
+            sleep 1
+          done
+          test "$ready" = true
+          start
+          for scenario in negative positive; do
+            if [[ "$scenario" = positive ]]; then export MANAGED_EVENT_CONSENT_POSITIVE=confirmed; else unset MANAGED_EVENT_CONSENT_POSITIVE; fi
+            export MANAGED_CONSUMER_GROUP="fixture.managed-search.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT.$scenario"
+            export MANAGED_CONSUMER_READY="$RUNNER_TEMP/managed-search-ready-$scenario"
+            node --import tsx src/delivery/tests/ManagedZeroTargetEventAofProof.ts prepare
+            replace
+            node --import tsx src/delivery/tests/ManagedZeroTargetEventAofProof.ts verify
+            node --import tsx src/delivery/tests/ManagedSearchConsumerProof.ts
+            replace
+            node --import tsx src/delivery/tests/ManagedZeroTargetEventAofProof.ts completed
+          done
+
