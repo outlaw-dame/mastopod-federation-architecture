@@ -19,6 +19,7 @@ const CLAIM_SECONDS = 15 * 60;
 const RETRY_SECONDS = 60;
 const MAX_UP = 40;
 const MAX_POSTS = 100;
+const MAX_PAGES = 10;
 const AT_ONCE = 4;
 const MAX_OPEN = 4;
 
@@ -114,21 +115,30 @@ export class BroughtThreads {
     return post?.["id"] === uri ? post : null;
   }
 
-  /** The answers to a post that are on a Pod here; null when they can't be read. */
+  /** The answers to a post that are on a Pod here, read page by page; null when some of them can't be read. */
   private async repliesOf(uri: string, post: Record<string, unknown>): Promise<string[] | null> {
-    let collection = record(post["replies"]);
-    if (!collection || (collection["items"] === undefined && collection["orderedItems"] === undefined)) {
-      const url = addressIn(post["replies"]);
-      if (!url) return [];
-      if (!sameOrigin(url, uri)) return [];
-      const answer = await this.deps.ap.fetch({ url });
-      if (!answer.ok) return answer.status === 404 || answer.status === 410 ? [] : null;
-      collection = originCollection(answer, url, uri);
-      if (!collection) return null;
+    const found: string[] = [];
+    const read = new Set<string>();
+    for (let part: unknown = post["replies"]; part;) {
+      let page = record(part);
+      // By address alone, or an embedded one that holds nothing itself.
+      if (!page || ["items", "orderedItems", "first"].every((name) => page![name] === undefined)) {
+        const url = addressIn(part);
+        if (!url || !sameOrigin(url, uri) || read.has(url)) break;
+        if (read.size >= MAX_PAGES) return null;
+        read.add(url);
+        const answer = await this.deps.ap.fetch({ url });
+        if (!answer.ok) return read.size === 1 && (answer.status === 404 || answer.status === 410) ? [] : null;
+        page = originCollection(answer, url, uri);
+        if (!page) return null;
+      }
+      found.push(...asArray(page["orderedItems"] ?? page["items"])
+        .map(addressIn)
+        .filter((item): item is string => item !== null && this.deps.isOurs(item)));
+      if (found.length >= MAX_POSTS) break;
+      part = page["first"] ?? page["next"];
     }
-    return asArray(collection["orderedItems"] ?? collection["items"])
-      .map(addressIn)
-      .filter((item): item is string => item !== null && this.deps.isOurs(item));
+    return found;
   }
 }
 

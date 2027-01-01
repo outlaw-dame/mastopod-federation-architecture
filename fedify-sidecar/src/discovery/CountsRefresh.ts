@@ -195,7 +195,7 @@ export class CountsRefresh {
       const key = `discovery:counts-read:v1:${createHash("sha256").update(uri).digest("base64url")}`;
       if ((await this.deps.redis.set(key, "1", "EX", CLAIM_SECONDS, "NX")) !== "OK") return false;
       const found = await (this.deps.isOurs(uri) ? readPodCounts(this.deps.ownAp, uri, this.deps.originals) : this.readOther(uri));
-      return found ? await this.deps.pass(found.post, found.counts, found.original) : false;
+      return found ? await this.deps.pass(found.post, found.counts, ...(found.original ? [found.original] : [])) : false;
     } catch (error) {
       this.deps.logger?.warn("post counts: could not be read", { error: error instanceof Error ? error.message : String(error) });
       return false;

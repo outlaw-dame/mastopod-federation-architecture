@@ -59,6 +59,22 @@ describe("a brought post that someone opens", () => {
     expect(ap.fetch).toHaveBeenCalledTimes(1);
   });
 
+  it("reads the answers page by page, embedded or by address", async () => {
+    const { threads, log, ap, kept } = setUp();
+    const plain = ap.fetch.getMockImplementation()!;
+    const replies = `${at("first")}/replies`;
+    const pages: Record<string, unknown> = {
+      [replies]: { id: replies, type: "Collection", first: { type: "CollectionPage", items: [], next: `${replies}?page=2` } },
+      [`${replies}?page=2`]: { id: `${replies}?page=2`, type: "CollectionPage", items: [at("second")], next: `${replies}?page=2` },
+    };
+    ap.fetch.mockImplementation(async (request) => pages[request.url]
+      ? { ok: true as const, finalUrl: request.url, body: pages[request.url] as never }
+      : plain(request));
+    await threads.open(at("first"));
+    expect(log).toEqual([at("first"), was("first"), at("second"), at("third")]);
+    expect([...kept.values()]).toEqual([900]);
+  });
+
   it("goes on with what it can read, and tries again soon", async () => {
     const { threads, log, kept } = setUp({ missing: at("third") });
     await threads.open(at("first"));
