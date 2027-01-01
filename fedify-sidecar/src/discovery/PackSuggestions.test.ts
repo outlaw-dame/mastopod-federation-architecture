@@ -59,7 +59,7 @@ async function setup(packs: IndexedPack[], options: {
     appView: options.appView ?? (async () => ({ starterPacks: [] })),
     screen: { isDomainBlocked: async (host) => blocked.has(host) },
   });
-  return { service, consentAsked, fetched, redis, blocked };
+  return { service, index, consentAsked, fetched, redis, blocked };
 }
 
 describe("pack suggestions", () => {
@@ -111,6 +111,16 @@ describe("pack suggestions", () => {
     expect((await service.suggest(["ai"], 10)).map((p) => p.name)).toEqual(["AI art"]);
     expect((await service.suggest(["ai"], 9)).map((p) => p.name)).toEqual(["AI art"]);
     expect(fetched).toHaveLength(1);
+  });
+
+  it("reads a pack again once an update of it came in, whatever it read before", async () => {
+    const shown = pack({ uri: "https://a.example/u/p", curator: "https://a.example/u", name: "AI art", terms: { ai: 3 } });
+    const answers: Record<string, { ok: true; body: unknown }> = { [shown.uri]: { ok: true, body: origin(shown) } };
+    const { service, index } = await setup([shown], { originAnswers: answers });
+    expect(await service.suggest(["ai"], 10)).toHaveLength(1);
+    answers[shown.uri] = { ok: true, body: origin(shown, { sensitive: true }) };
+    await index.upsert({ ...shown, sensitive: true, updatedAt: 2 });
+    expect(await service.suggest(["ai"], 9)).toEqual([]);
   });
 
   it("lets adult labels through only when asked to, and other labels never", async () => {

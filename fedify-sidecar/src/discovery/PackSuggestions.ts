@@ -223,13 +223,14 @@ export class PackSuggestions {
   }
 
   /**
-   * Whether an ActivityPub pack is still public at its own server, read at most once an hour. One that is gone or no
+   * Whether an ActivityPub pack is still public at its own server, read at most once an hour, and again once the pack
+   * was updated here, so an older read never outweighs a newer change. One that is gone or no
    * longer public is taken out of the index; one that can't be read just now is left out of this answer only, and so
    * is one that is for adults by now, unless the answer may hold adult packs.
    */
   private async stillPublic(entry: Ranked, adult: boolean): Promise<boolean> {
     const { pack } = entry;
-    const key = `discovery:packcheck:v3:${packKey(pack.uri).slice("disc:pack:v1:".length)}`;
+    const key = `discovery:packcheck:v3:${packKey(pack.uri).slice("disc:pack:v1:".length)}:${pack.updatedAt}`;
     const kept = await this.deps.cache.get(key).catch(() => null);
     if (kept === "no") return false;
     if (kept) {
