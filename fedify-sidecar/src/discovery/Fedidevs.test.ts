@@ -15,12 +15,12 @@ const pack = (items: string[], more: object = {}) => ({
 });
 
 /** Who is on masto.example: the profile, and the day of their last post. */
-function setup(people: Record<string, { last?: string | null; actor?: object }>, document: object = pack(Object.keys(people).map(member))) {
+function setup(people: Record<string, { last?: string | null; actor?: object }>, document: object = pack(Object.keys(people).map(member)), page = { html: `<a href="/s/abc123/">Gardeners</a>`, listed: true }) {
   const kept = new Map<string, string>();
-  const fetch = vi.fn(async ({ url }: { url: string }) => {
+  const fetch = vi.fn(async ({ url, accept }: { url: string; accept?: string }) => {
     const at = new URL(url);
     const answer = (body: unknown) => ({ ok: true as const, body, finalUrl: url });
-    if (url === PACK) return answer(document);
+    if (url === PACK) return answer(accept === "application/json" ? { published_at: page.listed ? "2026-12-30" : null } : document);
     const name = at.searchParams.get("acct") ?? at.pathname.split("/").pop()!;
     const person = people[name];
     if (!person) return { ok: false as const, status: 404, reason: "remote-status" };
@@ -32,9 +32,9 @@ function setup(people: Record<string, { last?: string | null; actor?: object }>,
   const apply = vi.fn(async () => undefined);
   const info = vi.fn();
   const packs = new FedidevsPacks({
-    ap: { fetch }, members, index: { apply }, readPage: async () => `<a href="/s/abc123/">Gardeners</a>`, pauseMs: 0, now: () => NOW, logger: { warn: vi.fn(), info },
+    ap: { fetch }, members, index: { apply }, cache, readPage: async () => page.html, pauseMs: 0, now: () => NOW, logger: { warn: vi.fn(), info },
   });
-  return { fetch, cache, members, packs, apply, info };
+  return { kept, page, fetch, cache, members, packs, apply, info };
 }
 const active = { last: "2026-12-20" };
 
@@ -68,10 +68,31 @@ describe("packs on Fedidevs", () => {
     const enough = setup({ a: active, b: active, c: active, d: { last: "2025-01-01" } });
     await enough.packs.round();
     expect(enough.apply.mock.calls).toEqual([[{ kind: "upsert", pack: expect.objectContaining({ uri: PACK, curator: MAKER, name: "Gardeners", members: 3 }) }]]);
-    expect(enough.info).toHaveBeenCalledWith("discovery: packs on Fedidevs", { packs: 1, kept: 1, few: 0, failed: 0, members: 4, shown: 3, activeDays: 45 });
+    expect(enough.info).toHaveBeenCalledWith("discovery: packs on Fedidevs", { packs: 1, again: 0, kept: 1, few: 0, gone: 0, failed: 0, members: 4, shown: 3, activeDays: 45 });
     const few = setup({ a: active, b: active, d: { last: "2025-01-01" } });
     await few.packs.round();
     expect(few.apply.mock.calls).toEqual([[{ kind: "remove", uri: PACK, by: MAKER }]]);
+  });
+
+  it("looks again at a pack that left the first page, and takes it out once its people or its maker did", async () => {
+    for (const change of ["nothing", "quiet", "unlisted", "down"] as const) {
+      const people: Parameters<typeof setup>[0] = { a: active, b: active, c: active };
+      const { packs, apply, page, kept } = setup(people);
+      await packs.round();
+      apply.mockClear();
+      page.html = "";
+      for (const key of [...kept.keys()]) if (key.includes("listedmember")) kept.delete(key);
+      if (change === "quiet") people["a"] = { last: "2025-01-01" };
+      if (change === "unlisted") page.listed = false;
+      if (change === "down") people["a"] = {};
+      await packs.round();
+      const kinds = (apply.mock.calls as unknown as [{ kind: string }][]).map(([{ kind }]) => kind);
+      expect([change, kinds]).toEqual([change, { nothing: ["upsert"], quiet: ["remove"], unlisted: ["remove"], down: [] }[change]]);
+      // One taken out isn't looked at again.
+      apply.mockClear();
+      await packs.round();
+      if (change === "quiet" || change === "unlisted") expect(apply).not.toHaveBeenCalled();
+    }
   });
 
   it("believes a maker elsewhere only from Fedidevs' own answer", () => {

@@ -3,8 +3,8 @@
  * server and which nobody announces.
  *
  * Its robots.txt asks automated readers to stay out of addresses with a question mark. So only the first page of its
- * list is read, once a day, which has the 30 newest packs, and each pack at its own address. Packs already found stay
- * in PackIndex as long as any other.
+ * list is read, once a day, which has the 30 newest packs, and each pack at its own address. Packs found before are
+ * read again in turn, AGAIN a day, so that one whose members left or went quiet doesn't stay in PackIndex.
  *
  * A pack there is an ActivityStreams Collection whose maker is an account on another server: Fedidevs knows it because
  * the maker signed in with it. That is believed of fedidevs.com alone, and only of what it answers itself
@@ -16,7 +16,7 @@
  */
 import { createHash } from "node:crypto";
 import { asArray, record, type ApReader, type DiscoveryCache } from "./AccountConsent.js";
-import { FEDIDEVS as ORIGIN, isFedidevsPack } from "./FedidevsPack.js";
+import { FEDIDEVS as ORIGIN, isFedidevsPack, isListed } from "./FedidevsPack.js";
 import { packChangeFromDocument, type PackChange } from "./PackIndex.js";
 import { ACTIVE_DAYS, postedLately } from "./ServerCollections.js";
 import { audienceIncludesPublic, hasPublicSearchOptOut } from "../utils/searchConsent.js";
@@ -28,6 +28,10 @@ const MEMBER_SECONDS = 24 * 60 * 60;
 const PAUSE_MS = 2000;
 const MAX_MEMBERS = 150;
 const MIN_MEMBERS = 3;
+const AGAIN = 60;
+const MAX_KNOWN = 600;
+const KNOWN_KEY = "discovery:fedidevs:known:v1";
+const KNOWN_SECONDS = 90 * 24 * 60 * 60;
 const MAX_PAGE_BYTES = 2 * 1024 * 1024;
 
 /** The packs a page of the list links to. Exported for tests. */
@@ -86,6 +90,7 @@ export class FedidevsPacks {
     ap: ApReader;
     members: Pick<ListedMembers, "check" | "known">;
     index: { apply(change: PackChange): Promise<void> };
+    cache: DiscoveryCache;
     isDomainBlocked?: (host: string) => Promise<boolean>;
     readPage?: (url: string) => Promise<string>;
     userAgent?: string;
@@ -120,44 +125,85 @@ export class FedidevsPacks {
 
   private async read(): Promise<void> {
     if (await this.deps.isDomainBlocked?.(new URL(ORIGIN).host)) return;
-    const packs = packsInPage(await (this.deps.readPage ?? ((url) => this.page(url)))(`${ORIGIN}/starter-packs/`));
-    const seen = { packs: packs.length, kept: 0, few: 0, failed: 0, members: 0, shown: 0 };
-    for (const uri of packs) {
+    // The packs in the index with their makers, the longest unread first.
+    const known = await this.known();
+    let newest: string[] = [];
+    try {
+      newest = packsInPage(await (this.deps.readPage ?? ((url) => this.page(url)))(`${ORIGIN}/starter-packs/`));
+    } catch (error) {
+      this.warn(error);
+    }
+    const again = [...known.keys()].filter((uri) => !newest.includes(uri)).slice(0, AGAIN);
+    const seen = { packs: newest.length, again: again.length, kept: 0, few: 0, gone: 0, failed: 0, members: 0, shown: 0 };
+    for (const uri of [...newest, ...again]) {
       if (this.stopped) return;
       try {
-        const answer = await this.deps.ap.fetch({ url: uri, accept: "application/activity+json" });
-        const document = answer.ok ? record(answer.body) : null;
-        const maker = document?.["attributedTo"];
-        if (!document || document["id"] !== uri || typeof maker !== "string") {
-          seen.failed += 1;
-          continue;
-        }
-        const people = [...new Set(asArray(document["items"]).filter((item): item is string => typeof item === "string"))].slice(0, MAX_MEMBERS);
-        let shown = 0;
-        for (const person of people) {
-          if (this.stopped) return;
-          const pause = !(await this.deps.members.known(person));
-          if ((await this.deps.members.check(person)) === "ok") shown += 1;
-          if (pause) await new Promise((done) => setTimeout(done, this.deps.pauseMs ?? PAUSE_MS));
-        }
-        seen.members += people.length;
-        seen.shown += shown;
-        const change = packChangeFromDocument(document, maker, (this.deps.now ?? Date.now)());
-        if (change?.kind !== "upsert") seen.failed += 1;
-        else if (shown < MIN_MEMBERS) {
-          seen.few += 1;
-          await this.deps.index.apply({ kind: "remove", uri, by: maker });
-        } else {
-          seen.kept += 1;
-          await this.deps.index.apply({ kind: "upsert", pack: { ...change.pack, members: shown } });
-        }
+        await this.pack(uri, known, !newest.includes(uri), seen);
       } catch (error) {
         seen.failed += 1;
         this.warn(error);
       }
+      await this.deps.cache.set(KNOWN_KEY, JSON.stringify([...known].slice(-MAX_KNOWN)), "EX", KNOWN_SECONDS);
     }
     // Counts only, so that the list changing its form shows as no packs.
     this.deps.logger?.info?.("discovery: packs on Fedidevs", { ...seen, activeDays: ACTIVE_DAYS });
+  }
+
+  private async known(): Promise<Map<string, string>> {
+    try {
+      return new Map(JSON.parse((await this.deps.cache.get(KNOWN_KEY)) ?? "[]") as [string, string][]);
+    } catch {
+      return new Map();
+    }
+  }
+
+  private async pack(uri: string, known: Map<string, string>, offPage: boolean, seen: { kept: number; few: number; gone: number; failed: number; members: number; shown: number }): Promise<void> {
+    const before = known.get(uri);
+    const takeOut = async (maker: string | undefined) => {
+      known.delete(uri);
+      if (maker) await this.deps.index.apply({ kind: "remove", uri, by: maker });
+    };
+    const answer = await this.deps.ap.fetch({ url: uri, accept: "application/activity+json" });
+    const gone = !answer.ok && (answer.status === 404 || answer.status === 410);
+    if (gone || (offPage && (await isListed(this.deps.ap, uri)) === false)) {
+      seen.gone += 1;
+      return takeOut(before);
+    }
+    const document = answer.ok ? record(answer.body) : null;
+    const maker = document?.["attributedTo"];
+    const change = document && document["id"] === uri && typeof maker === "string" ? packChangeFromDocument(document, maker, (this.deps.now ?? Date.now)()) : null;
+    if (change?.kind !== "upsert") {
+      seen.failed += 1;
+      // Its turn is over all the same.
+      if (before && known.delete(uri)) known.set(uri, before);
+      return;
+    }
+    const people = [...new Set(asArray(document!["items"]).filter((item): item is string => typeof item === "string"))].slice(0, MAX_MEMBERS);
+    let [shown, unsure] = [0, 0];
+    for (const person of people) {
+      if (this.stopped) return;
+      const pause = !(await this.deps.members.known(person));
+      const verdict = await this.deps.members.check(person);
+      if (verdict === "ok") shown += 1;
+      else if (verdict === "unknown") unsure += 1;
+      if (pause) await new Promise((done) => setTimeout(done, this.deps.pauseMs ?? PAUSE_MS));
+    }
+    seen.members += people.length;
+    seen.shown += shown;
+    // Servers that were down for a moment are no reason to drop a pack that was fine: it waits for its next turn.
+    if (shown < MIN_MEMBERS && shown + unsure >= MIN_MEMBERS && before) {
+      known.delete(uri);
+      known.set(uri, before);
+      return;
+    }
+    if (shown < MIN_MEMBERS) {
+      seen.few += 1;
+      return takeOut(change.pack.curator);
+    }
+    seen.kept += 1;
+    known.delete(uri);
+    known.set(uri, change.pack.curator);
+    await this.deps.index.apply({ kind: "upsert", pack: { ...change.pack, members: shown } });
   }
 
   private async page(url: string): Promise<string> {

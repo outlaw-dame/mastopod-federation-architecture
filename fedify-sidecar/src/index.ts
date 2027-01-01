@@ -3104,7 +3104,7 @@ async function main() {
             const ap = createSidecarRemoteFetchService({ rateLimitPrefix: "fedidevs", perDomainPerMinute: 60, maxBytes: 512 * 1024, timeoutMs: 5000 });
             listedMembers = new ListedMembers({ ap, cache: remoteFetchCacheRedis as any });
             fedidevsPacks = new FedidevsPacks({
-              ap, members: listedMembers, index, userAgent,
+              ap, members: listedMembers, index, userAgent, cache: remoteFetchCacheRedis as any,
               isDomainBlocked: (host) => profileScreen.isDomainBlocked(host),
               logger: { warn: (message, meta) => logger.warn(meta || {}, message), info: (message, meta) => logger.info(meta || {}, message) },
             });
