@@ -149,6 +149,10 @@ describe("content terms", () => {
     // Poll options are part of the post.
     expect(activityPubTermFields({ type: "Create", object: { type: "Question", content: "pick", oneOf: [{ type: "Note", name: "lolicon" }] } }).texts)
       .toContain("lolicon");
+    for (const field of ["oneOf", "anyOf"]) {
+      expect(activityPubTermFields({ "@id": "https://a.example/poll", type: "Question", [field]: [{ type: "Note", name: "lolicon" }] }).texts).toContain("lolicon");
+      expect(activityPubTermFields({ "@type": "as:Question", [`as:${field}`]: [{ "as:name": "one" }, { "as:name": "lolicon" }] }).texts).toContain("lolicon");
+    }
     // A profile update isn't a post.
     expect(activityPubTermFields({ type: "Update", object: { type: "Person", name: "Shota" } }).texts).toEqual([]);
   });

@@ -313,7 +313,8 @@ export function activityPubTermFields(activity: Record<string, unknown>): { text
   }
   // Poll options are read as part of the post.
   for (const field of ["oneOf", "anyOf"]) {
-    const options = Array.isArray(object[field]) ? object[field] as unknown[] : [];
+    // A single option may come without its list.
+    const options = [object[field]].flat() as unknown[];
     for (const option of options.slice(0, 64)) {
       if (!option || typeof option !== "object" || Array.isArray(option)) continue;
       for (const key of ["name", "nameMap"]) texts.push(...strings((option as Record<string, unknown>)[key]).map(htmlToText));
@@ -330,8 +331,7 @@ export function activityPubTermFields(activity: Record<string, unknown>): { text
   for (const tag of tags.slice(0, MAX_TAGS)) {
     if (!tag || typeof tag !== "object" || Array.isArray(tag)) continue;
     const record = tag as Record<string, unknown>;
-    const type = String(record["type"] ?? "");
-    if ((type === "Hashtag" || type.endsWith("#Hashtag") || type === "as:Hashtag") && typeof record["name"] === "string") {
+    if (activityTypes(record).includes("Hashtag") && typeof record["name"] === "string") {
       hashtags.push(record["name"]);
     }
   }
