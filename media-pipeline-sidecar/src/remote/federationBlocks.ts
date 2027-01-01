@@ -154,6 +154,8 @@ export function mediaFederationBlocks(): MediaFederationBlocks {
     }
   });
   client.on('error', (err) => logger.warn({ err }, 'federation-blocks-redis-error'));
+  // A reader of its own: it never keeps a process running that is otherwise done (a script, a test, a shutdown).
+  client.unref();
   let connecting: Promise<unknown> | null = null;
   shared = new MediaFederationBlocks(async (key) => {
     if (!client.isOpen) {
