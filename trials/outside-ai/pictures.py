@@ -26,17 +26,18 @@ def small(data, side=1024):
 
 def worldvqa(path):
     rows = collections.defaultdict(list)
-    want = {}
+    want, tongues = {}, collections.Counter()
     rng = random.Random(11)
     with open(path, newline="", encoding="utf-8") as f:
         for r in csv.DictReader(f, delimiter="\t"):
-            if r["language"].lower().startswith("en") and "people" not in r["category"].lower():
+            tongues[r["language"]] += 1
+            if r["question"].isascii() and "people" not in r["category"].lower():
                 kind = r["category"]; want[kind] = want.get(kind, 0) + 1; most = 27 if "natur" in kind.lower() else 11
                 if len(rows[kind]) < most:
                     rows[kind].append(r)
                 elif (j := rng.randrange(want[kind])) < most:
                     rows[kind][j] = r
-    print({k: f"{len(v)} of {want[k]}" for k, v in rows.items()}, flush=True)
+    print({k: f"{len(v)} of {want[k]}" for k, v in rows.items()}, dict(tongues), flush=True)
     return [{"kind": k, "part": "choose" if i < 3 else "test", "n": i, "question": r["question"], "truth": r["answer"], "picture": small(base64.b64decode(r["image"].split(",")[-1]))} for k, v in rows.items() for i, r in enumerate(v)]
 
 
