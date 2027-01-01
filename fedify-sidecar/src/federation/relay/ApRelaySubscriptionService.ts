@@ -133,6 +133,8 @@ interface RelayState {
   dialect?: RelayDialect;
   /** An account from followedAccounts, not a relay. */
   account?: boolean;
+  /** A server's own relay (serverRelayActorUrls). */
+  server?: boolean;
   /** Follows sent to an account, or a server's own relay, that hasn't answered. */
   unanswered?: number;
 }
@@ -660,7 +662,7 @@ export class ApRelaySubscriptionService {
       inboxUrl,
       followId,
       dialect: this.litePubRelays.has(relayActorUrl) ? "litepub" : "mastodon",
-      ...(serverRelay ? { unanswered: accepted ? 0 : unanswered + 1 } : {}),
+      ...(serverRelay ? { server: true, unanswered: accepted ? 0 : unanswered + 1 } : {}),
     });
     this.acceptedTargetsCache = null;
 
@@ -1028,8 +1030,9 @@ export class ApRelaySubscriptionService {
         const state = await this.loadState(relayActorUrl);
         // An account stays while the list of accounts hasn't been read since the start.
         if (state.account && this.followedAccounts && !this.accounts) continue;
-        // An account that said no has nothing to undo.
-        const refused = state.account === true && (state.rejectedAt ?? 0) > 0 && !isAccepted(state);
+        // An account, or a server's own relay, that said no has nothing to undo.
+        const askedSparingly = state.account === true || state.server === true;
+        const refused = askedSparingly && (state.rejectedAt ?? 0) > 0 && !isAccepted(state);
         if (!refused && state.inboxUrl && state.followId && (state.lastFollowAt > 0 || isAccepted(state))) {
           const undone = await this.enqueueUndoFollow(
             relayActorUrl,
@@ -1039,11 +1042,11 @@ export class ApRelaySubscriptionService {
           );
           if (!undone) continue; // try again on the next pass
         }
-        if (state.account && !isAccepted(state)) {
+        if (askedSparingly && !isAccepted(state)) {
           // Its no, or how often it was asked, still counts if it comes back on the list.
           const { lastFollowAt, rejectedAt, unanswered } = state;
           await this.writeState(relayActorUrl, {
-            account: true, lastFollowAt, errorCount: 0, lastErrorAt: 0, nextRetryAt: 0,
+            ...(state.account ? { account: true } : { server: true }), lastFollowAt, errorCount: 0, lastErrorAt: 0, nextRetryAt: 0,
             ...(rejectedAt === undefined ? {} : { rejectedAt }),
             ...(unanswered === undefined ? {} : { unanswered }),
           });
@@ -1140,7 +1143,7 @@ export class ApRelaySubscriptionService {
       this.redisKey(relayActorUrl),
       JSON.stringify(state),
       "EX",
-      state.account ? ACCOUNT_STATE_TTL_SECONDS : REDIS_STATE_TTL_SECONDS,
+      state.account || state.server ? ACCOUNT_STATE_TTL_SECONDS : REDIS_STATE_TTL_SECONDS,
     );
   }
 }

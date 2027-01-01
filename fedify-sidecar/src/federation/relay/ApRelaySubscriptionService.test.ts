@@ -465,6 +465,26 @@ describe("Akkoma and Pleroma servers' own relays", () => {
     await followOnce(service);
     expect(sentActivities(queue).map((activity) => activity.type)).toEqual(["Follow", "Undo"]);
   });
+
+  it("remembers a no, and how often it was asked, while a block takes it off the list", async () => {
+    vi.useFakeTimers({ now: new Date("2027-01-01T00:00:00Z"), toFake: ["Date"] });
+    let blocked = false;
+    const refused = makeServerService(() => blocked);
+    await followOnce(refused.service);
+    await refused.service.handleRelayResponse(SERVER, { type: "Reject", object: sentActivities(refused.queue)[0] });
+    const silent = makeServerService(() => blocked);
+    for (let week = 0; week < 3; week += 1) {
+      await followOnce(silent.service);
+      vi.setSystemTime(Date.now() + WEEK);
+    }
+    for (blocked of [true, false]) {
+      await followOnce(refused.service);
+      await followOnce(silent.service);
+      vi.setSystemTime(Date.now() + WEEK);
+    }
+    expect(sentActivities(refused.queue).map((activity) => activity.type)).toEqual(["Follow"]);
+    expect(sentActivities(silent.queue).map((activity) => activity.type)).toEqual(["Follow", "Follow", "Follow", "Undo"]);
+  });
 });
 
 describe("tag relays for followed hashtags", () => {
