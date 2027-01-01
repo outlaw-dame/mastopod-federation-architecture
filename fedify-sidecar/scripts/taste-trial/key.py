@@ -14,3 +14,8 @@ for what, path in (("key valid as a user's", "/user/tokens/verify"), ("key valid
 s, r = call("/accounts"); seen = [x["id"] for x in r.get("result") or []]; print("accounts the key can see:", s, len(seen), "| the saved account is one of them:", a in seen, codes(r))
 s, r = call(f"/accounts/{a}/ai/models/search?per_page=1"); print("list models on the saved account:", s, codes(r))
 for other in [x for x in seen if x != a][:2]: s, r = call(f"/accounts/{other}/ai/models/search?per_page=1"); print("list models on another account the key sees:", s, codes(r))
+s, r = call(f"/accounts/{a}/ai/run/@cf/google/embeddinggemma-300m", {"text": ["hello"]}); print("run a small model on the saved account:", s, codes(r))
+for what, path in (("Workers", "workers/scripts"), ("AI Gateway", "ai-gateway/gateways"), ("account details", "")):
+    s, r = call(f"/accounts/{a}/{path}".rstrip("/")); print(f"may the key read {what} there:", s, codes(r))
+s, r = call("/zones?per_page=1"); print("sites the key can see:", s, len(r.get("result") or []), codes(r))
+s, r = call("/user/tokens/verify"); print("key expires:", (r.get("result") or {}).get("expires_on"), "| starts:", (r.get("result") or {}).get("not_before"))
