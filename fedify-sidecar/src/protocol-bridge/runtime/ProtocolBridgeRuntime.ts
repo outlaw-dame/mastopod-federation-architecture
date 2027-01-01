@@ -1,3 +1,4 @@
+import { GATE_COLLECTIONS } from "../adapters/AtprotoWriteGatewayPort.js";
 import { MANUAL_RESOLVE_COMMIT_POLICY } from "../../streams/kafka-commit-policy.js";
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
 import type { AtCommitV1 } from "../../at-adapter/events/AtRepoEvents.js";
@@ -309,6 +310,9 @@ export class ProtocolBridgeRuntime {
         await ownActions.publish(commit, op);
         continue;
       }
+      // Who may reply and quote travels to the fediverse with the post. On its own it could only go out as an edit
+      // without the post's words, which would blank the post there.
+      if (GATE_COLLECTIONS.has(op.collection)) continue;
       await atToApWorker?.process(
         {
           repoDid: commit.did,

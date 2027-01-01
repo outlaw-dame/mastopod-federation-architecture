@@ -152,7 +152,7 @@ describe("AP → canonical: interactionPolicy parsing", () => {
     expect(intent.interactionPolicy?.canQuote).toBe("everyone");
   });
 
-  it("parses canReply:nobody from an empty canReply object", async () => {
+  it("parses canReply:nobody when only the author is listed", async () => {
     const aliasStore = new InMemoryAtAliasStore();
     const { translationContext } = createProtocolBridgeContexts(
       createIdentityRepo() as any,
@@ -162,7 +162,7 @@ describe("AP → canonical: interactionPolicy parsing", () => {
 
     const intent = await translator.translate(
       makeCreateNote({
-        canReply: {},
+        canReply: { automaticApproval: "https://example.com/users/alice" },
         canQuote: { automaticApproval: PUBLIC_AUDIENCE },
       }),
       translationContext,
@@ -205,7 +205,7 @@ describe("AP → canonical: interactionPolicy parsing", () => {
     const translator = new ActivityPubToCanonicalTranslator();
 
     const intent = await translator.translate(
-      makeCreateNote({ canReply: {}, canQuote: {} }),
+      makeCreateNote({ canReply: { automaticApproval: "https://example.com/users/alice" }, canQuote: {} }),
       translationContext,
     );
     expect(intent?.kind).toBe("PostCreate");
@@ -275,12 +275,10 @@ describe("canonical → AP: interactionPolicy projection", () => {
 
     const object = (result.commands[0] as any)?.activity?.object as Record<string, unknown>;
     const policy = object?.["interactionPolicy"] as Record<string, unknown>;
-    expect((policy?.["canReply"] as any)?.["automaticApproval"]).toBe(
-      "https://example.com/users/alice/followers",
-    );
+    expect((policy?.["canReply"] as any)?.["automaticApproval"]).toEqual(["https://example.com/users/alice", "https://example.com/users/alice/followers"]);
   });
 
-  it("projects canReply:nobody as empty canReply object on AP", async () => {
+  it("projects nobody as the author alone on AP, never as an empty object", async () => {
     const aliasStore = new InMemoryAtAliasStore();
     const { translationContext, projectionContext } = createProtocolBridgeContexts(
       createIdentityRepo() as any,
@@ -290,7 +288,7 @@ describe("canonical → AP: interactionPolicy projection", () => {
     const projector = new CanonicalToActivityPubProjector();
 
     const intent = await translator.translate(
-      makeCreateNote({ canReply: {}, canQuote: {} }),
+      makeCreateNote({ canReply: { automaticApproval: "https://example.com/users/alice" }, canQuote: {} }),
       translationContext,
     );
     expect(intent?.kind).toBe("PostCreate");
@@ -302,9 +300,9 @@ describe("canonical → AP: interactionPolicy projection", () => {
 
     const object = (result.commands[0] as any)?.activity?.object as Record<string, unknown>;
     const policy = object?.["interactionPolicy"] as Record<string, unknown>;
-    // Both "nobody" → empty objects (no automaticApproval, no manualApproval).
-    expect(policy?.["canReply"]).toEqual({});
-    expect(policy?.["canQuote"]).toEqual({});
+    // An empty canReply would let anyone reply (GoToSocial's interaction controls).
+    expect(policy?.["canReply"]).toEqual({ automaticApproval: ["https://example.com/users/alice"] });
+    expect(policy?.["canQuote"]).toEqual({ automaticApproval: ["https://example.com/users/alice"] });
   });
 });
 
@@ -351,7 +349,7 @@ describe("canonical → AT: gate record emission", () => {
     const projector = new CanonicalToAtprotoProjector();
 
     const intent = await translator.translate(
-      makeCreateNote({ canReply: {}, canQuote: { automaticApproval: PUBLIC_AUDIENCE } }),
+      makeCreateNote({ canReply: { automaticApproval: "https://example.com/users/alice" }, canQuote: { automaticApproval: PUBLIC_AUDIENCE } }),
       translationContext,
     );
     expect(intent?.kind).toBe("PostCreate");
@@ -371,7 +369,7 @@ describe("canonical → AT: gate record emission", () => {
     expect(gateCmd?.rkey).toBe(postCmd?.rkey);
   });
 
-  it("emits a threadgate record for canReply:followers with followingRule", async () => {
+  it("emits a threadgate record for canReply:followers with followerRule", async () => {
     const aliasStore = new InMemoryAtAliasStore();
     const { translationContext, projectionContext } = createProtocolBridgeContexts(
       createIdentityRepo() as any,
@@ -397,7 +395,8 @@ describe("canonical → AT: gate record emission", () => {
     const gateCmd = result.commands.find((c) => c.collection === "app.bsky.feed.threadgate");
     expect(gateCmd).toBeDefined();
     expect((gateCmd?.record as any)?.allow).toEqual([
-      { $type: "app.bsky.feed.threadgate#followingRule" },
+      { $type: "app.bsky.feed.threadgate#followerRule" },
+      { $type: "app.bsky.feed.threadgate#mentionRule" },
     ]);
     // Gate rkey must equal the post rkey.
     const postCmd = result.commands.find((c) => c.collection === "app.bsky.feed.post");
@@ -448,7 +447,7 @@ describe("canonical → AT: gate record emission", () => {
     const projector = new CanonicalToAtprotoProjector();
 
     const intent = await translator.translate(
-      makeCreateNote({ canReply: {}, canQuote: {} }),
+      makeCreateNote({ canReply: { automaticApproval: "https://example.com/users/alice" }, canQuote: {} }),
       translationContext,
     );
     expect(intent?.kind).toBe("PostCreate");
@@ -489,7 +488,7 @@ describe("canonical → AT: gate record emission", () => {
     const projector = new CanonicalToAtprotoProjector();
 
     const intent = await translator.translate(
-      makeCreateNote({ canReply: {}, canQuote: {} }),
+      makeCreateNote({ canReply: { automaticApproval: "https://example.com/users/alice" }, canQuote: {} }),
       translationContext,
     );
     expect(intent?.kind).toBe("PostCreate");
@@ -558,7 +557,7 @@ function makePostgateEnvelope(
 }
 
 describe("AT gate records → canonical translation", () => {
-  it("BskyThreadgateTranslator: followingRule → canReply:followers", async () => {
+  it("BskyThreadgateTranslator: followingRule → canReply:following", async () => {
     const aliasStore = new InMemoryAtAliasStore();
     const { translationContext } = createProtocolBridgeContexts(
       createIdentityRepo() as any,
@@ -576,7 +575,7 @@ describe("AT gate records → canonical translation", () => {
     expect(intent?.kind).toBe("PostInteractionPolicyUpdate");
     if (!intent || intent.kind !== "PostInteractionPolicyUpdate") return;
 
-    expect(intent.canReply).toBe("followers");
+    expect(intent.canReply).toBe("following");
     // canQuote absent (threadgate only concerns reply policy)
     expect(intent.canQuote).toBeUndefined();
     // object should point to the post, not the gate record
@@ -727,7 +726,7 @@ describe("AT gate records → canonical translation", () => {
 
     expect(intent?.kind).toBe("PostInteractionPolicyUpdate");
     if (!intent || intent.kind !== "PostInteractionPolicyUpdate") return;
-    expect(intent.canReply).toBe("followers");
+    expect(intent.canReply).toBe("following");
     expect(intent.object.atUri).toBe("at://did:plc:alice/app.bsky.feed.post/abc123");
   });
 });
@@ -767,16 +766,17 @@ describe("canonical PostInteractionPolicyUpdate → AP", () => {
 
     const object = activity.object as Record<string, unknown>;
     expect(object["type"]).toBe("Note");
-    // canReply:followers → automaticApproval = followers URI
+    // canReply:following → the author and the accounts they follow
     const policy = object["interactionPolicy"] as Record<string, unknown>;
-    expect((policy["canReply"] as any)?.automaticApproval).toBe(
-      "https://example.com/users/alice/followers",
-    );
+    expect((policy["canReply"] as any)?.automaticApproval).toEqual([
+      "https://example.com/users/alice",
+      "https://example.com/users/alice/following",
+    ]);
     // canQuote absent in intent → defaults to "everyone"
     expect((policy["canQuote"] as any)?.automaticApproval).toBe(PUBLIC_AUDIENCE);
   });
 
-  it("emits an empty canReply object when canReply:nobody is updated", async () => {
+  it("names the author alone when canReply:nobody is updated", async () => {
     const aliasStore = new InMemoryAtAliasStore();
     const { translationContext, projectionContext } = createProtocolBridgeContexts(
       createIdentityRepo() as any,
@@ -798,7 +798,7 @@ describe("canonical PostInteractionPolicyUpdate → AP", () => {
 
     const object = (result.commands[0] as any).activity.object as Record<string, unknown>;
     const policy = object["interactionPolicy"] as Record<string, unknown>;
-    expect(policy["canReply"]).toEqual({});
+    expect(policy["canReply"]).toEqual({ automaticApproval: ["https://example.com/users/alice"] });
   });
 });
 
@@ -840,6 +840,7 @@ describe("canonical PostInteractionPolicyUpdate → AT", () => {
     expect(cmd.rkey).toBe("testrkey1");
     expect((cmd.record as any)?.allow).toEqual([
       { $type: "app.bsky.feed.threadgate#followingRule" },
+      { $type: "app.bsky.feed.threadgate#mentionRule" },
     ]);
   });
 
