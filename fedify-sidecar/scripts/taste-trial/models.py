@@ -224,6 +224,15 @@ for q in QUESTIONS:
         unsure = a.max(1) < cut; g = np.where(unsure, b.argmax(1), a.argmax(1)) == TRUE[q]
         if ok.any(): say(f"{q:8}numbers, and {STUDENTS[-1]} where under {cut} sure: {100*g[ok].mean():.0f}% right, it reads {100*unsure.mean():.0f}% of posts")
 
+# ---- how fast the small language models are without a graphics card, as on Paper's server
+print("\n== On two processor threads")
+for s in STUDENTS:
+    server(s, "-np", "1", "-c", "4096", "-t", "2", "-tb", "2", "--jinja", gpu=False); took = []
+    for i in np.where(has)[0][:4 if QUICK else 8].tolist(): t = time.time(); [read_one(i, q, True) for q in QUESTIONS]; took.append(time.time() - t)
+    rss = int(subprocess.run("ps -o rss= -C llama-server | sort -n | tail -1", shell=True, capture_output=True, text=True).stdout or 0) / 1e6
+    say(f"{s}: {np.median(took):.1f} s for a post's three answers, {rss:.1f} GB of memory")
+clock("processor")
+
 # ---- made-up readers
 print("\n== Made-up readers: chance that a wanted post ranks above an unwanted one (0.5 is a coin toss)")
 S, K, T = TRUE["subject"], TRUE["kind"], TRUE["tone"]; NEWS, SPORT, FILM, MUSIC, GAMES, TECH, SCI, ARTS, LIFE, ANIMALS = range(10)
@@ -267,11 +276,4 @@ for way in ways: say(f"{way:42}", "  ".join(f"{k:2} each {np.mean([np.mean(v) fo
 print("\nWith 5 taps each")
 for reader in READERS: say(f"{reader:30}", "  ".join(f"{w}: {np.mean(table[reader, 5, w]):.2f}" for w in ways if (reader, 5, w) in table))
 
-# ---- how fast the small language models are without a graphics card, as on Paper's server
-print("\n== On two processor threads")
-for s in STUDENTS:
-    server(s, "-np", "1", "-c", "4096", "-t", "2", "-tb", "2", "--jinja", gpu=False); took = []
-    for i in np.where(has)[0][:4 if QUICK else 8].tolist(): t = time.time(); [read_one(i, q, True) for q in QUESTIONS]; took.append(time.time() - t)
-    rss = int(subprocess.run("ps -o rss= -C llama-server | sort -n | tail -1", shell=True, capture_output=True, text=True).stdout or 0) / 1e6
-    say(f"{s}: {np.median(took):.1f} s for a post's three answers, {rss:.1f} GB of memory")
 subprocess.run(["pkill", "-f", "llama-server"]); clock("done")
