@@ -10,20 +10,20 @@ import { Client } from "@opensearch-project/opensearch";
 import { createSearchIndexerService } from "../../search/service/SearchIndexerService.js";
 import type { OutboxIntent } from "../../queue/sidecar-redis-queue.js";
 
-assert.equal(process.env.MANAGED_EVENT_MARKER_DISPOSABLE,"confirmed");
-assert.equal(process.env.NODE_ENV,"development");
-const redisUrl=process.env.MANAGED_EVENT_REDIS_URL!;
-const broker=process.env.MANAGED_EVENT_BROKER!;
-const location=process.env.OPENSEARCH_URL!;
+assert.equal(process.env["MANAGED_EVENT_MARKER_DISPOSABLE"],"confirmed");
+assert.equal(process.env["NODE_ENV"],"development");
+const redisUrl=process.env["MANAGED_EVENT_REDIS_URL"]!;
+const broker=process.env["MANAGED_EVENT_BROKER"]!;
+const location=process.env["OPENSEARCH_URL"]!;
 assert.equal(new URL(redisUrl).hostname,"127.0.0.1");
 assert.equal(broker,"127.0.0.1:30502");
 assert.equal(location,"http://127.0.0.1:19200");
-const positive=process.env.MANAGED_EVENT_CONSENT_POSITIVE==="confirmed";
-const evidence=JSON.parse(await readFile(process.env.MANAGED_EVENT_EVIDENCE!,"utf8")) as {intent:OutboxIntent,topics:string[]};
+const positive=process.env["MANAGED_EVENT_CONSENT_POSITIVE"]==="confirmed";
+const evidence=JSON.parse(await readFile(process.env["MANAGED_EVENT_EVIDENCE"]!,"utf8")) as {intent:OutboxIntent,topics:string[]};
 const {intent}=evidence;
 const object=JSON.parse(intent.activity).object;
-const readyFile=process.env.MANAGED_CONSUMER_READY!;
-const group=process.env.MANAGED_CONSUMER_GROUP!;
+const readyFile=process.env["MANAGED_CONSUMER_READY"]!;
+const group=process.env["MANAGED_CONSUMER_GROUP"]!;
 const topic=group+".firehose",tomb=group+".tombstone",dlq=group+".dlq";
 const marker="search:completed-outbox-intent:v1:"+intent.intentId;
 assert.ok(group.startsWith("fixture.managed-search."));
@@ -78,7 +78,7 @@ if(process.argv[2]==="consume"){
     if(messages.length===2)batchSeen=true;
     return originalGroup(messages,payload);
   };
-  if(process.env.MANAGED_CONSUMER_CRASH==="confirmed"){
+  if(process.env["MANAGED_CONSUMER_CRASH"]==="confirmed"){
     const originalMark=seam.markCompleted.bind(service);
     seam.markCompleted=async(t:string,id:string)=>{
       if(t===topic&&id===intent.intentId){
