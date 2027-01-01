@@ -293,6 +293,11 @@ describe("Inbound worker — conversation backfill", () => {
       expect(received[1]!.body).toMatchObject({ type: "Create", actor: AUTHOR, object: { id: POST } });
       expect(JSON.parse(String(received[0]!.headers["x-origin-counts"]))).toMatchObject(counts);
       expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+      // Where a post was before its author moved here, both ways.
+      expect(received[0]!.headers["x-original-post"]).toBeUndefined();
+      const original = "https://old.example/users/alice/statuses/1";
+      for (const onlyIfKnown of [true, false]) expect(await worker.passOwnPost(note(), counts, { onlyIfKnown, original })).toBe(true);
+      expect(received.splice(2).map(({ headers }) => headers["x-original-post"])).toEqual([original, original]);
 
       expect(await worker.passOwnPost(note({ to: [`${AUTHOR}/followers`], cc: [] }), counts, { onlyIfKnown: true })).toBe(false);
       expect(received).toHaveLength(2);
