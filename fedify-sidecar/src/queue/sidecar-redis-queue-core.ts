@@ -1206,7 +1206,8 @@ export class RedisStreamsQueue {
   // Domain Control (Blocklist, Rate Limiting, Concurrency)
   // ==========================================================================
 
-  async isDomainBlocked(domain: string): Promise<boolean> {
+  async isDomainBlocked(host: string): Promise<boolean> {
+    const domain = host.replace(/\.$/, "");
     // Server block lists (suspend) first: in memory, subdomains included.
     if (isFederationSuspended(domain)) return true;
     if (!this.isConnected) throw new Error("Queue not connected");

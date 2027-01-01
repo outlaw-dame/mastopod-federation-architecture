@@ -505,7 +505,7 @@ export class RemoteFetchService {
     }
     if (url.protocol !== "https:" && url.protocol !== "http:") return { ok: false, status: 400, reason: "invalid-url" };
     if (url.username || url.password) return { ok: false, status: 400, reason: "invalid-url" };
-    const host = url.hostname.toLowerCase();
+    const host = url.hostname.toLowerCase().replace(/\.$/, "");
     if (await this.deps.isDomainBlocked(host)) return { ok: false, status: 403, reason: "domain-blocked" };
     if (this.deps.subjectPolicy) {
       const verdict = await this.deps.subjectPolicy({ url: url.href, actorUri: url.href, originHost: host });
@@ -546,6 +546,10 @@ export class RemoteFetchService {
         const verdict = await check(ref);
         if (verdict === "too-many") return tooMany;
         if (verdict) return verdict;
+      }
+      // Its words are read where they stand, as one text.
+      if (await this.holdsRefusedPost({ id: result.finalUrl, type: "Note", mediaType: "text/plain", content: result.text })) {
+        return { ok: false, status: 403, reason: "policy" };
       }
       return result;
     }

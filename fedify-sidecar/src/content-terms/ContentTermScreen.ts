@@ -93,6 +93,7 @@ export class ContentTermScreen {
     private readonly redis: Pick<Redis, "hincrby" | "hgetall" | "hset"> | null = null,
     private readonly sense: Pick<TermSense, "isSexual"> | null = null,
     private readonly harm: HarmCheck | null = null,
+    private readonly emptyMeant = process.env["CONTENT_TERMS_ALLOW_EMPTY"] === "true",
   ) {
     this.counts = new RedisCounts(redis, CONTENT_TERM_HITS_KEY);
   }
@@ -145,7 +146,8 @@ export class ContentTermScreen {
 
   /**
    * What stands in the way of the listed words, in words. An operator without a list has no problem; one whose list
-   * was there before and is gone does, until they set it again or say CONTENT_TERMS_MODE=off.
+   * was there before and is gone does, until they set it again or say that it is meant: CONTENT_TERMS_ALLOW_EMPTY=true,
+   * or CONTENT_TERMS_MODE=off for no words at all.
    */
   async problems(): Promise<string[]> {
     if (this.filter.config.mode === "off") return [];
@@ -159,7 +161,7 @@ export class ContentTermScreen {
       // Words moved from one kind to another leave the total as it was.
       const fewer = this.filter.terms.length < tiers.reduce((sum, tier) => sum + had(tier), 0);
       for (const tier of tiers) {
-        if (fewer && now[tier] === 0 && had(tier) > 0) found.add(`the list of ${TIER_NAMES[tier]} is empty and held ${had(tier)} before`);
+        if (!this.emptyMeant && fewer && now[tier] === 0 && had(tier) > 0) found.add(`the list of ${TIER_NAMES[tier]} is empty and held ${had(tier)} before`);
       }
       if (found.size === 0) await this.redis.hset(CONTENT_TERM_SIZES_KEY, ...tiers.flatMap((tier) => [tier, String(now[tier])]));
     }

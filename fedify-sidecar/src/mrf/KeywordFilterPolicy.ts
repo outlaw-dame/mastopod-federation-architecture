@@ -67,8 +67,8 @@ function tagsFor(text: string, supplied: readonly string[] = []): string[] {
 }
 
 /** The texts a rule that ignores case is looked for in when the post disguises its words (see Disguise.ts). */
-const undisguised = (text: string) =>
-  unmask(text, (character) => character.normalize("NFKC").toLowerCase()).map((version) => version.text);
+const undisguised = (text: string, post: string = text) =>
+  unmask(text, (character) => character.normalize("NFKC").toLowerCase(), post).map((version) => version.text);
 
 /** `others`: the text with its disguises undone; a case-sensitive rule asks for exact letters, so it reads only the text itself. */
 function literalMatch(rule: KeywordRule, text: string, tags: string[], others: readonly string[]): MatchResult | null {
@@ -98,7 +98,7 @@ export async function evaluateKeywordFilter(
   const text = (input.text ?? "").slice(0, MAX_TEXT).normalize("NFC");
   const others = undisguised(text);
   const tags = [...new Set([...tagsFor(text, input.hashtags), ...others.flatMap((other) => tagsFor(other)),
-    ...tagsFor("", (input.hashtags ?? []).flatMap(undisguised))])];
+    ...tagsFor("", (input.hashtags ?? []).flatMap((tag) => undisguised(tag, [text, ...(input.hashtags ?? [])].join("\n"))))])];
   if (!text && !tags.length) return null;
 
   const moduleConfig = await mrfStore.getModuleConfig("keyword-filter");

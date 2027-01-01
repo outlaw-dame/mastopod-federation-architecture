@@ -16,7 +16,8 @@
  */
 
 import { htmlToText } from "../utils/htmlToText.js";
-import { unmask } from "./Disguise.js";
+import { activityTypes } from "../utils/activityTypes.js";
+import { hasLettersEnough, unmask } from "./Disguise.js";
 
 export { htmlToText };
 
@@ -77,10 +78,10 @@ export function foldText(value: string): string {
   return value.normalize("NFKD").replace(/\p{M}+/gu, "").toLowerCase();
 }
 
-/** Stand-in characters inside words become letters ("c0ck" -> "cock"); a plain number stays as it is. */
+/** Stand-in characters inside words become letters ("c0ck" -> "cock"); a number or a name like "A55" stays as it is. */
 function foldStandIns(folded: string): string {
   return folded.replace(/[\p{L}\p{N}@$]+/gu, (word) =>
-    /\p{L}/u.test(word) ? word.replace(/[013457@$]/g, (ch) => STAND_INS[ch] ?? ch) : word);
+    hasLettersEnough(word) ? word.replace(/[013457@$]/g, (ch) => STAND_INS[ch] ?? ch) : word);
 }
 
 /** Markdown emphasis, which disappears when a post is shown ("blocked**word**" renders as one word). */
@@ -146,10 +147,10 @@ export function hashtagKey(tag: string): string {
   return foldText(tag.replace(/^#+/u, "")).replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
-/** Every key a hashtag may stand for: as written, and with its disguises undone. */
-function hashtagKeys(tag: string): string[] {
+/** Every key a hashtag may stand for: as written, and with its disguises undone as its post has them. */
+function hashtagKeys(tag: string, post: string): string[] {
   const bare = tag.replace(/^#+/u, "");
-  return [hashtagKey(tag), ...unmask(bare, foldText).map(({ text }) => text.replace(/[^\p{L}\p{N}]+/gu, ""))];
+  return [hashtagKey(tag), ...unmask(bare, foldText, post).map(({ text }) => text.replace(/[^\p{L}\p{N}]+/gu, ""))];
 }
 
 const ESCAPE = /[.*+?^${}()|[\]\\]/g;
@@ -236,12 +237,11 @@ export class ContentTermFilter {
   private *matches(input: ContentTermInput, wanted: (term: ContentTerm) => boolean): Generator<ContentTermMatch> {
     const terms = this.config.mode === "off" ? [] : this.terms.filter(wanted);
     if (terms.length === 0) return;
-    const tagKeys = new Set<string>();
-    for (const tag of (input.hashtags ?? []).slice(0, MAX_TAGS)) {
-      if (typeof tag === "string" && tag.length <= 200) for (const key of hashtagKeys(tag)) tagKeys.add(key);
-    }
     const joined = input.texts.filter((text): text is string => typeof text === "string" && text.length > 0)
       .join("\n").slice(0, MAX_TEXT);
+    const tags = (input.hashtags ?? []).slice(0, MAX_TAGS).filter((tag) => typeof tag === "string" && tag.length <= 200);
+    const post = [joined, ...tags].join("\n");
+    const tagKeys = new Set(tags.flatMap((tag) => hashtagKeys(tag, post)));
     const folded = joined ? foldText(joined) : "";
     const variants = folded ? [...new Set([...spellings(folded), ...unmaskedSpellings(joined).map((spelling) => spelling.text)])] : [];
     for (const term of terms) {
@@ -280,14 +280,17 @@ const POST_TYPES = new Set(["Note", "Article", "Page", "Question", "Event", "Ima
 
 /** Text, content warning, title, alt text and hashtags of an ActivityPub post (the object of the activity, or the object itself). */
 export function activityPubTermFields(activity: Record<string, unknown>): { texts: string[]; hashtags: string[] } {
-  // Reports quote what they report, and removals carry no post: neither is screened.
-  if (NOT_SCREENED.has(String(activity["type"] ?? ""))) return { texts: [], hashtags: [] };
-  const inner = activity["object"];
-  const object = inner && typeof inner === "object" && !Array.isArray(inner)
-    ? inner as Record<string, unknown>
-    : activity;
+  let object = activity;
+  // A community passes on the activity that brought the post (Announce of a Create), so the post is two levels in.
+  for (let level = 0; level < 3; level += 1) {
+    // Reports quote what they report, and removals carry no post: neither is screened.
+    if (activityTypes(object).some((type) => NOT_SCREENED.has(type))) return { texts: [], hashtags: [] };
+    const inner = Array.isArray(object["object"]) && object["object"].length === 1 ? object["object"][0] : object["object"];
+    if (!inner || typeof inner !== "object" || Array.isArray(inner)) break;
+    object = inner as Record<string, unknown>;
+  }
   // Only posts are screened: a profile update (Person, Service, Group) or a collection is not a post.
-  if (!POST_TYPES.has(String(object["type"] ?? ""))) return { texts: [], hashtags: [] };
+  if (!activityTypes(object).some((type) => POST_TYPES.has(type))) return { texts: [], hashtags: [] };
   const texts: string[] = [];
   // Content that isn't HTML (text/plain, text/markdown) is shown as written, so it is read as written.
   const isHtml = (mediaType: unknown) => {

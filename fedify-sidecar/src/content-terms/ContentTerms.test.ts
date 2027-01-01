@@ -48,13 +48,17 @@ describe("content terms", () => {
     const filter = enforce();
     const disguised = {
       "zero-width space": "c\u200bo\u200bck", "soft hyphen": "co\u00adck", "word joiner": "co\u2060ck", "zero-width joiner": "co\u200dck",
-      "variation selector": "co\ufe0fck", "Cyrillic o": "c\u043eck", "Cyrillic throughout": "\u0441\u043e\u0441\u043a", "Greek o": "c\u03bfck",
+      "variation selector": "co\ufe0fck", "Cyrillic o": "c\u043eck", "Cyrillic throughout": "what a \u0441\u043e\u0441\u043a, look", "Greek o": "c\u03bfck",
       "small capitals": "\u1d04\u1d0f\u1d04\u1d0b", "boxed letters": "\u{1f172}\u{1f17e}\u{1f172}\u{1f17a}", "set apart": "a big c o c k here",
-      "dots between": "c.o.c.k", "slashed o": "c\u00f8ck", "several at once": "\u0441 \u200b0 c \u043a",
+      "dots between": "c.o.c.k", "several at once": "look: \u0441 \u200b0 c \u043a", "beside a word of one letter": "what a c o c k",
+      "before one": "c o c k I said", "wide apart": "c     o     c     k",
     };
     for (const [how, text] of Object.entries(disguised)) expect(hit(filter, text)?.term.key, how).toBe("cock");
     expect(hit(filter, "", ["#l\u043elicon"])?.term.key).toBe("lolicon");
     expect(hit(filter, "", ["lol\u200bicon"])?.term.key).toBe("lolicon");
+    // A word written in another alphabet, with something hidden in it.
+    const russian = new ContentTermFilter(resolveContentTermConfig({ CONTENT_TERMS: "\u0441\u0443\u043a\u0430", CONTENT_TERMS_MODE: "enforce" }));
+    expect(hit(russian, "\u0441\u200b\u0443\u043a\u0430")).not.toBeNull();
     const html = activityPubTermFields({ type: "Create", object: { type: "Note", content: "<p>loli&shy;con and loli&ZeroWidthSpace;con</p>" } });
     expect(filter.match(html)?.term.key).toBe("lolicon");
   });
@@ -64,8 +68,18 @@ describe("content terms", () => {
     for (const text of [
       // Real words that look like Latin ones, in posts with other words of their language.
       "\u041c\u043e\u0439 \u0441\u043e\u0441\u043e \u0438 \u0440\u043e\u0440 \u0437\u0434\u0435\u0441\u044c", "\u03c4\u03bf \u03c1\u03bf\u03c1 \u03ba\u03b1\u03b9 \u03b8\u03ac\u03bb\u03b1\u03c3\u03c3\u03b1",
+      // Short ones with nothing else to tell by, a mention or an address aside.
+      "\u0441\u043e\u0441\u043e", "@anna@mastodon.social \u0440\u043e\u0440 https://example.com/a-doodle-doo", "c\u00f8ck",
       "the U S A and the N B A", "a \u{1f468}\u200d\u{1f469}\u200d\u{1f467} family", "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", "document\u200bation", "A. B. Cummings",
     ]) expect(hit(filter, text), text).toBeNull();
+    // A hashtag is read with its post.
+    expect(hit(filter, "\u041c\u043e\u0439 \u0434\u0435\u043d\u044c", ["#\u0440\u043e\u0440"])).toBeNull();
+    expect(hit(filter, "look at this", ["#\u0440\u043e\u0440"])).not.toBeNull();
+    const numbers = new ContentTermFilter(resolveContentTermConfig({ CONTENT_TERMS: "ass, hore, boobs", CONTENT_TERMS_MODE: "enforce" }));
+    for (const text of ["went for a 5.5 mile run", "I'd give it a 5/5 rating", "control A.5.5 applies", "my Galaxy A55", "at h\u00f8re det"]) {
+      expect(hit(numbers, text), text).toBeNull();
+    }
+    for (const text of ["b00b5", "a s s", "a$$"]) expect(hit(numbers, text), text).not.toBeNull();
   });
 
   it("finds where a disguised word stands, for the model to read around it", () => {
@@ -107,6 +121,12 @@ describe("content terms", () => {
         tag: [{ type: "Hashtag", name: "#Gooner" }],
       },
     });
+    // As a community passes it on, and with its types written the long way.
+    const post = { type: ["as:Note", "x"], content: "<p>pegging</p>" };
+    for (const activity of [{ type: "Announce", object: { type: "Create", object: post } }, { type: "as:Create", object: [post] }]) {
+      expect(activityPubTermFields(activity).texts.join("").trim()).toBe("pegging");
+    }
+    expect(activityPubTermFields({ type: "Announce", object: { type: "Undo", object: post } }).texts).toEqual([]);
     expect(fields.texts.join(" ")).toContain("pegging");
     expect(fields.texts.join(" ")).toContain("creampie");
     expect(fields.hashtags).toEqual(["#Gooner"]);

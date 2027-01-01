@@ -104,6 +104,16 @@ describe("a blocked server, a limited server and a listed word at every way in",
     // A limited server's posts still reach the people who follow its accounts.
     expect(await arrives(create(LIMITED), `https://${LIMITED}/users/a`)).toBe("accepted");
     expect(await arrives(boost("https://friend.example/notes/1"), FRIEND)).toBe("accepted");
+    // However it is written: the types, the ids, a host with its closing dot, a post passed on inside its activity.
+    for (const activity of [
+      { ...boost(`https://${BLOCKED}/notes/1`), type: ["x", "as:Announce"] },
+      boost({ "@id": `https://${BLOCKED}/notes/1` }),
+      boost(`https://${BLOCKED}./notes/1`),
+      boost({ ...create(BLOCKED), id: "https://friend.example/activities/3" }),
+      { ...create("friend.example"), object: note(BLOCKED) },
+    ]) expect(await arrives(activity, FRIEND), JSON.stringify(activity)).toBe("server-block");
+    expect(await arrives(create(`${BLOCKED}.`), `https://${BLOCKED}./users/a`)).toBe("server-block");
+    expect(await arrives(boost(Array.from({ length: 21 }, (_, n) => `https://friend.example/notes/${n}`)), FRIEND)).toBe("malformed");
   });
 
   it("activities delivered straight to a Pod, asked about by the Pod provider", async () => {

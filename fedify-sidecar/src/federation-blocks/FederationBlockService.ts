@@ -237,7 +237,13 @@ export class FederationBlockService {
     // Lists, severities or the allow list set differently since the last refresh apply now, not at the next one.
     const changed = (await this.redis.get(KEYS.configured).catch(() => null)) !== this.fingerprint();
     if (!lastRefresh || changed || this.now() - lastRefresh >= this.config.refreshIntervalMs) {
-      void this.refresh().catch((error) => this.logError("refresh", error));
+      void this.refresh().then(({ ran }) => {
+        // Another process, or one that stopped halfway, holds the lock: once that has run out, this one looks again.
+        if (ran) return;
+        const again = setTimeout(() => void this.refresh().catch((error) => this.logError("refresh", error)), LOCK_TTL_MS + 5_000);
+        again.unref?.();
+        this.timers.push(again);
+      }).catch((error) => this.logError("refresh", error));
     }
     const jitter = Math.floor(Math.random() * 60_000);
     this.timers.push(

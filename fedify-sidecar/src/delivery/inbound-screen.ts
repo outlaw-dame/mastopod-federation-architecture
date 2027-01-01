@@ -6,7 +6,7 @@
  * a moderation rule or a listed word holds whichever address a server knows.
  *
  * In this order, the first refusal wins:
- *   1. server blocks: the sender's server, and for a boost the server of the post it passes on
+ *   1. server blocks: the sender's server, and the server of the post it brings or passes on
  *   2. posts this server's moderators took down
  *   3. subject rules (moderation blocks and suspensions of an account or a domain)
  *   4. listed words, then the spam rules of the MRF (reputation, fingerprint, keywords, link domains)
@@ -14,6 +14,7 @@
 import type { MRFAdminStore } from "../admin/mrf/store.js";
 import { evaluateActivityPubSubjectPolicy } from "../mrf/ActivityPubSubjectPolicy.js";
 import type { SpamDecision, SpamEvaluator } from "../mrf/SpamEvaluator.js";
+import { activityTypes } from "../utils/activityTypes.js";
 import { audienceIncludesPublic } from "../utils/searchConsent.js";
 
 type Json = Record<string, unknown>;
@@ -31,6 +32,7 @@ export interface InboundScreenDeps {
 
 export type InboundRefusal =
   | { by: "server-block"; host: string; of: "sender" | "post" }
+  | { by: "malformed"; objects: number }
   | { by: "moderator-removed"; objectId: string }
   | { by: "subject-policy"; decision: SubjectDecision }
   | { by: "spam"; decision: SpamDecision };
@@ -43,30 +45,33 @@ export function activityVisibility(activity: Json): "public" | "unlisted" | "fol
 }
 
 function idOf(value: unknown): string | null {
-  const id = value && typeof value === "object" && !Array.isArray(value) ? (value as Json)["id"] : value;
+  const id = value && typeof value === "object" && !Array.isArray(value) ? (value as Json)["id"] ?? (value as Json)["@id"] : value;
   return typeof id === "string" ? id : null;
 }
 
 function hostOf(uri: string): string | null {
   try {
-    return new URL(uri).hostname.toLowerCase() || null;
+    return new URL(uri).hostname.toLowerCase().replace(/\.$/, "") || null;
   } catch {
     return null;
   }
 }
 
-/** Who a boosted post is from: its own address, and its authors when the boost carries the post. */
-function boostedBy(object: unknown): Array<{ uri: string; host: string }> {
+const BRINGS_A_POST = new Set(["Create", "Update", "Announce", "Add"]);
+/** One activity brings one post; a few servers group several. */
+const MAX_OBJECTS = 20;
+
+/** Who a post is from: its own address and its authors. For an activity that is passed on, also its sender and its post. */
+function sourcesOf(object: unknown, level = 0): Array<{ uri: string; host: string }> {
   const found = new Map<string, string>();
-  for (const post of Array.isArray(object) ? object.slice(0, 20) : [object]) {
-    const stated = post && typeof post === "object" ? (post as Json)["attributedTo"] : null;
-    for (const from of [post, ...(Array.isArray(stated) ? stated.slice(0, 20) : [stated])]) {
-      const uri = idOf(from);
-      const host = uri && hostOf(uri);
-      if (uri && host) found.set(uri, host);
-    }
+  const body = object && typeof object === "object" && !Array.isArray(object) ? object as Json : {};
+  for (const from of [object, ...[body["attributedTo"], body["actor"]].flatMap((stated) => Array.isArray(stated) ? stated.slice(0, MAX_OBJECTS) : [stated])]) {
+    const uri = idOf(from);
+    const host = uri && hostOf(uri);
+    if (uri && host) found.set(uri, host);
   }
-  return [...found].map(([uri, host]) => ({ uri, host }));
+  const within = level < 2 && body["object"] ? sourcesOf(body["object"], level + 1) : [];
+  return [...[...found].map(([uri, host]) => ({ uri, host })), ...within];
 }
 
 const stops = (action: string) => action === "filter" || action === "reject";
@@ -77,20 +82,22 @@ export async function screenInboundActivity(
   input: { activity: Json; actorUri: string; requestId: string },
 ): Promise<InboundRefusal | null> {
   const { activity, actorUri, requestId } = input;
-  const type = String(Array.isArray(activity["type"]) ? activity["type"][0] : activity["type"] ?? "");
+  const types = activityTypes(activity);
+  const brings = types.some((type) => BRINGS_A_POST.has(type));
   const activityId = typeof activity["id"] === "string" ? activity["id"] : requestId;
   const senderHost = hostOf(actorUri);
 
   if (senderHost && await deps.isDomainBlocked(senderHost)) return { by: "server-block", host: senderHost, of: "sender" };
-  const boosted = type === "Announce" ? boostedBy(activity["object"]) : [];
-  for (const { host } of boosted) {
+  const objects = Array.isArray(activity["object"]) ? activity["object"] : [activity["object"]];
+  if (brings && objects.length > MAX_OBJECTS) return { by: "malformed", objects: objects.length };
+  const posts = new Map((brings ? objects.flatMap((object) => sourcesOf(object)) : []).map(({ uri, host }) => [uri, host]));
+  for (const host of new Set(posts.values())) {
     if (await deps.isDomainBlocked(host)) return { by: "server-block", host, of: "post" };
   }
 
-  if (deps.isRemovedObject && (type === "Create" || type === "Update" || type === "Announce")) {
-    const objectId = idOf(activity["object"]);
-    if (objectId && await deps.isRemovedObject(objectId).catch(() => false)) {
-      return { by: "moderator-removed", objectId };
+  if (deps.isRemovedObject && brings) {
+    for (const objectId of new Set(objects.flatMap((object) => [idOf(object), idOf((object as Json | null)?.["object"])]))) {
+      if (objectId && await deps.isRemovedObject(objectId).catch(() => false)) return { by: "moderator-removed", objectId };
     }
   }
 
@@ -99,7 +106,9 @@ export async function screenInboundActivity(
   const store = deps.getMrfAdminStore?.() ?? null;
   const subjects = [
     { actorUri, actorWebId: actorWebId ?? undefined, originHost: senderHost ?? undefined },
-    ...boosted.map(({ uri, host }) => ({ actorUri: uri, actorWebId: uri, originHost: host })),
+    // What someone writes themselves is theirs; what they pass on may be by anyone, on their own server too.
+    ...[...posts].filter(([uri, host]) => uri !== actorUri && (host !== senderHost || types.includes("Announce")))
+      .map(([uri, host]) => ({ actorUri: uri, actorWebId: uri, originHost: host })),
   ];
   for (const subject of subjects) {
     const decision = await evaluateActivityPubSubjectPolicy(store, { activityId, ...subject, visibility }, { requestId });
@@ -123,9 +132,11 @@ export function describeRefusal(refusal: InboundRefusal): { stage: string; messa
     case "server-block":
       return {
         stage: refusal.of === "post" ? "boost_domain_blocked" : "domain_blocked",
-        message: refusal.of === "post" ? "Boost of a post from a blocked domain discarded" : "Activity from blocked domain discarded",
+        message: refusal.of === "post" ? "Activity with a post from a blocked domain discarded" : "Activity from blocked domain discarded",
         details: { blockedHost: refusal.host },
       };
+    case "malformed":
+      return { stage: "malformed", message: "Activity with too many objects discarded", details: { objects: refusal.objects } };
     case "moderator-removed":
       return { stage: "moderator_removed", message: "Activity on a post taken down by moderators discarded", details: {} };
     case "subject-policy": {
