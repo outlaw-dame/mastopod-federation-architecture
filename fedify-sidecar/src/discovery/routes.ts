@@ -42,13 +42,13 @@
  * POST /internal/discovery/tag-posts — takes in recent posts with a hashtag, for its page (TagPosts).
  *
  * POST /internal/discovery/feeds, search-feeds, feed-info — ATProto feeds to offer, by name, by address (FeedDirectory).
- * Those for adults only with "adult": true.
+ * Those for adults only with "adult": true; search-feeds answers "adultLeftOut": true where it left any out.
  * POST /internal/discovery/feed-posts — the posts of a feed someone opens, which are then taken in (FeedPosts).
  * POST /internal/discovery/feed-feedback — a reader's "more like this" or "less like this", for the feed's own server (FeedPosts.feedback).
  *
  * POST /internal/discovery/pack-suggestions — public starter packs and collections about those hashtags, on both
  * protocols, whose curators asked to be found (PackSuggestions). Same body, with "adult": true where packs for adults
- * may be among them (left out otherwise; pack-search takes it too):
+ * may be among them (left out otherwise; pack-search takes it too, and answers "adultLeftOut": true where it left any out):
  *   → { "packs": [{ uri, protocol, curator, curatorHandle, name, description, members, joined, tags }] }
  * POST /internal/discovery/popular-kits — popular starter kits on Loops (LoopsKits). { limit }
  *   → { "packs": [the same, with avatar and banner] }
@@ -487,7 +487,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     }
     const limit = typeof body["limit"] === "number" ? Math.min(MAX_PACK_LIMIT, Math.max(1, Math.floor(body["limit"]))) : 20;
     try {
-      return { packs: await packs.search(q, limit, body["adult"] === true) };
+      return await packs.search(q, limit, body["adult"] === true);
     } catch (error) {
       deps.logger?.error("discovery: pack search failed", { error: error instanceof Error ? error.message : String(error) });
       return reply.code(503).send({ error: "unavailable" });

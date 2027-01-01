@@ -11,6 +11,8 @@
  * (packChangeFromDocument); one that no longer is, is taken out. Loops' robots.txt keeps automated readers
  * out of its /api/, not out of these addresses.
  *
+ * What came of an hour's links is logged as counts, so that finding nothing can be told from failing to read.
+ *
  * Only the pack is kept. Neither the post nor who shared the link is stored or sent anywhere.
  *
  * `kits` is Loops' own list, for a server that Loops has given permission (DISCOVERY_LOOPS_KITS=true, LoopsKits): its
@@ -48,7 +50,9 @@ export class PackLinks {
   private working: Promise<void> | null = null;
   private hour = 0;
   private reads = 0;
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timers: ReturnType<typeof setInterval>[] = [];
+  private seen = { at: 0, ap: 0, links: 0, read: 0, kept: 0 };
+  private refused: Record<string, number> = {};
 
   constructor(private readonly deps: {
     ap: ApReader;
@@ -59,21 +63,39 @@ export class PackLinks {
     logger?: { warn(message: string, meta?: Record<string, unknown>): void; info?(message: string, meta?: Record<string, unknown>): void };
   }) {}
 
-  /** Puts Loops' list in the index now and once a day, where it may be read. */
+  /** Logs the counts once an hour, and puts Loops' list in the index now and once a day, where it may be read. */
   start(): void {
     const { kits } = this.deps;
-    if (!kits || this.timer) return;
+    if (this.timers.length) return;
+    this.every(HOUR_MS, () => this.report());
+    if (!kits) return;
     const read = () => void kits.list(MAX_READS)
       .then((list) => list.forEach(({ uri }) => this.note(uri)))
       .catch((error: unknown) => this.warn(error));
     read();
-    this.timer = setInterval(read, KITS_EVERY_MS);
-    this.timer.unref?.();
+    this.every(KITS_EVERY_MS, read);
+  }
+
+  private every(ms: number, run: () => void): void {
+    const timer = setInterval(run, ms);
+    timer.unref?.();
+    this.timers.push(timer);
+  }
+
+  /** Logs how many posts were looked at, how many links to packs they had, and what reading those came to. Called by start(); public for tests. */
+  report(): void {
+    this.deps.logger?.info?.("discovery: links to packs", { ...this.seen, refused: this.refused });
+    this.seen = { at: 0, ap: 0, links: 0, read: 0, kept: 0 };
+    this.refused = {};
+  }
+
+  private refuse(reason: string): void {
+    this.refused[reason] = (this.refused[reason] ?? 0) + 1;
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    for (const timer of this.timers) clearInterval(timer);
+    this.timers = [];
     this.waiting.clear();
   }
 
@@ -81,6 +103,7 @@ export class PackLinks {
   observeBlocks(blocks: unknown): void {
     try {
       if (!(blocks instanceof Uint8Array)) return;
+      this.seen.at += 1;
       const bytes = Buffer.from(blocks.buffer, blocks.byteOffset, blocks.byteLength);
       // Nearly every post stops here.
       if (!NEEDLES.some((part) => bytes.includes(part))) return;
@@ -97,7 +120,9 @@ export class PackLinks {
       if (!asArray(activity?.["type"]).some((type) => type === "Create" || type === "Update")) return;
       const post = record(asArray(activity!["object"])[0]);
       const content = post?.["content"];
-      if (!post || typeof content !== "string" || !NEEDLES.some((part) => content.includes(part.toString()))) return;
+      if (!post || typeof content !== "string") return;
+      this.seen.ap += 1;
+      if (!NEEDLES.some((part) => content.includes(part.toString()))) return;
       if (!audienceIncludesPublic(post["to"]) || hasPublicSearchOptOut(post)) return;
       for (const page of pagesInHtml(content)) this.note(page);
     } catch (error) {
@@ -111,7 +136,9 @@ export class PackLinks {
   }
 
   private note(page: string): void {
-    if (!mayBePack(page) || this.waiting.size >= MAX_WAITING) return;
+    if (!mayBePack(page)) return;
+    this.seen.links += 1;
+    if (this.waiting.size >= MAX_WAITING) return this.refuse("queue_full");
     this.waiting.add(page);
     this.working ??= this.work().catch((error: unknown) => this.warn(error)).finally(() => {
       this.working = null;
@@ -131,8 +158,9 @@ export class PackLinks {
     const now = (this.deps.now ?? Date.now)();
     const hour = Math.floor(now / HOUR_MS);
     if (hour !== this.hour) [this.hour, this.reads] = [hour, 0];
-    if (this.reads >= MAX_READS) return;
+    if (this.reads >= MAX_READS) return this.refuse("hourly_limit");
     this.reads += 1;
+    this.seen.read += 1;
     // Kept before the read, so that a link many people share at once is read once.
     await this.deps.cache.set(key, "1", "EX", RETRY_SECONDS);
 
@@ -149,17 +177,20 @@ export class PackLinks {
       }
     }
     // Not an answer about the page: a refusal of the moment.
+    if (!answer.ok) this.refuse(answer.status ? `http_${answer.status}` : answer.reason);
     if (!answer.ok && answer.status !== 404 && answer.status !== 410) return;
     await this.deps.cache.set(key, "1", "EX", ONCE_SECONDS);
-    if (!document) return;
+    if (!document) return answer.ok ? this.refuse("not_a_pack") : undefined;
     const curator = document["attributedTo"];
     const named = typeof curator === "string" ? curator : record(curator)?.["id"];
-    if (typeof named !== "string" || originOf(named) !== originOf(document["id"])) return;
+    if (typeof named !== "string" || originOf(named) !== originOf(document["id"])) return this.refuse("not_a_pack");
     const change = document["discoverable"] === true
       ? packChangeFromDocument(document, named, now)
       : { kind: "remove" as const, uri: String(document["id"]), by: named };
-    if (!change) return;
+    if (!change) return this.refuse("not_a_pack");
     await this.deps.index.apply(change);
+    if (change.kind === "upsert") this.seen.kept += 1;
+    else this.refuse("not_discoverable");
     // The server only: enough to see that packs are found, without naming who made one.
     this.deps.logger?.info?.("discovery: a shared pack was read", { server: new URL(String(document["id"])).host, kept: change.kind === "upsert" });
   }

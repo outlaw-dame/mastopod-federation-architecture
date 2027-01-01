@@ -70,6 +70,9 @@ function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
+/** What a search found, and whether packs for adults matched it and were left out. */
+export interface FoundPacks { packs: PackSuggestion[]; adultLeftOut: boolean }
+
 function labelled(value: unknown, adult: boolean): boolean {
   if (!Array.isArray(value)) return false;
   return value.some((label) => {
@@ -100,38 +103,42 @@ export class PackSuggestions {
   }) {}
 
   /** `adult`: packs for adults may be among them. */
-  suggest(tags: string[], limit: number, adult = false): Promise<PackSuggestion[]> {
-    return this.find(normalizeTags(tags), limit, false, adult);
+  async suggest(tags: string[], limit: number, adult = false): Promise<PackSuggestion[]> {
+    return (await this.find(normalizeTags(tags), limit, false, adult)).packs;
   }
 
-  /** Packs of every network that have all the words someone typed, best first. */
-  search(query: string, limit: number, adult = false): Promise<PackSuggestion[]> {
+  /** Packs of every network that have all the words someone typed, best first, and whether packs for adults were left out. */
+  search(query: string, limit: number, adult = false): Promise<FoundPacks> {
     return this.find(packSearchTerms(query), limit, true, adult);
   }
 
-  private async find(wanted: string[], limit: number, every: boolean, adult: boolean): Promise<PackSuggestion[]> {
+  private async find(wanted: string[], limit: number, every: boolean, adult: boolean): Promise<FoundPacks> {
     const size = Math.max(1, Math.min(MAX_PACK_LIMIT, Math.floor(limit) || 10));
-    if (!wanted.length) return [];
+    if (!wanted.length) return { packs: [], adultLeftOut: false };
 
-    const key = `discovery:packs:v3:${createHash("sha256").update(`${size}${every ? " all" : ""}${adult ? " adult" : ""}\n${[...wanted].sort().join("\n")}`).digest("hex")}`;
+    const key = `discovery:packs:v4:${createHash("sha256").update(`${size}${every ? " all" : ""}${adult ? " adult" : ""}\n${[...wanted].sort().join("\n")}`).digest("hex")}`;
     const hit = await this.deps.cache.get(key).catch(() => null);
     if (hit) {
       try {
-        const cached = JSON.parse(hit) as PackSuggestion[];
+        const cached = JSON.parse(hit) as FoundPacks;
         // Moderation as it stands now applies to a kept answer too.
-        const refused = await Promise.all(cached.map((pack) => screenRefuses(this.deps.screen, pack.curator, this.deps.logger)));
-        return cached.filter((_pack, index) => !refused[index]);
+        const refused = await Promise.all(cached.packs.map((pack) => screenRefuses(this.deps.screen, pack.curator, this.deps.logger)));
+        return { ...cached, packs: cached.packs.filter((_pack, index) => !refused[index]) };
       } catch { /* rebuild */ }
     }
     const now = this.deps.now ?? Date.now;
     const deadline = now() + (this.deps.budgetMs ?? 6000);
 
+    let adultLeftOut = false;
     const ranked: Ranked[] = [];
     for (const pack of await this.deps.index.candidates(wanted, PER_TERM, MAX_CANDIDATES)) {
       const matched = wanted.filter((tag) => (pack.terms[tag] ?? 0) > 0);
       if (!matched.length || (every && matched.length < wanted.length)) continue;
-      // An ActivityPub pack is judged by what its own server says now (stillPublic), which may no longer be adult.
-      if (!adult && pack.protocol === "at" && forAdults(pack)) continue;
+      // An ActivityPub pack is judged by what its own server says now (publicState), which may no longer be adult.
+      if (!adult && pack.protocol === "at" && forAdults(pack)) {
+        adultLeftOut = true;
+        continue;
+      }
       ranked.push({
         pack,
         match: matched.reduce((sum, tag) => sum + (pack.terms[tag] ?? 0), 0),
@@ -158,7 +165,11 @@ export class PackSuggestions {
           const entry = batch.find((r) => r.pack.uri === uri);
           const creator = record(v?.["creator"]);
           if (!entry || !v || creator?.["did"] !== entry.pack.curator) continue;
-          if (labelled(v["labels"], adult) || labelled(creator?.["labels"], adult)) continue;
+          if (labelled(v["labels"], true) || labelled(creator?.["labels"], true)) continue;
+          if (labelled(v["labels"], adult) || labelled(creator?.["labels"], adult)) {
+            adultLeftOut = true;
+            continue;
+          }
           const list = record(v["list"]);
           entry.members = count(v["listItemCount"]) ?? count(list?.["listItemCount"]);
           entry.joined = count(v["joinedAllTimeCount"]);
@@ -175,7 +186,9 @@ export class PackSuggestions {
     const apWorker = async () => {
       while (nextAp < apPacks.length && now() < deadline) {
         const entry = apPacks[nextAp++]!;
-        if (await this.stillPublic(entry, adult)) live.add(entry.pack.uri);
+        const state = await this.publicState(entry);
+        if (state === "public" || (state === "adult" && adult)) live.add(entry.pack.uri);
+        else if (state === "adult") adultLeftOut = true;
       }
     };
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, apPacks.length) }, apWorker));
@@ -217,40 +230,41 @@ export class PackSuggestions {
         joined: r.joined,
         tags: r.tags,
       }));
+    const found = { packs: result, adultLeftOut };
     // Keep only a complete answer, so a slow first ask doesn't fix a short list for ten minutes.
-    if (now() < deadline) await this.deps.cache.set(key, JSON.stringify(result), "EX", RESULT_TTL_SECONDS).catch(() => undefined);
-    return result;
+    if (now() < deadline) await this.deps.cache.set(key, JSON.stringify(found), "EX", RESULT_TTL_SECONDS).catch(() => undefined);
+    return found;
   }
 
   /**
    * Whether an ActivityPub pack is still public at its own server, read at most once an hour, and again once the pack
    * was updated here, so an older read never outweighs a newer change. One that is gone or no
-   * longer public is taken out of the index; one that can't be read just now is left out of this answer only, and so
-   * is one that is for adults by now, unless the answer may hold adult packs.
+   * longer public is taken out of the index; one that can't be read just now is left out of this answer only. "adult" is one
+   * that is public and for adults by now.
    */
-  private async stillPublic(entry: Ranked, adult: boolean): Promise<boolean> {
+  private async publicState(entry: Ranked): Promise<"public" | "adult" | null> {
     const { pack } = entry;
     const key = `discovery:packcheck:v3:${packKey(pack.uri).slice("disc:pack:v1:".length)}:${pack.updatedAt}`;
     const kept = await this.deps.cache.get(key).catch(() => null);
-    if (kept === "no") return false;
+    if (kept === "no") return null;
     if (kept) {
       const members = Number.parseInt(kept, 10);
       entry.stated = kept.includes("d");
       if (Number.isFinite(members) && members >= 0) entry.members = members;
-      return adult || !kept.includes("s");
+      return kept.includes("s") ? "adult" : "public";
     }
     let answer: Awaited<ReturnType<ApReader["fetch"]>>;
     try {
       answer = await this.deps.ap.fetch({ url: pack.uri, accept: "application/activity+json" });
     } catch {
-      return false;
+      return null;
     }
     if (!answer.ok) {
       if (ORIGIN_GONE_STATUSES.has(answer.status)) {
         await this.deps.index.remove(pack.uri, pack.curator).catch(() => undefined);
         await this.deps.cache.set(key, "no", "EX", ORIGIN_CHECK_TTL_SECONDS).catch(() => undefined);
       }
-      return false;
+      return null;
     }
     let sameDocument = false;
     try {
@@ -262,7 +276,7 @@ export class PackSuggestions {
     if (change?.kind !== "upsert" || change.pack.uri !== pack.uri) {
       await this.deps.index.remove(pack.uri, pack.curator).catch(() => undefined);
       await this.deps.cache.set(key, "no", "EX", ORIGIN_CHECK_TTL_SECONDS).catch(() => undefined);
-      return false;
+      return null;
     }
     entry.members = change.pack.members;
     entry.stated = record(answer.body)?.["discoverable"] === true;
@@ -273,6 +287,6 @@ export class PackSuggestions {
     if (now.sensitive !== pack.sensitive || now.name !== pack.name || now.description !== pack.description) await this.deps.index.correct(now).catch(() => undefined);
     const found = `${change.pack.members ?? "-"}${entry.stated ? "d" : ""}${adults ? "s" : ""}`;
     await this.deps.cache.set(key, found, "EX", ORIGIN_CHECK_TTL_SECONDS).catch(() => undefined);
-    return adult || !adults;
+    return adults ? "adult" : "public";
   }
 }

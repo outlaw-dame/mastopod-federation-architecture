@@ -296,13 +296,18 @@ export class FeedDirectory {
   }
 
   /** Feeds by name or subject, as the AppView finds them. */
-  async search(query: string, limit: number, cursor: string | null = null, adult = false): Promise<{ feeds: Feed[]; cursor: string | null }> {
+  async search(query: string, limit: number, cursor: string | null = null, adult = false): Promise<{ feeds: Feed[]; cursor: string | null; adultLeftOut: boolean }> {
     const body = record(await this.deps.appView("app.bsky.unspecced.getPopularFeedGenerators", {
       query, limit: String(limit), ...(cursor ? { cursor } : {}),
     }));
     if (!Array.isArray(body?.["feeds"])) throw new Error("the AppView did not answer with feeds");
     const next = body["cursor"];
-    return { feeds: await this.known(this.read(body["feeds"]), adult), cursor: typeof next === "string" && next && next.length <= 1024 ? next : null };
+    const found = this.read(body["feeds"]);
+    return {
+      feeds: await this.known(found, adult),
+      cursor: typeof next === "string" && next && next.length <= 1024 ? next : null,
+      adultLeftOut: !adult && found.some((feed) => feed.adult),
+    };
   }
 
   /** What to show for feeds named by address, in the order asked; unknown and refused ones are left out. */

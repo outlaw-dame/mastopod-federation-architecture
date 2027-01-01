@@ -17,12 +17,13 @@ function setup(answers: Record<string, object | number> = { [PAGE]: kit(), [ID]:
     const answer = answers[url] ?? 404;
     return typeof answer === "number" ? { ok: false as const, status: answer, reason: "http" } : { ok: true as const, body: answer, finalUrl: url };
   });
+  const info = vi.fn();
   const links = new PackLinks({
-    ap: { fetch }, index: { apply }, now: () => time,
+    ap: { fetch }, index: { apply }, now: () => time, logger: { warn: vi.fn(), info },
     cache: { get: async (key) => kept.get(key) ?? null, set: async (key, value) => kept.set(key, value) },
     ...(kits ? { kits: { list: async () => kits } } : {}),
   });
-  return { links, apply, fetch, kept, later: (ms: number) => { time += ms; } };
+  return { links, apply, fetch, kept, info, later: (ms: number) => { time += ms; } };
 }
 
 /** A post's commit blocks as far as the scan reads them: the CBOR text key "uri" and its text. */
@@ -44,6 +45,20 @@ describe("packs found by the links people share", () => {
       expect(apply).toHaveBeenCalledTimes(1);
       expect(apply).toHaveBeenCalledWith(expect.objectContaining({ kind: "upsert", pack: expect.objectContaining({ uri: ID, curator: MAKER, members: 9 }) }));
     }
+  });
+
+  it("counts what came of the links, so that no pack can be told from a failed read", async () => {
+    const other = "https://masto.example/collections/116784146949292427";
+    const { links, info } = setup({ [PAGE]: kit(), [ID]: kit(), [other]: 403 });
+    links.observeBlocks(blocks("https://news.example/story"));
+    links.observeActivity(post(link(PAGE)));
+    links.observeActivity(post(link(other)));
+    await links.settled();
+    info.mockClear();
+    links.report();
+    expect(info).toHaveBeenCalledWith("discovery: links to packs", { at: 1, ap: 2, links: 2, read: 2, kept: 1, refused: { http_403: 1 } });
+    links.report();
+    expect(info).toHaveBeenLastCalledWith("discovery: links to packs", { at: 0, ap: 0, links: 0, read: 0, kept: 0, refused: {} });
   });
 
   it("knows a pack by the shape of its address", () => {
