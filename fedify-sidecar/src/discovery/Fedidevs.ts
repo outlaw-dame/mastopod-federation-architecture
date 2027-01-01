@@ -15,7 +15,8 @@
  * the last ACTIVE_DAYS days. A pack counts with MIN_MEMBERS of those.
  */
 import { createHash } from "node:crypto";
-import { asArray, record, type ApReader, type DiscoveryCache } from "./AccountConsent.js";
+import { type AccountConsentChecker, type ApReader, type AppViewGet, asArray, type DiscoveryCache, readCollectionItems, record, sameOrigin } from "./AccountConsent.js";
+import { didOfBridgedActor } from "./CrossNetwork.js";
 import { FEDIDEVS as ORIGIN, isFedidevsPack, isListed } from "./FedidevsPack.js";
 import { packChangeFromDocument, type PackChange } from "./PackIndex.js";
 import { ACTIVE_DAYS, postedLately } from "./ServerCollections.js";
@@ -42,9 +43,20 @@ export function packsInPage(html: string): string[] {
   return [...new Set([...html.matchAll(/href="(\/s\/[^"?#]{1,300})"/gu)].map(([, path]) => `${ORIGIN}${path}`).filter(isFedidevsPack))];
 }
 
+function newest(times: unknown[]): string | null {
+  const known = times.map((at) => (typeof at === "string" ? Date.parse(at) : NaN)).filter(Number.isFinite);
+  return known.length ? new Date(Math.max(...known)).toISOString() : null;
+}
+
 /** Whether people a list names without asking them may be shown in it. */
 export class ListedMembers {
-  constructor(private readonly deps: { ap: ApReader; cache: DiscoveryCache; now?: () => number }) {}
+  constructor(private readonly deps: {
+    ap: ApReader;
+    cache: DiscoveryCache;
+    /** For bridged Bluesky accounts, whose bridge doesn't say when they last posted. Without it they stay unknown. */
+    bluesky?: { consent: Pick<AccountConsentChecker, "checkDid">; appView: AppViewGet };
+    now?: () => number;
+  }) {}
 
   /** "unknown": their server couldn't say just now. */
   async check(uri: string): Promise<"ok" | "no" | "unknown"> {
@@ -73,13 +85,41 @@ export class ListedMembers {
     const policy = record(record(actor["interactionPolicy"])?.["canFeature"]);
     if (policy && !audienceIncludesPublic(policy["automaticApproval"])) return "no";
 
+    const did = didOfBridgedActor(uri);
+    if (did) return this.lookOnBluesky(did);
+
     const name = actor["preferredUsername"];
     if (typeof name !== "string" || !name) return "no";
     // The actor doesn't say when someone last posted. Mastodon's API does, and most other servers have it too.
     const found = await this.deps.ap.fetch({ url: `${new URL(uri).origin}/api/v1/accounts/lookup?acct=${encodeURIComponent(name)}`, accept: "application/json" });
     const account = found.ok ? record(found.body) : null;
-    if (!account || (account["uri"] !== undefined && account["uri"] !== uri)) return "unknown";
-    return postedLately(account, (this.deps.now ?? Date.now)()) ? "ok" : "no";
+    if (account?.["uri"] !== undefined && account["uri"] !== uri) return "unknown";
+    if (account?.["last_status_at"]) return this.lately(account["last_status_at"]);
+    if (account?.["statuses_count"] === 0) return "no";
+    // Pixelfed has the field and never fills it, and some servers have no such API: their newest public posts say it.
+    if (typeof actor["outbox"] !== "string" || !sameOrigin(actor["outbox"], uri)) return "unknown";
+    const outbox = await this.deps.ap.fetch({ url: actor["outbox"], accept: "application/activity+json" });
+    if (!outbox.ok) return "unknown";
+    const { items, complete } = await readCollectionItems(this.deps.ap, uri, outbox.body);
+    const last = newest(items.map((item) => record(item)?.["published"] ?? record(record(item)?.["object"])?.["published"]));
+    return last ? this.lately(last) : complete && !items.length ? "no" : "unknown";
+  }
+
+  private async lookOnBluesky(did: string): Promise<"ok" | "no" | "unknown"> {
+    if (!this.deps.bluesky) return "unknown";
+    const { consent, appView } = this.deps.bluesky;
+    // Also says no for someone who hides from people who aren't signed in.
+    const answer = await consent.checkDid(did);
+    if (!answer.ok) return answer.reason === "unreadable" ? "unknown" : "no";
+    const feed = record(await appView("app.bsky.feed.getAuthorFeed", { actor: did, limit: "5" }))?.["feed"];
+    if (!Array.isArray(feed)) return "unknown";
+    // A pinned post comes first whatever its age, so the newest of a few.
+    const last = newest(feed.map((entry) => record(record(entry)?.["reason"])?.["indexedAt"] ?? record(record(entry)?.["post"])?.["indexedAt"]));
+    return last ? this.lately(last) : "no";
+  }
+
+  private lately(at: unknown): "ok" | "no" {
+    return postedLately({ last_status_at: at }, (this.deps.now ?? Date.now)()) ? "ok" : "no";
   }
 }
 

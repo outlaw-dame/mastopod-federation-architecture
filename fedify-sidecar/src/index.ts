@@ -81,7 +81,7 @@ import {
   OriginReconciliationWorker,
 } from "./delivery/origin-reconciliation-worker.js";
 import { logger } from "./utils/logger.js";
-import type { ApReader } from "./discovery/AccountConsent.js";
+import { AccountConsentChecker, type ApReader } from "./discovery/AccountConsent.js";
 import type { ProfileScreen } from "./discovery/AccountProfiles.js";
 import { createDiscovery, discoveryAppView, getJson, outsideList } from "./discovery/createDiscovery.js";
 import { PackIndex } from "./discovery/PackIndex.js";
@@ -3103,7 +3103,12 @@ async function main() {
         // The newest packs on fedidevs.com (DISCOVERY_FEDIDEVS=true; off by default).
         if (/^(true|on|1|yes)$/i.test(process.env["DISCOVERY_FEDIDEVS"] ?? "")) {
           const ap = createSidecarRemoteFetchService({ rateLimitPrefix: "fedidevs", perDomainPerMinute: 60, maxBytes: 512 * 1024, timeoutMs: 5000 });
-          listedMembers = new ListedMembers({ ap, cache: remoteFetchCacheRedis as any });
+          const appView = discoveryAppView(process.env, userAgent);
+          listedMembers = new ListedMembers({
+            ap,
+            cache: remoteFetchCacheRedis as any,
+            bluesky: { appView, consent: new AccountConsentChecker({ ap, appView, cache: remoteFetchCacheRedis as any, logger }) },
+          });
           if (packIndex) {
             fedidevsPacks = new FedidevsPacks({
               ap, members: listedMembers, index: packIndex, userAgent, cache: remoteFetchCacheRedis as any,
