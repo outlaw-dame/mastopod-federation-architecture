@@ -40,7 +40,7 @@ const text = (value: unknown): string | null => (typeof value === "string" && va
 const statusOf = (error: unknown): number => Number(/^HTTP (\d{3}) /u.exec(error instanceof Error ? error.message : "")?.[1] ?? 0);
 
 /** Whether an account, as Mastodon's API gives it, posted in the last ACTIVE_DAYS days. */
-function posts(account: unknown, now: number): boolean {
+export function postedLately(account: unknown, now: number): boolean {
   const last = Date.parse(text(record(account)?.["last_status_at"]) ?? "");
   // Mastodon gives the day alone, so the whole of the last day counts.
   return Number.isFinite(last) && now - last < (ACTIVE_DAYS + 1) * DAY_MS;
@@ -49,7 +49,7 @@ function posts(account: unknown, now: number): boolean {
 /** Whether enough of a collection's members still post. Its maker is given with them, and doesn't count. Exported for tests. */
 export function mostlyActive(accounts: unknown, maker: string, now: number): boolean {
   const members = asArray(accounts).filter((account) => record(account) && record(account)!["id"] !== maker);
-  const active = members.filter((account) => posts(account, now)).length;
+  const active = members.filter((account) => postedLately(account, now)).length;
   return active >= MIN_ACTIVE && active * 2 >= members.length;
 }
 
@@ -140,7 +140,7 @@ export class ServerCollections {
       await this.rest(host);
       throw error;
     }
-    const active = people.filter((account) => posts(account, now));
+    const active = people.filter((account) => postedLately(account, now));
     // Most recent first: where people stopped posting, the list is over.
     const next = active.length < PEOPLE_A_ROUND || from + PEOPLE_A_ROUND >= MAX_PEOPLE ? 0 : from + PEOPLE_A_ROUND;
     await cache.set(place, String(next), "EX", PLACE_SECONDS);

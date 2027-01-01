@@ -81,7 +81,7 @@ import {
   OriginReconciliationWorker,
 } from "./delivery/origin-reconciliation-worker.js";
 import { logger } from "./utils/logger.js";
-import type { ApReader } from "./discovery/AccountConsent.js";
+import { AccountConsentChecker, type ApReader } from "./discovery/AccountConsent.js";
 import type { ProfileScreen } from "./discovery/AccountProfiles.js";
 import { createDiscovery, discoveryAppView, getJson, outsideList } from "./discovery/createDiscovery.js";
 import { PackIndex } from "./discovery/PackIndex.js";
@@ -114,6 +114,7 @@ import {
 } from "./at-adapter/starterpacks/ReferenceListOptOut.js";
 import { UnaddressedPacks } from "./discovery/UnaddressedPacks.js";
 import { PackLinks } from "./discovery/PackLinks.js";
+import { FedidevsPacks, ListedMembers } from "./discovery/Fedidevs.js";
 import { collectionServers, ServerCollections } from "./discovery/ServerCollections.js";
 import { ModerationListAtSync } from "./at-adapter/moderationlists/ModerationListAtSync.js";
 import { registerModerationListAtSyncRoute } from "./at-adapter/moderationlists/routes.js";
@@ -973,6 +974,8 @@ let remotePackCache: RemoteStarterPackReaderCache | null = null;
 let unaddressedPacks: UnaddressedPacks | null = null;
 let packLinks: PackLinks | null = null;
 let serverCollections: ServerCollections | null = null;
+let fedidevsPacks: FedidevsPacks | null = null;
+let listedMembers: ListedMembers | null = null;
 let referenceListOptOut: ReferenceListOptOut | null = null;
 /** The DID a handle belongs to; set once the ATProto side is up. */
 let packHandleResolver: ((handle: string) => Promise<string | null>) | null = null;
@@ -3097,6 +3100,24 @@ async function main() {
           });
           serverCollections.start();
         }
+        // The newest packs on fedidevs.com (DISCOVERY_FEDIDEVS=true; off by default).
+        if (/^(true|on|1|yes)$/i.test(process.env["DISCOVERY_FEDIDEVS"] ?? "")) {
+          const ap = createSidecarRemoteFetchService({ rateLimitPrefix: "fedidevs", perDomainPerMinute: 60, maxBytes: 512 * 1024, timeoutMs: 5000 });
+          const appView = discoveryAppView(process.env, userAgent);
+          listedMembers = new ListedMembers({
+            ap,
+            cache: remoteFetchCacheRedis as any,
+            bluesky: { appView, consent: new AccountConsentChecker({ ap, appView, cache: remoteFetchCacheRedis as any, logger }) },
+          });
+          if (packIndex) {
+            fedidevsPacks = new FedidevsPacks({
+              ap, members: listedMembers, index: packIndex, userAgent, cache: remoteFetchCacheRedis as any,
+              isDomainBlocked: (host) => profileScreen.isDomainBlocked(host),
+              logger: { warn: (message, meta) => logger.warn(meta || {}, message), info: (message, meta) => logger.info(meta || {}, message) },
+            });
+            fedidevsPacks.start();
+          }
+        }
       } catch (error) {
         logger.error("Discovery suggestions are off: setup failed", { error: error instanceof Error ? error.message : String(error) });
       }
@@ -3263,6 +3284,7 @@ async function main() {
               },
             },
             ...(apFetch ? { apFetch } : {}),
+            ...(listedMembers ? { listedMember: listedMembers.check.bind(listedMembers) } : {}),
             ...(at ? {
               fetchProvenRecord: (did: string, collection: string, rkey: string) => at.fetchProvenRecord(did, collection, rkey),
               listOriginRecords: (did: string, collection: string, options: { cursor?: string; limit?: number }) =>
@@ -6364,6 +6386,8 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
       logger.info("Identity warmup service stopped");
     }
 
+    fedidevsPacks?.stop();
+    fedidevsPacks = null;
     serverCollections?.stop();
     serverCollections = null;
     packLinks?.stop();

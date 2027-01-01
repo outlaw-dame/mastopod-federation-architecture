@@ -161,8 +161,8 @@ const JSON_TYPES = /^(application\/(activity\+json|ld\+json|json)|application\/[
 const RDF_TEXT_TYPES = new Set(["text/turtle", "application/n-triples", "application/n-quads", "application/trig"]);
 const ACTOR_TYPES = new Set(["Person", "Service", "Application", "Group", "Organization"]);
 const MAX_REDIRECTS = 3;
-/** Distinct authors and item links screened per document (a page of replies has many authors). */
-const MAX_SCREENED = 100;
+/** Distinct authors and item links screened per document: a page of replies has many, and a starter pack up to 150 people. */
+const MAX_SCREENED = 200;
 const AUTHOR_PROPERTY = /(^|[#:/])(attributedTo|actor)$/;
 const OBJECT_PROPERTY = /(^|[#:/])object$/;
 const ITEMS_PROPERTY = /(^|[#:/])(items|orderedItems)$/;
