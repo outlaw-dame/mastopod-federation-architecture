@@ -27,8 +27,9 @@ function setUp({ status = 200, live = true }: { status?: number; live?: boolean 
 describe("a post brought along from another server", () => {
   it("counts what the original has now, and what the copy got here", async () => {
     const { originals, ap, fetchPod } = setUp();
-    expect((await readPodCounts(ap, COPY, originals))?.counts).toEqual({
-      likeCount: 45, repostCount: 6, replyCount: 2, outsideLikeCount: 44, outsideRepostCount: 6, outsideReplyCount: 0,
+    expect(await readPodCounts(ap, COPY, originals)).toMatchObject({
+      counts: { likeCount: 45, repostCount: 6, replyCount: 2, outsideLikeCount: 44, outsideRepostCount: 6, outsideReplyCount: 0 },
+      original: ORIGINAL,
     });
     expect(String((fetchPod.mock.calls as unknown[][])[0]![0])).toBe(
       `http://pod.internal:3000/api/old-posts/original?post=${encodeURIComponent(COPY)}`,
@@ -37,18 +38,19 @@ describe("a post brought along from another server", () => {
 
   it("keeps the numbers from the move once the old server is gone", async () => {
     const { originals } = setUp({ live: false });
-    expect(await originals.withOriginal({ id: COPY, previously: ORIGINAL }, COUNTS)).toMatchObject({ likeCount: 41, repostCount: 5, replyCount: 2 });
+    expect(await originals.withOriginal({ id: COPY, previously: ORIGINAL }, COUNTS))
+      .toMatchObject({ counts: { likeCount: 41, repostCount: 5, replyCount: 2 }, original: ORIGINAL });
   });
 
   it("adds nothing for a post that only says so", async () => {
     const { originals, ap } = setUp({ status: 404 });
-    expect(await originals.withOriginal({ id: COPY, previously: ORIGINAL }, COUNTS)).toEqual(COUNTS);
+    expect(await originals.withOriginal({ id: COPY, previously: ORIGINAL }, COUNTS)).toEqual({ counts: COUNTS });
     expect(ap.fetch).not.toHaveBeenCalled();
   });
 
   it("asks nobody about any other post, and sends no lower number while the Pod can't answer", async () => {
     const { originals, fetchPod } = setUp({ status: 503 });
-    expect(await originals.withOriginal({ id: COPY }, COUNTS)).toBe(COUNTS);
+    expect(await originals.withOriginal({ id: COPY }, COUNTS)).toEqual({ counts: COUNTS });
     expect(fetchPod).not.toHaveBeenCalled();
     await expect(originals.withOriginal({ id: COPY, previously: ORIGINAL }, COUNTS)).rejects.toThrow("503");
   });

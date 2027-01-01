@@ -268,6 +268,7 @@ import { OwnLinks } from "./discovery/OwnLinks.js";
 import { BridgedReactions } from "./discovery/BridgedReactions.js";
 import { CountsRefresh } from "./discovery/CountsRefresh.js";
 import { OwnPosts } from "./discovery/OwnPosts.js";
+import { BroughtThreads } from "./discovery/BroughtThreads.js";
 import { OldPostOriginals } from "./discovery/OldPostOriginals.js";
 import { ReactedPosts } from "./discovery/ReactedPosts.js";
 import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
@@ -1454,6 +1455,7 @@ async function main() {
     let ownPosts: OwnPosts | null = null;
     let ownLinks: OwnLinks | null = null;
     let countsRefresh: CountsRefresh | null = null;
+    let broughtThreads: BroughtThreads | null = null;
     if (!/^(false|off|0|no)$/i.test(process.env["DISCOVERY_REACTED_POSTS"] ?? "")) {
       remoteFetchCacheRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
       remoteFetchCacheRedis.on("error", (err: Error) =>
@@ -2943,6 +2945,17 @@ async function main() {
           pass: async (post, counts, options) => (await inboundWorker?.passOwnPost(post, counts, options)) ?? false,
           logger,
         });
+        broughtThreads = new BroughtThreads({
+          ap: createSidecarRemoteFetchService({
+            rateLimitPrefix: "brought-threads", perDomainPerMinute: 240, maxBytes: 4 * 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
+          }),
+          redis: remoteFetchCacheRedis as any,
+          isOurs,
+          originals: oldPostOriginals,
+          bring: async (uri) => (await ownPosts?.bring(uri)) ?? false,
+          readOriginal: (uri) => { inboundWorker?.refreshConversation(uri); },
+          logger,
+        });
       }
       const userAgent = process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)";
       // Blocks and subject rules as they stand now, applied to every profile answer (a kept one included).
@@ -2987,7 +3000,7 @@ async function main() {
         isOurs,
         statusGet: publicStatusList,
         bridged: { copies: bridgedCopies, reactions: bridgedReactions },
-        pass: async (post, counts) => (await inboundWorker?.passOwnPost(post, counts, { onlyIfKnown: true })) ?? false,
+        pass: async (post, counts, original) => (await inboundWorker?.passOwnPost(post, counts, { onlyIfKnown: true, ...(original ? { original } : {}) })) ?? false,
         gone: async (uri) => { await inboundWorker?.passGone(uri); },
         logger,
       });
@@ -3103,7 +3116,10 @@ async function main() {
     registerConversationRefreshRoute(app, {
       token: config.sidecarToken,
       refresh: (postId) => {
-        if (!postId.startsWith("at://")) return inboundWorker?.refreshConversation(postId) ?? "unavailable";
+        if (!postId.startsWith("at://")) {
+          if (broughtThreads && isOurs(postId)) void broughtThreads.open(postId);
+          return inboundWorker?.refreshConversation(postId) ?? "unavailable";
+        }
         if (parseAtUri(postId)?.collection !== POST_COLLECTION) return "invalid";
         if (!atPostReader) return "unavailable";
         void atPostReader.open(postId).then((read) => { if (read === null) void conversationRecheck?.scheduleSoon("at", postId); });
