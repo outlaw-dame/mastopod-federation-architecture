@@ -10,30 +10,119 @@ permissions:
   contents: read
 
 env:
-  GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
   PYTHONUNBUFFERED: '1'
 
 jobs:
+  translate-api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy: { fail-fast: false, matrix: { way: [gemini-3.5-flash-lite, gemma-4-26b] } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: python3 trials/outside-ai/translate.py ${{ matrix.way }} ${{ matrix.way }}.json
+        env: { GEMINI_API_KEY: '${{ secrets.GEMINI_API_KEY }}' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 't-${{ matrix.way }}', path: '*.json', retention-days: 3 }
+  translate-small:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - run: |
+          docker run -d --name lt -p 127.0.0.1:5000:5000 -e LT_LOAD_ONLY=en,de,es,fr,pt,ja -e LT_DISABLE_WEB_UI=true libretranslate/libretranslate:v1.11.0
+          pip install -q ctranslate2 "transformers<5" sentencepiece torch --extra-index-url https://download.pytorch.org/whl/cpu
+          ct2-transformers-converter --model facebook/m2m100_1.2B --output_dir m2m-ct2 --quantization int8 --low_cpu_mem_usage
+          for i in $(seq 60); do curl -sf http://127.0.0.1:5000/languages >/dev/null && break; sleep 3; done
+      - run: python3 trials/outside-ai/translate.py libretranslate libretranslate.json; docker rm -f lt
+      - run: python3 trials/outside-ai/translate.py m2m100-1.2b m2m.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: t-small, path: '*.json', retention-days: 3 }
+  translate-own:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ['1.8b', '7b']
+        pair: ['ja>en', 'en>ja', 'de>en', 'fr>en es>en', 'pt>en en>es']
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - env: { SIZE: '${{ matrix.size }}', PAIR: '${{ matrix.pair }}', N: '${{ strategy.job-index }}' }
+        run: |
+          W="$RUNNER_TEMP/w"; mkdir "$W"; S=$(echo "$SIZE" | tr b B)
+          curl -sfL --retry 3 -o "$W/m.gguf" "https://huggingface.co/tencent/Hy-MT3-$S-GGUF/resolve/main/Hy-MT3-$S-Q4_K_M.gguf"
+          docker run -d --name llama --network host -v "$W:/w" ghcr.io/ggml-org/llama.cpp:server -m /w/m.gguf -t 4 -c 4096 -np 1 --jinja --host 127.0.0.1 --port 8080
+          for i in $(seq 90); do curl -sf http://127.0.0.1:8080/health >/dev/null && break; sleep 2; done; curl -sf http://127.0.0.1:8080/health || { docker logs llama 2>&1 | tail -20; exit 1; }
+          python3 trials/outside-ai/translate.py "hy-mt3-$SIZE" "hy-$SIZE-$N.json" $PAIR
+          docker stats --no-stream llama
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 't-own-${{ strategy.job-index }}', path: 'hy-*.json', retention-days: 3 }
+  translate-score:
+    needs: [translate-api, translate-small, translate-own]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - uses: actions/download-artifact@v4
+        with: { pattern: 't-*', path: out }
+      - run: pip install -q unbabel-comet --extra-index-url https://download.pytorch.org/whl/cpu 2>&1 | tail -3
+      - run: python3 trials/outside-ai/judge_translations.py 2>/dev/null
   pictures:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 45
+    strategy: { fail-fast: false, matrix: { what: [names, species, photos] } }
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - run: pip install -q pillow; python3 trials/outside-ai/pictures.py
-  pictures-own:
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - run: |
+          pip install -q pillow
+          if [ "$WHAT" = names ]; then pip install -q rapidocr-onnxruntime; fi
+          if [ "$WHAT" = species ]; then pip install -q pybioclip --extra-index-url https://download.pytorch.org/whl/cpu; fi
+          if [ "$WHAT" != photos ]; then F=$(curl -sf https://huggingface.co/api/datasets/moonshotai/WorldVQA | jq -r '[.siblings[].rfilename|select(test("[.](tsv|csv)$"))][0]'); echo "$F"; curl -sfL --retry 3 -o "$RUNNER_TEMP/w.tsv" "https://huggingface.co/datasets/moonshotai/WorldVQA/resolve/main/$F"; head -c 300 "$RUNNER_TEMP/w.tsv"; echo; fi
+          python3 trials/outside-ai/pictures.py "$WHAT" "$RUNNER_TEMP/w.tsv"
+        env: { WHAT: '${{ matrix.what }}', GEMINI_API_KEY: '${{ secrets.GEMINI_API_KEY }}' }
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy: { fail-fast: false, matrix: { split: [dev, test] } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - run: pip install -q numpy pyarrow transformers sentencepiece torch --extra-index-url https://download.pytorch.org/whl/cpu && npm ci --silent
+        working-directory: fedify-sidecar/topic-model
+      - run: |
+          mkdir "$RUNNER_TEMP/w" && cd "$RUNNER_TEMP/w"; T="$GITHUB_WORKSPACE/trials/outside-ai"; M="$GITHUB_WORKSPACE/fedify-sidecar/topic-model"
+          python3 "$T/search.py" items ${{ matrix.split }}
+          node "$M/prefetch.mjs" "$PWD/model" || true
+          printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node "$T/embed.mjs" {} 4 "$M" "$PWD/model"
+          python3 "$T/search.py" rerank
+          mkdir "$GITHUB_WORKSPACE/s" && mv ./*.json "$GITHUB_WORKSPACE/s"
+      - uses: actions/upload-artifact@v4
+        with: { name: 's-${{ matrix.split }}', path: s, retention-days: 3 }
+  search-score:
+    needs: search
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env: { GEMINI_API_KEY: '' }
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - run: |
-          cd "$RUNNER_TEMP"; R=google/gemma-4-E4B-it-qat-q4_0-gguf
-          curl -sf "https://huggingface.co/api/models/$R" | jq -r '.siblings[].rfilename'
-          P=$(curl -sf "https://huggingface.co/api/models/$R" | jq -r '[.siblings[].rfilename|select(test("mmproj"))][0]')
-          curl -sfL -o model.gguf "https://huggingface.co/$R/resolve/main/gemma-4-E4B_q4_0-it.gguf"; curl -sfL -o mmproj.gguf "https://huggingface.co/$R/resolve/main/$P"
-          docker run -d --name llama --network host -v "$PWD:/w" ghcr.io/ggml-org/llama.cpp:server -m /w/model.gguf --mmproj /w/mmproj.gguf -t 4 -c 6144 -np 1 --jinja --host 127.0.0.1 --port 8080
-          for i in $(seq 150); do curl -sf http://127.0.0.1:8080/health >/dev/null && break; sleep 2; done; curl -sf http://127.0.0.1:8080/health || { docker logs llama 2>&1 | tail -20; exit 1; }
-      - run: pip install -q pillow && python3 trials/outside-ai/pictures.py --local
-      - run: docker stats --no-stream llama
+      - uses: actions/download-artifact@v4
+      - run: pip install -q numpy && mv s-dev dev && mv s-test test && python3 trials/outside-ai/search.py score

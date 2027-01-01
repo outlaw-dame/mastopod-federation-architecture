@@ -9,8 +9,7 @@ env.cacheDir = cache;
 const config = await AutoConfig.from_pretrained(id, { revision }); config.audio_config = null; config.vision_config = null;
 const model = await AutoModel.from_pretrained(id, { revision, config, dtype: "q4", session_options: { intraOpNumThreads: 1, interOpNumThreads: 1 } });
 const tokenizer = await AutoTokenizer.from_pretrained(id, { revision });
-const { texts, queries } = JSON.parse(readFileSync("items.json", "utf8"));
-const all = [...texts.map((t) => `title: none | text: ${t}`), ...queries.map((t) => `task: search result | query: ${t}`)];
+const { all } = JSON.parse(readFileSync("items.json", "utf8"));
 const vectors = {}; let tokens = 0; const began = Date.now();
 for (let i = part; i < all.length; i += parts) {
   const inputs = await tokenizer([all[i]], { truncation: true, max_length: 512 });
