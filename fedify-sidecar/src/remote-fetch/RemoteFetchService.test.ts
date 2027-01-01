@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import Fastify from "fastify";
+import { activityPubTermFields, ContentTermFilter, resolveContentTermConfig } from "../content-terms/ContentTermFilter.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { RemoteFetchService, type RemoteFetchDeps } from "./RemoteFetchService.js";
 import { registerRemoteFetchRoute } from "./routes.js";
@@ -377,6 +378,25 @@ describe("RemoteFetchService hardening", () => {
     );
     const note = await svc.fetch({ url: `${base}/notes/with-replies` });
     expect((note as { body: { replies: { first: { items: unknown[] } } } }).body.replies.first.items).toEqual([`${base}/notes/r2`]);
+  });
+
+  it("reads the words of a post in Turtle as it does in JSON", async () => {
+    const terms = new ContentTermFilter(resolveContentTermConfig({ CONTENT_TERMS_ALWAYS_REJECT: "forbiddenword" }));
+    const { svc } = service({ refusesPost: async (post) => terms.match(activityPubTermFields(post))?.enforced === true });
+    const turtle = (path: string, body: string) => routes.set(path, (_req, res) => {
+      res.setHeader("content-type", "text/turtle");
+      res.end(`@prefix as: <https://www.w3.org/ns/activitystreams#> .\n${body}`);
+    });
+    const read = async (path: string, body: string) => {
+      turtle(path, body);
+      return (await svc.fetch({ url: `${base}${path}`, accept: "text/turtle" })).ok;
+    };
+    expect(await read("/ttl/w1", '<#it> a as:Note ; as:content "forbidden\\u0077ord" .')).toBe(false);
+    expect(await read("/ttl/w2", '<#it> a as:Note ; as:content "hi", "forbiddenword"@en .')).toBe(false);
+    expect(await read("/ttl/w3", '<#it> a as:Note ; as:content "hi" ; as:tag [ a as:Hashtag ; as:name "#ForbiddenWord" ] .')).toBe(false);
+    expect(await read("/ttl/w4", '<#it> a as:Note ; as:content "hi" ; as:attachment [ a as:Image ; as:name "forbiddenword" ] .')).toBe(false);
+    expect(await read("/ttl/w5", '<#me> a as:Note ; as:content "hi" . <#p> a as:Person ; as:summary "forbiddenword" .')).toBe(true);
+    expect(await read("/ttl/w6", '<#it> a as:Note ; as:content "see" ; as:url <https://example.com/forbiddenword> .')).toBe(true);
   });
 
   it("screens the authors, actors and items named in Turtle and other RDF text", async () => {

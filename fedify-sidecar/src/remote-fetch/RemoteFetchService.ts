@@ -540,16 +540,15 @@ export class RemoteFetchService {
     if (result.text !== undefined) {
       // RDF text can't be filtered in place, so it is all or nothing: every
       // author, actor and collection item it names must pass, or the read is refused.
-      const refs = rdfReferences(result.text, result.contentType, result.finalUrl);
-      if (!refs) return { ok: false, status: 502, reason: "invalid-rdf" };
-      for (const ref of refs) {
+      const read = rdfReferences(result.text, result.contentType, result.finalUrl);
+      if (!read) return { ok: false, status: 502, reason: "invalid-rdf" };
+      for (const ref of read.refs) {
         const verdict = await check(ref);
         if (verdict === "too-many") return tooMany;
         if (verdict) return verdict;
       }
-      // Its words are read where they stand, as one text.
-      if (await this.holdsRefusedPost({ id: result.finalUrl, type: "Note", mediaType: "text/plain", content: result.text })) {
-        return { ok: false, status: 403, reason: "policy" };
+      for (const post of read.nodes()) {
+        if (await this.holdsRefusedPost(post)) return { ok: false, status: 403, reason: "policy" };
       }
       return result;
     }
@@ -750,9 +749,10 @@ const TOO_MANY = Symbol("too-many");
  * What an RDF document speaks for, read with a real parser (N3.js): the
  * objects of as:attributedTo and as:actor, subjects typed as an
  * ActivityStreams actor, and the members of as:items / as:orderedItems
- * (directly or through an rdf:List). Null when the document doesn't parse.
+ * (directly or through an rdf:List); and its nodes as the same document in
+ * JSON has them, to read a post's words. Null when the document doesn't parse.
  */
-function rdfReferences(text: string, contentType: string, baseIRI: string): string[] | null {
+function rdfReferences(text: string, contentType: string, baseIRI: string): { refs: string[]; nodes: () => Iterable<Record<string, unknown>> } | null {
   const format = contentType === "text/turtle" ? "text/turtle"
     : contentType === "application/n-triples" ? "application/n-triples"
     : contentType === "application/n-quads" ? "application/n-quads"
@@ -807,7 +807,38 @@ function rdfReferences(text: string, contentType: string, baseIRI: string): stri
     for (const member of firstOf.get(cell) ?? []) refs.add(member);
     for (const next of restOf.get(cell) ?? []) if (!seen.has(next)) pending.push(next);
   }
-  return [...refs].filter((ref) => /^https?:\/\//.test(ref));
+  const nodes = () => rdfNodes(quads.map(({ subject, predicate, object }) => ({
+    subject: subject.value,
+    name: predicate.value === RDF_TYPE ? "type" : asTerm(predicate.value),
+    value: predicate.value === RDF_TYPE ? asTerm(object.value) : object.value,
+    literal: object.termType === "Literal" || predicate.value === RDF_TYPE,
+  })));
+  return { refs: [...refs].filter((ref) => /^https?:\/\//.test(ref)), nodes };
+}
+
+/** What a post is made of besides its own text, each a node of its own in RDF. */
+const PARTS = new Set(["tag", "attachment", "source", "oneOf", "anyOf"]);
+
+function* rdfNodes(statements: Array<{ subject: string; name: string | null; value: string | null; literal: boolean }>): Generator<Record<string, unknown>> {
+  const nodes = new Map<string, Map<string, unknown[]>>();
+  const parts: Array<{ of: string; name: string; id: string }> = [];
+  const add = (subject: string, name: string, value: unknown) => {
+    const node = nodes.get(subject) ?? nodes.set(subject, new Map()).get(subject)!;
+    const values = node.get(name);
+    if (values) values.push(value);
+    else node.set(name, [value]);
+  };
+  for (const { subject, name, value, literal } of statements) {
+    if (!name || value === null) continue;
+    if (literal) add(subject, name, value);
+    else if (PARTS.has(name)) parts.push({ of: subject, name, id: value });
+  }
+  const written = (id: string) => Object.fromEntries([...(nodes.get(id) ?? [])].map(([name, values]) =>
+    [name, name !== "type" && values.every((value) => typeof value === "string") ? values.join("\n") : values]));
+  // Each part is written without parts of its own, so a loop between nodes ends here.
+  const held = parts.filter(({ id }) => nodes.has(id)).map((part) => ({ ...part, node: written(part.id) }));
+  for (const { of, name, node } of held) add(of, name, node);
+  for (const id of nodes.keys()) yield { id, ...written(id) };
 }
 
 function isListObject(value: unknown): value is Record<string, unknown> & { "@list": unknown[] } {
