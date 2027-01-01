@@ -38,6 +38,7 @@ import type { ClipVideos } from "./ClipVideos.js";
 import type { PodcastEpisodes } from "./PodcastEpisodes.js";
 import type { PopularPosts } from "./PopularPosts.js";
 import type { LinkPosts } from "./LinkPosts.js";
+import type { PostMeanings } from "./PostMeanings.js";
 import type { SameStory } from "./SameStory.js";
 import type { TrendingLinks } from "./TrendingLinks.js";
 import type { AuthorPosts } from "./AuthorPosts.js";
@@ -148,6 +149,7 @@ export class SuggestionService {
     /** Web pages many people share, when servers to read them from are set. */
     trendingLinks?: TrendingLinks | null;
     sameStory?: SameStory | null;
+    meanings?: PostMeanings | null;
     /** Finds and takes in the posts about a web page someone opens. */
     linkPosts?: LinkPosts | null;
     /** Takes in recent posts with a hashtag someone opens. */
@@ -236,6 +238,10 @@ export class SuggestionService {
   }
 
   /** Null when the model is off. */
+  get meanings(): PostMeanings | null {
+    return this.deps.meanings ?? null;
+  }
+
   get sameStory(): SameStory | null {
     return this.deps.sameStory ?? null;
   }

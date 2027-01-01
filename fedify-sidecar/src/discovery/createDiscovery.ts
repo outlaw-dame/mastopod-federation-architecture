@@ -57,6 +57,8 @@ import type { RelayTagPosts } from "./RelayTagPosts.js";
 import { TagPosts, type TagPostsRedis } from "./TagPosts.js";
 import { type ContentSearch, SuggestionService } from "./SuggestionService.js";
 import { sharedModelProcess } from "./ModelProcess.js";
+import { PostMeanings } from "./PostMeanings.js";
+import type { AuthorChoice } from "../content-terms/AuthorChoice.js";
 import { SameStory } from "./SameStory.js";
 import { pictureMode, TopicModel } from "./TopicModel.js";
 import { Trending } from "./Trending.js";
@@ -181,6 +183,8 @@ export function createDiscovery(options: {
   readAsViewer?: ViewerRead | null;
   /** Sends a reader's feedback to a feed's own server, signed as their account. */
   sendFeedback?: SendFeedback | null;
+  /** What authors allow AI to read: without it no post is read for its meaning. */
+  authorChoice?: Pick<AuthorChoice, "allows"> | null;
   /** Has a popular post read from its author's server and passed on to search and the app. */
   bringPost?: (post: Pick<PopularPost, "protocol" | "uri">) => Promise<unknown>;
   /** Whether a post was read and passed on recently already. */
@@ -372,6 +376,7 @@ export function createDiscovery(options: {
     trendingLinks: fediverse
       ? new TrendingLinks({ fediverse, relayLinks: options.relayLinks, ownLinks: options.ownLinks, cache: options.cache, ...(options.profileScreen ? { screen: options.profileScreen } : {}), logger: options.logger })
       : null,
+    meanings: topics && options.authorChoice ? new PostMeanings({ cache: options.cache, process: sharedModelProcess(env), choice: options.authorChoice, logger: options.logger }) : null,
     sameStory: topics ? new SameStory({ cache: options.cache, process: sharedModelProcess(env), logger: options.logger }) : null,
     feeds,
     feedPosts,

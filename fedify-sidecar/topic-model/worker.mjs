@@ -5,6 +5,7 @@
  * { id, texts, about: "sense" } with whether each text is sexual, and
  * { id, texts, about: "harm" } with whether each looks harmful, and
  * { id, texts, about: "event" } with each headline's vector, to compare with others.
+ * { id, texts, about: "meaning" } with each post's vector and category.
  * It ends with the sidecar, or when the sidecar has no more posts for a while,
  * which gives its memory back.
  */
@@ -47,7 +48,10 @@ process.on("message", ({ id, texts, picture, about }) => {
     } else {
       for (const text of texts) {
         if (about === "event") answers.push({ vector: Array.from(await embed(text, null, "clustering")) });
-        else answers.push((read[about] ?? classify)(await embed(text)));
+        else if (about === "meaning") {
+          const vector = await embed(text);
+          answers.push({ vector: Array.from(vector), ...classify(vector) });
+        } else answers.push((read[about] ?? classify)(await embed(text)));
       }
     }
     const { user, system } = process.cpuUsage(cpu);
