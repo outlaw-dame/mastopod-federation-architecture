@@ -104,6 +104,15 @@ jobs:
             # The bootstrap sets the actor's real address (/users/<id>, as Misskey names them).
             actor_uri: https://iceshrimp.test/@interop
             remote_version: Iceshrimp.NET latest (iceshrimp.dev/iceshrimp/iceshrimp.net:latest; version and digest in the evidence)
+          # Mitra with a nomadic account (FEP-ef61): its address holds a did:key, its key stays on the person's own
+          # computer (Minimitra), and Mitra only passes its posts and follows on.
+          - target: mitra
+            target_host: mitra.test
+            activitypods_host: activitypods.test
+            compose_overlay: fedify-sidecar/interop/ap/docker-compose.mitra.yml
+            # The registration sets the actor's real address (/.well-known/apgateway/did:key:.../actor).
+            actor_uri: https://mitra.test/@interop
+            remote_version: Mitra 6.2.0 with a nomadic account from Minimitra 0.7.0 (image digest and checksum in the evidence)
           # PieFed: the threadiverse in Python, built from its own source at a pinned commit.
           - target: piefed
             target_host: piefed.test
@@ -156,8 +165,10 @@ jobs:
             remote_version: WAFRN main of 2026-12-26 (codeberg.org/wafrn/wafrn-backend sha256:8223bc91c926d2d8508fc0fec13ca47858e22fed28a00758bff8270ed0f94958)
     env:
       FEDERATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      # ActivityPods master of 2026-12-28, with activity-pods #807 (quotes both ways, Mastodon's deletes, quote approvals).
-      ACTIVITYPODS_SHA: '7ef57da295aeed7a4ce186f92d8a7a7c1fbb36ad'
+      # ActivityPods of 2026-12-31, the head of activity-pods #893: with #884 and #886 (Mitra and other strict servers can
+      # read a Pod's actor), #889 (sign-up without w3id.org), #890 (new threads reach Akkoma), #891 (pictures of old posts)
+      # #892 (WebFinger for an account's permanent address, which Iceshrimp needs) and #893 (many posts at a good pace).
+      ACTIVITYPODS_SHA: 'fb22d960653ae536b763c34760c0f9b4477d909a'
       PIXELFED_SHA: 'e33026a9e5334d2c124a7321f8b15d4329b8961f'
       PIXELFED_IMAGE: ap-pixelfed:e33026a9e5334d2c124a7321f8b15d4329b8961f
       COMPOSE_FILE: fedify-sidecar/interop/ap/docker-compose.ap-interop.yml
@@ -175,11 +186,17 @@ jobs:
       WAFRN_OVERLAY: fedify-sidecar/interop/ap/docker-compose.wafrn.yml
       LEMMY_OVERLAY: fedify-sidecar/interop/ap/docker-compose.lemmy.yml
       ICESHRIMP_OVERLAY: fedify-sidecar/interop/ap/docker-compose.iceshrimp.yml
+      MITRA_OVERLAY: fedify-sidecar/interop/ap/docker-compose.mitra.yml
       PIEFED_OVERLAY: fedify-sidecar/interop/ap/docker-compose.piefed.yml
       PIEFED_SOURCE_COMMIT: 786a342f6a76ef3d1c4a32b64d6f3911ea9bc6f7
       PIEFED_IMAGE: ap-piefed:786a342f6a76ef3d1c4a32b64d6f3911ea9bc6f7
       # Targets whose lane also proves posts, edits, deletes, likes, reposts and quotes both ways.
       INTERACTION_TARGETS: '["mastodon","akkoma","pleroma","misskey","catodon","sharkey","iceshrimp","lemmy","piefed","gotosocial","friendica"]'
+      # Targets whose native lane also brings the server's posts into the Pod, as someone moving here does.
+      OLD_POSTS_TARGETS: '["mastodon","sharkey","gotosocial"]'
+      # Targets whose native lane also gives the Pod account an address on a domain of its owner's.
+      OWN_DOMAIN_TARGETS: '["mastodon","akkoma","pleroma","misskey","catodon","sharkey","iceshrimp","gotosocial","friendica"]'
+      OWN_DOMAIN: person.interop-own-domain.org
       # Lanes whose interaction steps still have known gaps: they run and record every step, but don't fail
       # the lane. Friendica: deliveries both ways arrive for some steps and never for others, and it answers
       # 500 to a Pod's Delete (under study).
@@ -461,6 +478,11 @@ jobs:
               # Pinned by tag: record the exact image and version it ran.
               docker image inspect --format '{{json .RepoDigests}}' iceshrimp.dev/iceshrimp/iceshrimp.net:latest | tee "${EVIDENCE_DIR}/image-digest.json"
               ;;
+            mitra)
+              AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_MITRA_OVERLAY="${MITRA_OVERLAY}" \
+                fedify-sidecar/interop/ap/scripts/bootstrap-mitra.sh
+              docker image inspect --format '{{json .RepoDigests}}' codeberg.org/silverpill/mitra:6.2.0 | tee "${EVIDENCE_DIR}/image-digest.json"
+              ;;
             piefed)
               AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_PIEFED_OVERLAY="${PIEFED_OVERLAY}" \
               AP_INTEROP_PIEFED_COMMUNITY="${TARGET_USERNAME}" \
@@ -515,8 +537,16 @@ jobs:
           fi
           docker compose "${router_overlays[@]}" --profile real-activitypods up -d ap-proof-router
           AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_REAL_OVERLAY="${REAL_OVERLAY}" \
-            fedify-sidecar/interop/ap/scripts/configure-proof-router-hosts.sh "${TARGET_HOST}" "${ACTIVITYPODS_HOST}" \
+            fedify-sidecar/interop/ap/scripts/configure-proof-router-hosts.sh "${TARGET_HOST}" "${ACTIVITYPODS_HOST}" "${OWN_DOMAIN}" \
             | tee "${EVIDENCE_DIR}/proof-router-hosts.json"
+          if [[ "${TARGET}" == mitra ]]; then
+            # The nomadic account registers over TLS, so only once the router is up.
+            AP_INTEROP_COMPOSE_FILE="${COMPOSE_FILE}" AP_INTEROP_MITRA_OVERLAY="${MITRA_OVERLAY}" \
+            AP_INTEROP_MITRA_USERNAME="${TARGET_USERNAME}" \
+              fedify-sidecar/interop/ap/scripts/register-nomadic-account.sh
+            . fedify-sidecar/interop/ap/runtime/mitra-actor.env
+            echo "TARGET_ACTOR_URI=${TARGET_ACTOR_URI}" >> "${GITHUB_ENV}"
+          fi
           readiness_uri="${TARGET_ACTOR_URI}"
           readiness_accept='application/activity+json'
           if [[ "${TARGET}" == gotosocial || "${TARGET}" =~ ^(misskey|catodon|sharkey|iceshrimp)$ || "${TARGET}" == bonfire ]]; then
@@ -573,6 +603,16 @@ jobs:
           set -euo pipefail
           if curl -fsS --max-time 2 http://127.0.0.1:8080/health >/dev/null 2>&1; then exit 1; fi
           log="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/activitypods-native.log"
+          if [[ "${OLD_POSTS_TARGETS}${OWN_DOMAIN_TARGETS}" == *"\"${TARGET}\""* ]]; then
+            # Imports and own domains are kept in Postgres. The servers they lead to are on this machine's own network.
+            docker run -d --rm --name ap-old-posts-db -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:55432:5432 postgres:16-alpine > /dev/null
+            for attempt in $(seq 1 60); do
+              if docker exec ap-old-posts-db pg_isready -h 127.0.0.1 -U postgres > /dev/null 2>&1; then break; fi
+              sleep 1
+            done
+            export NOTIFICATIONS_PG_URL=postgres://postgres@127.0.0.1:55432/postgres
+            export FEDIVERSE_MOVE_ALLOW_INSECURE_TARGETS=true
+          fi
           "${GITHUB_WORKSPACE}/fedify-sidecar/interop/ap/scripts/start-real-activitypods.sh" > "${log}" 2>&1 &
           echo "$!" > "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/activitypods-native.pid"
           pid="$(cat "${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/activitypods-native.pid")"
@@ -643,6 +683,10 @@ jobs:
           SEMAPPS_REDIS_TRANSPORTER_URL: redis://127.0.0.1:6379/12
         run: |
           set -euo pipefail
+          if [[ "${OLD_POSTS_TARGETS}" == *"\"${TARGET}\""* ]]; then export AP_INTEROP_OLD_POSTS=1; fi
+          # Once is enough to see how fast they come in.
+          if [[ "${TARGET}" == mastodon ]]; then export AP_INTEROP_OLD_POSTS_MANY=100; fi
+          if [[ "${OWN_DOMAIN_TARGETS}" == *"\"${TARGET}\""* ]]; then export AP_INTEROP_OWN_DOMAIN="${OWN_DOMAIN}"; fi
           origin="${GITHUB_WORKSPACE}/${EVIDENCE_DIR}/native-origin.json"
           actor_uri="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).actorUri")"
           sender="$(node -p "JSON.parse(require('fs').readFileSync('${origin}','utf8')).senderUsername")"
@@ -904,6 +948,12 @@ jobs:
             misskey|catodon|sharkey) docker compose -f "${COMPOSE_FILE}" -f "${MISSKEY_OVERLAY}" logs --no-color misskey-app misskey-db 2>/dev/null || true ;;
             lemmy) docker compose -f "${COMPOSE_FILE}" -f "${LEMMY_OVERLAY}" logs --no-color lemmy-app 2>/dev/null || true ;;
             iceshrimp) docker compose -f "${COMPOSE_FILE}" -f "${ICESHRIMP_OVERLAY}" logs --no-color iceshrimp-app 2>/dev/null | grep -v 'Migrations >' || true ;;
+            mitra)
+              docker compose -f "${COMPOSE_FILE}" -f "${MITRA_OVERLAY}" logs --no-color mitra-app 2>/dev/null || true
+              echo "::group::the nomadic account's own program"
+              cat fedify-sidecar/interop/ap/runtime/minimitra/server.log 2>/dev/null || true
+              echo "::endgroup::"
+              ;;
             piefed) docker compose -f "${COMPOSE_FILE}" -f "${PIEFED_OVERLAY}" logs --no-color piefed-app piefed-celery 2>/dev/null | grep -v 'PLUGIN DEBUG\|in hooks:' || true ;;
             friendica)
               docker compose -f "${COMPOSE_FILE}" -f "${FRIENDICA_OVERLAY}" logs --no-color friendica-app friendica-worker 2>/dev/null || true
@@ -955,6 +1005,10 @@ jobs:
           done
           docker rm -f "ap-real-redpanda-${TARGET}" >/dev/null 2>&1 || true
           docker compose -f "${COMPOSE_FILE}" -f "${REAL_OVERLAY}" --profile real-activitypods down -v || true
+          if [[ "${TARGET}" == mitra ]]; then
+            kill "$(cat fedify-sidecar/interop/ap/runtime/minimitra/server.pid)" 2>/dev/null || true
+            docker compose -f "${COMPOSE_FILE}" -f "${MITRA_OVERLAY}" down -v || true
+          fi
           if [[ "${TARGET}" == pixelfed ]]; then
             docker compose -f "${COMPOSE_FILE}" -f "${PIXELFED_OVERLAY}" down -v || true
           fi

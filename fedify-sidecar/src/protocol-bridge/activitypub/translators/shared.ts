@@ -716,12 +716,12 @@ function normalizePreviewText(value: string | null | undefined): string | null {
  *
  * Reading rules:
  *   canReply:
- *     automaticApproval = PUBLIC_AUDIENCE                → "everyone" (default)
+ *     automaticApproval = Public, in any spelling        → "everyone" (default)
  *     automaticApproval = any followers URI              → "followers"
  *     automaticApproval = other IRI                     → "mentioned"
  *     automaticApproval absent (incl. empty object)     → "nobody"
  *   canQuote:
- *     automaticApproval = PUBLIC_AUDIENCE                → "everyone" (default)
+ *     automaticApproval = Public, in any spelling        → "everyone" (default)
  *     automaticApproval absent (incl. empty object)     → "nobody"
  */
 export function parseApInteractionPolicy(
@@ -757,7 +757,7 @@ function parseReplyPolicy(
     return "nobody"; // present but no automaticApproval → nobody allowed automatically
   }
 
-  if (autoApproval === PUBLIC_AUDIENCE) {
+  if (isPublicAudience(autoApproval)) {
     return "everyone";
   }
 
@@ -784,7 +784,7 @@ function parseQuotePolicy(
     return "nobody"; // present but no automaticApproval → quoting disabled
   }
 
-  if (autoApproval === PUBLIC_AUDIENCE) {
+  if (isPublicAudience(autoApproval)) {
     return "everyone";
   }
 

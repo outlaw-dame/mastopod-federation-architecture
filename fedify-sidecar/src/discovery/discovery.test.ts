@@ -127,6 +127,20 @@ describe("account consent", () => {
     expect(failing.fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("knows an ATProto account that is gone from one that could not be read", async () => {
+    const did = "did:plc:abc123";
+    const answering = (message: string) => {
+      const get = vi.fn(async () => { throw new Error(message); });
+      return { get, checker: new AccountConsentChecker({ ap: apReader({}), appView: get, cache: memoryCache() }) };
+    };
+    const gone = answering("HTTP 400 from public.api.bsky.app");
+    expect(await gone.checker.checkDid(did)).toEqual({ ok: false, reason: "gone" });
+    await gone.checker.checkDid(did);
+    expect(gone.get).toHaveBeenCalledTimes(1);
+    const busy = answering("HTTP 429 from public.api.bsky.app");
+    expect(await busy.checker.checkDid(did)).toEqual({ ok: false, reason: "unreadable" });
+  });
+
   it("checks ATProto profiles: logged-out label, bio and pinned post", async () => {
     const did = "did:plc:abc123";
     const profile = (extra: Record<string, unknown> = {}) => ({ did, handle: "z.bsky.social", displayName: "Z", description: "Music", ...extra });
@@ -142,6 +156,21 @@ describe("account consent", () => {
       { posts: [{ record: { text: "hi", facets: [{ features: [{ $type: "app.bsky.richtext.facet#tag", tag: "NoAI" }] }] } }] },
     )).toEqual({ ok: false, reason: "opt_out_tag" });
     expect(await new AccountConsentChecker({ ap: apReader({}), appView: vi.fn(), cache: memoryCache() }).checkDid("did:key:z6Mk")).toEqual({ ok: false, reason: "invalid_did" });
+  });
+
+  it("lets an account hidden from logged-out viewers into packs only, and still honours no-search tags and blocks", async () => {
+    const did = "did:plc:abc123";
+    const labels = [{ val: "!no-unauthenticated" }];
+    const checker = (extra: Record<string, unknown> = {}) =>
+      new AccountConsentChecker({ ap: apReader({}), appView: vi.fn(async () => ({ did, handle: "z.example", labels, ...extra })), cache: memoryCache() });
+    const pack = { allowHiddenFromLoggedOut: true };
+    const both = checker();
+    expect(await both.checkDid(did, pack)).toMatchObject({ ok: true, account: { did } });
+    // The kept yes for a pack is not an answer for suggestions, nor the other way round.
+    expect(await both.checkDid(did)).toEqual({ ok: false, reason: "hidden_from_logged_out" });
+    expect(await both.checkDid(did, pack)).toMatchObject({ ok: true });
+    expect(await checker({ description: "#NoSearch" }).checkDid(did, pack)).toEqual({ ok: false, reason: "opt_out_tag" });
+    expect(await checker({ viewer: { blockedBy: true } }).checkDid(did, pack)).toEqual({ ok: false, reason: "blocked" });
   });
 });
 
@@ -302,7 +331,11 @@ describe("discovery route", () => {
     const ok = await post({ authorization: "Bearer secret" }, { tags: ["ai"], limit: 500 });
     expect(ok.statusCode).toBe(200);
     expect(ok.json()).toEqual({ packs: [{ uri: "https://a.example/u/p", protocol: "ap" }] });
-    expect(packs.suggest).toHaveBeenCalledWith(["ai"], 30);
+    expect(packs.suggest).toHaveBeenCalledWith(["ai"], 30, false);
+    await post({ authorization: "Bearer secret" }, { tags: ["ai"], adult: true });
+    expect(packs.suggest).toHaveBeenLastCalledWith(["ai"], 10, true);
+    await post({ authorization: "Bearer secret" }, { tags: ["ai"], adult: "yes" });
+    expect(packs.suggest).toHaveBeenLastCalledWith(["ai"], 10, false);
     await app.close();
 
     const without = Fastify();
@@ -344,6 +377,9 @@ describe("discovery route", () => {
         { did: "did:plc:fine", ok: true },
       ],
     });
+    expect(consent.checkDid).toHaveBeenLastCalledWith("did:plc:fine", { allowHiddenFromLoggedOut: false });
+    await post(auth, { accounts: [{ did: "did:plc:fine" }], allowHiddenFromLoggedOut: true });
+    expect(consent.checkDid).toHaveBeenLastCalledWith("did:plc:fine", { allowHiddenFromLoggedOut: true });
     await app.close();
   });
 });

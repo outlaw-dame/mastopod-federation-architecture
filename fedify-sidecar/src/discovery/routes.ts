@@ -9,6 +9,9 @@
  *   { "accounts": [{ "actorUri": "https://…" }, { "did": "did:plc:…" }] }
  *   → { "results": [{ "actorUri": "https://…", "ok": true }, { "did": "did:plc:…", "ok": false, "reason": "opt_out_tag" }] }
  *
+ * With "allowHiddenFromLoggedOut": true, an ATProto account isn't refused only because it hides from logged-out
+ * viewers. Starter packs ask this way: Bluesky lets anyone add such an account too.
+ *
  * With "show": true, an account that said yes also comes with what to show for it, under "account".
  *
  * "unreadable" means the account could not be checked just now, not that it said no.
@@ -39,11 +42,13 @@
  * POST /internal/discovery/tag-posts — takes in recent posts with a hashtag, for its page (TagPosts).
  *
  * POST /internal/discovery/feeds, search-feeds, feed-info — ATProto feeds to offer, by name, by address (FeedDirectory).
+ * Those for adults only with "adult": true.
  * POST /internal/discovery/feed-posts — the posts of a feed someone opens, which are then taken in (FeedPosts).
  * POST /internal/discovery/feed-feedback — a reader's "more like this" or "less like this", for the feed's own server (FeedPosts.feedback).
  *
  * POST /internal/discovery/pack-suggestions — public starter packs and collections about those hashtags, on both
- * protocols, whose curators asked to be found (PackSuggestions). Same body:
+ * protocols, whose curators asked to be found (PackSuggestions). Same body, with "adult": true where packs for adults
+ * may be among them (left out otherwise; pack-search takes it too):
  *   → { "packs": [{ uri, protocol, curator, curatorHandle, name, description, members, joined, tags }] }
  * POST /internal/discovery/popular-kits — popular starter kits on Loops (LoopsKits). { limit }
  *   → { "packs": [the same, with avatar and banner] }
@@ -179,10 +184,11 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     }
     const consent = suggestions.consent;
     const show = body["show"] === true;
+    const allowHiddenFromLoggedOut = body["allowHiddenFromLoggedOut"] === true;
     const results = await inBatches(accounts, CONSENT_CONCURRENCY, async (account) => {
       let answer: ConsentAnswer;
       try {
-        answer = "did" in account ? await consent.checkDid(account.did) : await consent.checkActor(account.actorUri);
+        answer = "did" in account ? await consent.checkDid(account.did, { allowHiddenFromLoggedOut }) : await consent.checkActor(account.actorUri);
       } catch {
         answer = { ok: false, reason: "unreadable" };
       }
@@ -428,19 +434,19 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
   feedRoute("feeds", 512 * 1024, Boolean(feeds), (body) => {
     const tags = texts(body["tags"], MAX_FEED_TAGS, (tag) => tag.length <= 100);
     const people = texts(body["people"], MAX_FEED_PEOPLE, (did) => DID.test(did));
-    return tags && people ? { limit: size(body["limit"], MAX_FEEDS, 12), tags, people } : null;
-  }, `tags: at most ${MAX_FEED_TAGS}; people: at most ${MAX_FEED_PEOPLE} DIDs`, ({ limit, tags, people }) => feeds!.lists(limit, tags, people));
+    return tags && people ? { limit: size(body["limit"], MAX_FEEDS, 12), tags, people, adult: body["adult"] === true } : null;
+  }, `tags: at most ${MAX_FEED_TAGS}; people: at most ${MAX_FEED_PEOPLE} DIDs`, ({ limit, tags, people, adult }) => feeds!.lists(limit, tags, people, adult));
 
   feedRoute("search-feeds", 8 * 1024, Boolean(feeds), (body) => {
     const q = typeof body["q"] === "string" ? body["q"].trim() : "";
     const cursor = cursorOf(body["cursor"]);
-    return [...q].length >= 2 && [...q].length <= 100 && cursor !== undefined ? { q, cursor, limit: size(body["limit"], MAX_FEED_SEARCH, 25) } : null;
-  }, "q must be 2 to 100 characters", ({ q, limit, cursor }) => feeds!.search(q, limit, cursor));
+    return [...q].length >= 2 && [...q].length <= 100 && cursor !== undefined ? { q, cursor, limit: size(body["limit"], MAX_FEED_SEARCH, 25), adult: body["adult"] === true } : null;
+  }, "q must be 2 to 100 characters", ({ q, limit, cursor, adult }) => feeds!.search(q, limit, cursor, adult));
 
   feedRoute("feed-info", 64 * 1024, Boolean(feeds), (body) => {
     const uris = texts(body["uris"], MAX_FEED_INFO, (uri) => uri.length <= 2048);
-    return uris?.length ? uris : null;
-  }, `uris must be 1 to ${MAX_FEED_INFO} feed addresses`, async (uris) => ({ feeds: await feeds!.info(uris) }));
+    return uris?.length ? { uris, adult: body["adult"] === true } : null;
+  }, `uris must be 1 to ${MAX_FEED_INFO} feed addresses`, async ({ uris, adult }) => ({ feeds: await feeds!.info(uris, adult) }));
 
   feedRoute("feed-posts", 8 * 1024, Boolean(feedPosts), (body) => {
     const uri = body["uri"];
@@ -468,6 +474,26 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
   listRoute("popular-kits", "packs", MAX_POPULAR_KITS, 12, suggestions.kits ? (limit) => suggestions.kits!.list(limit) : null);
   listRoute("trending-links", "links", MAX_LINKS, 10, trendingLinks ? (...asked) => trendingLinks.list(...asked) : null);
 
+  /** { q, limit } → { packs }: starter packs, starter kits and collections of every network with all those words. */
+  app.post("/internal/discovery/pack-search", { bodyLimit: 8 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    const packs = suggestions.packs;
+    if (!packs) return reply.code(503).send({ error: "unavailable" });
+    const body = jsonBody(req);
+    const q = body["q"];
+    if (typeof q !== "string" || !q.trim() || q.length > 200) {
+      return reply.code(400).send({ error: "invalid_request", message: "q must be the words to look for, at most 200 characters" });
+    }
+    const limit = typeof body["limit"] === "number" ? Math.min(MAX_PACK_LIMIT, Math.max(1, Math.floor(body["limit"]))) : 20;
+    try {
+      return { packs: await packs.search(q, limit, body["adult"] === true) };
+    } catch (error) {
+      deps.logger?.error("discovery: pack search failed", { error: error instanceof Error ? error.message : String(error) });
+      return reply.code(503).send({ error: "unavailable" });
+    }
+  });
+
   app.post("/internal/discovery/pack-suggestions", { bodyLimit: 32 * 1024 }, async (req, reply) => {
     reply.header("cache-control", "no-store");
     if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
@@ -480,7 +506,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     }
     const limit = typeof body["limit"] === "number" ? Math.min(MAX_PACK_LIMIT, Math.max(1, Math.floor(body["limit"]))) : 10;
     try {
-      return { packs: await packs.suggest(tags as string[], limit) };
+      return { packs: await packs.suggest(tags as string[], limit, body["adult"] === true) };
     } catch (error) {
       deps.logger?.error("discovery: pack suggestions failed", { error: error instanceof Error ? error.message : String(error) });
       return reply.code(503).send({ error: "unavailable" });

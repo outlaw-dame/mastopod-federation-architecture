@@ -13,6 +13,9 @@
  *
  * Search and `info` show any feed, living or not, that isn't labelled: someone who names a feed should find it.
  *
+ * A feed for adults (labelled so, or saying so itself) is marked `adult`, and given only when the caller asks for them,
+ * which it does for people who turned adult content on.
+ *
  * The directory is the same for everyone, kept in Valkey and built again behind (KeptList). This server's moderation
  * applies each time it is read. A feed by an account on our own Pods is a Paper feed, whichever app or server makes it;
  * those have a list of their own, new ones included, which no list by likes would show. `protocol` and `madeWith` leave room for feeds this architecture serves and for
@@ -44,6 +47,8 @@ const CHECKED_POPULAR = 80;
 const CHECKED_PER_CATEGORY = 30;
 const CHECKED_TRENDING = 60;
 const CHECKED_SURF = 60;
+/** Apart from the others, so that they take no place from them. */
+const CHECKED_ADULT = 40;
 const CONCURRENCY = 4;
 /** Building asks the AppView about 500 times, so it isn't done again within minutes for a few searches that failed. */
 const FAILED_ASKS_FINE = 5;
@@ -62,16 +67,25 @@ const SURF_SERVICE = "bsky.surf.social";
 const SURF_QUERY = "surf.social";
 const SURF_PAGES = 3;
 
-/** Labels that keep a feed, or whoever made it, off a page shown to everyone. */
+const DIRECTORY_KEY = "discovery:feeds:v4";
+
+/** Labels that keep a feed, or whoever made it, out for everyone. */
 const HIDDEN_LABELS = new Set([
   "!hide", "!warn", "!takedown", "!suspend", "!no-unauthenticated", "spam", "impersonation", "scam",
-  "porn", "sexual", "nudity", "graphic-media", "gore", "nsfw", "corpse", "self-harm", "intolerant", "threat",
+  "graphic-media", "gore", "corpse", "self-harm", "intolerant", "threat",
 ]);
-/** Adult feeds are often not labelled, but say so. */
+/** Labels that keep it from everyone who hasn't turned adult content on. */
+const ADULT_LABELS = new Set(["porn", "sexual", "nudity", "nsfw"]);
+/** Adult feeds and starter packs are often not labelled, but say so. */
 const ADULT_WORDS = /(?:^|[^\p{L}\p{N}])(?:nsfw|18\+|porn\p{L}*|boob\p{L}*|nudes?|nudity|hentai|onlyfans|xxx|lewds?|smut|bdsm|fetish\p{L}*|kink\p{L}*|erotic\p{L}*)(?:$|[^\p{L}\p{N}])/iu;
 
 /** "No NSFW please" says the opposite. */
 const ADULT_DENIED = /(?:^|[^\p{L}\p{N}])(?:no|not|non|never|without|zero|free of)[\s-]+(?:nsfw|porn\p{L}*|nudes?|nudity)(?![\p{L}\p{N}])/giu;
+
+/** Whether a name or description says that what it names is for adults. */
+export function saysAdult(words: string): boolean {
+  return words.includes("🔞") || ADULT_WORDS.test(words.replace(ADULT_DENIED, " "));
+}
 
 /** Feeds that answer with a plain server error, not 401, when they aren't told who reads. */
 export const PERSONAL_FEEDS: ReadonlySet<string> = new Set([
@@ -114,6 +128,8 @@ export interface Feed {
   personal: boolean;
   /** Its maker says it takes "more like this" and "less like this". */
   takesFeedback: boolean;
+  /** For adults: only for people who turned adult content on. */
+  adult: boolean;
   /** Its newest post when it was last checked; null when it wasn't. */
   lastPostAt: string | null;
 }
@@ -137,9 +153,9 @@ export function statusOf(error: unknown): number {
   return Number(/^HTTP (\d{3})\b/u.exec(error instanceof Error ? error.message : "")?.[1] ?? 0);
 }
 
-const labelled = (subject: Record<string, unknown> | null): boolean =>
+const labelled = (subject: Record<string, unknown> | null, labels: ReadonlySet<string>): boolean =>
   asArray(subject?.["labels"]).map(record).some((label) =>
-    label?.["neg"] !== true && typeof label?.["val"] === "string" && HIDDEN_LABELS.has(label["val"].toLowerCase()));
+    label?.["neg"] !== true && typeof label?.["val"] === "string" && labels.has(label["val"].toLowerCase()));
 
 const text = (value: unknown, max: number): string | null => plainText(value, max) || null;
 
@@ -158,7 +174,7 @@ export function feedCategory(name: string, description: string | null): Category
   return category && words.filter((word) => categoryOf([word]) === category).length >= 2 ? category : null;
 }
 
-/** A feed as the AppView describes it; null for one that is not shown to everyone. Exported for tests. */
+/** A feed as the AppView describes it; null for one that is shown to nobody. Exported for tests. */
 export function feedFromView(raw: unknown, paperServices: ReadonlySet<string> = new Set()): Feed | null {
   const view = record(raw);
   const creator = record(view?.["creator"]);
@@ -166,9 +182,8 @@ export function feedFromView(raw: unknown, paperServices: ReadonlySet<string> = 
   const did = creator?.["did"];
   const name = text(view?.["displayName"], 120);
   if (!view || typeof uri !== "string" || !FEED_URI.test(uri) || typeof did !== "string" || !DID_PATTERN.test(did) || !name) return null;
-  if (!uri.startsWith(`at://${did}/`) || labelled(view) || labelled(creator)) return null;
+  if (!uri.startsWith(`at://${did}/`) || labelled(view, HIDDEN_LABELS) || labelled(creator, HIDDEN_LABELS)) return null;
   const description = text(view["description"], DESCRIPTION_MAX);
-  if (ADULT_WORDS.test(`${name}\n${description ?? ""}`.replace(ADULT_DENIED, " "))) return null;
   const service = typeof view["did"] === "string" ? view["did"] : "";
   const handle = typeof creator!["handle"] === "string" && creator!["handle"] !== "handle.invalid" ? creator!["handle"].slice(0, 253) : null;
   return {
@@ -186,6 +201,7 @@ export function feedFromView(raw: unknown, paperServices: ReadonlySet<string> = 
     video: view["contentMode"] === "app.bsky.feed.defs#contentModeVideo",
     personal: false,
     takesFeedback: view["acceptsInteractions"] === true,
+    adult: labelled(view, ADULT_LABELS) || labelled(creator, ADULT_LABELS) || saysAdult(`${name}\n${description ?? ""}`),
     lastPostAt: null,
   };
 }
@@ -228,15 +244,15 @@ export class FeedDirectory {
   }) {
     const shared = { cache: deps.cache, now: () => this.now(), onError: (error: unknown) => this.warn("refresh", error) };
     this.directory = new KeptList({
-      ...shared, key: "discovery:feeds:v3", freshMs: FRESH_MS, keepSeconds: KEEP_SECONDS,
+      ...shared, key: DIRECTORY_KEY, freshMs: FRESH_MS, keepSeconds: KEEP_SECONDS,
       build: () => this.build(), keepPart: (feeds) => feeds.length >= MAX_FEEDS,
     });
     this.rising = new KeptList({
-      ...shared, key: "discovery:feeds-rising:v2", freshMs: TRENDING_FRESH_MS, keepSeconds: TRENDING_KEEP_SECONDS,
+      ...shared, key: "discovery:feeds-rising:v3", freshMs: TRENDING_FRESH_MS, keepSeconds: TRENDING_KEEP_SECONDS,
       build: () => this.buildRising(), keepPart: () => true,
     });
     this.own = new KeptList({
-      ...shared, key: "discovery:feeds-own:v1", freshMs: OWN_FRESH_MS, keepSeconds: TRENDING_KEEP_SECONDS,
+      ...shared, key: "discovery:feeds-own:v2", freshMs: OWN_FRESH_MS, keepSeconds: TRENDING_KEEP_SECONDS,
       build: () => this.buildOwn(),
     });
   }
@@ -246,8 +262,8 @@ export class FeedDirectory {
     await Promise.all([this.directory.get(), this.rising.get(), this.own.get()]).catch((error) => this.warn("first build", error));
   }
 
-  /** Everything the Feeds page offers. `tags` and `people` pick the lists for one reader. */
-  async lists(limit: number, tags: readonly string[] = [], people: readonly string[] = []): Promise<FeedLists> {
+  /** Everything the Feeds page offers. `tags` and `people` pick the lists for one reader; `adult`: feeds for adults may be among them. */
+  async lists(limit: number, tags: readonly string[] = [], people: readonly string[] = [], adult = false): Promise<FeedLists> {
     const [all, trending, own] = await Promise.all([
       this.soon("directory", this.directory.get()),
       this.soon("trending", this.rising.get()),
@@ -258,7 +274,7 @@ export class FeedDirectory {
       if (await screenRefuses(this.deps.screen, did, this.deps.logger)) refused.add(did);
     }));
     const today = new Map(trending.map((feed) => [feed.uri, feed.likesToday]));
-    const allowed = (feeds: Feed[]) => feeds.filter((feed) => !refused.has(feed.creator.did));
+    const allowed = (feeds: Feed[]) => feeds.filter((feed) => (adult || !feed.adult) && !refused.has(feed.creator.did));
     const withToday = (feeds: Feed[]) => feeds.map((feed) => ({ ...feed, likesToday: today.get(feed.uri) ?? null }));
     const listed = withToday(allowed(all));
     const rising = allowed(trending);
@@ -280,20 +296,20 @@ export class FeedDirectory {
   }
 
   /** Feeds by name or subject, as the AppView finds them. */
-  async search(query: string, limit: number, cursor: string | null = null): Promise<{ feeds: Feed[]; cursor: string | null }> {
+  async search(query: string, limit: number, cursor: string | null = null, adult = false): Promise<{ feeds: Feed[]; cursor: string | null }> {
     const body = record(await this.deps.appView("app.bsky.unspecced.getPopularFeedGenerators", {
       query, limit: String(limit), ...(cursor ? { cursor } : {}),
     }));
     if (!Array.isArray(body?.["feeds"])) throw new Error("the AppView did not answer with feeds");
     const next = body["cursor"];
-    return { feeds: await this.known(this.read(body["feeds"])), cursor: typeof next === "string" && next && next.length <= 1024 ? next : null };
+    return { feeds: await this.known(this.read(body["feeds"]), adult), cursor: typeof next === "string" && next && next.length <= 1024 ? next : null };
   }
 
   /** What to show for feeds named by address, in the order asked; unknown and refused ones are left out. */
-  async info(uris: readonly string[]): Promise<Feed[]> {
+  async info(uris: readonly string[], adult = false): Promise<Feed[]> {
     const wanted = [...new Set(uris)].filter((uri) => FEED_URI.test(uri)).slice(0, MAX_FEED_INFO);
     if (!wanted.length) return [];
-    const feeds = new Map((await this.known(await this.describe(wanted))).map((feed) => [feed.uri, feed]));
+    const feeds = new Map((await this.known(await this.describe(wanted), adult)).map((feed) => [feed.uri, feed]));
     return wanted.flatMap((uri) => feeds.get(uri) ?? []);
   }
 
@@ -320,11 +336,12 @@ export class FeedDirectory {
     }).filter(({ score }) => score >= 2).sort((a, b) => b.score - a.score || b.feed.likes - a.feed.likes).map(({ feed }) => feed);
   }
 
-  /** Adds what the directory knows of these feeds, and takes out those this server refuses. */
-  private async known(feeds: Feed[]): Promise<Feed[]> {
+  /** Adds what the directory knows of these feeds, and takes out those this server refuses, and those for adults unless asked for. */
+  private async known(found: Feed[], adult: boolean): Promise<Feed[]> {
+    const feeds = found.filter((feed) => adult || !feed.adult);
     const kept = new Map<string, Feed>();
     try {
-      const raw = await this.deps.cache.get("discovery:feeds:v3");
+      const raw = await this.deps.cache.get(DIRECTORY_KEY);
       for (const feed of (raw ? (JSON.parse(raw) as { value: Feed[] }).value : [])) kept.set(feed.uri, feed);
     } catch {
       // Shown without it.
@@ -372,10 +389,12 @@ export class FeedDirectory {
     const byLikes = (feeds: Feed[]) => shown(feeds.filter((feed) => feed.likes >= (feed.service === SURF_SERVICE ? SURF_MIN_LIKES : MIN_LIKES)).sort((a, b) => b.likes - a.likes), Infinity);
     const popular = [...first.feeds, ...second.feeds];
     const everything = byLikes([...popular, ...found.flatMap(({ feeds }) => feeds), ...surf]);
+    const forAll = (feeds: Feed[]) => byLikes(feeds).filter((feed) => !feed.adult);
     const candidates = shown([
-      ...byLikes(popular).slice(0, CHECKED_POPULAR),
-      ...CATEGORIES.flatMap((category) => everything.filter((feed) => feed.category === category).slice(0, CHECKED_PER_CATEGORY)),
-      ...byLikes(surf).slice(0, CHECKED_SURF),
+      ...forAll(popular).slice(0, CHECKED_POPULAR),
+      ...CATEGORIES.flatMap((category) => everything.filter((feed) => feed.category === category && !feed.adult).slice(0, CHECKED_PER_CATEGORY)),
+      ...forAll(surf).slice(0, CHECKED_SURF),
+      ...everything.filter((feed) => feed.adult).slice(0, CHECKED_ADULT),
     ], Infinity);
     if (!candidates.length) throw new Error("no feeds were found");
     return { value: await this.marked(byLikes(await this.living(candidates))), complete: listed && failed <= FAILED_ASKS_FINE };

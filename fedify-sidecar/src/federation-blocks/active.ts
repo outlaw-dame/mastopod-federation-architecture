@@ -54,7 +54,11 @@ export function isEnforcedEntry(entry: { sources: string[] }): boolean {
 export function federationBlockFor(hostOrUrl: string | null | undefined, point: BlockCheckPoint): BlockMatch | null {
   if (!hostOrUrl) return null;
   const match = state.set.match(hostOrUrl);
-  if (!match) return null;
+  if (!match) {
+    const watched = state.set.matchWatched(hostOrUrl);
+    if (watched) report(watched, point, false);
+    return null;
+  }
   const enforcing = state.isEnforcing();
   // Before list enforcement starts, a manual block still applies by itself.
   const applied = enforcing
@@ -63,13 +67,17 @@ export function federationBlockFor(hostOrUrl: string | null | undefined, point: 
       ? state.set.match(hostOrUrl, { manualOnly: true })
       : null;
   const enforced = applied !== null && applied.severity === match.severity;
+  report(match, point, enforced);
+  return applied;
+}
+
+function report(match: BlockMatch, point: BlockCheckPoint, enforced: boolean): void {
   federationBlockDecisions.inc({ severity: match.severity, point, enforced: enforced ? "true" : "false" });
   try {
     state.onMatch?.(match, point, enforced);
   } catch {
     // Reporting never decides the outcome.
   }
-  return applied;
 }
 
 /** Nothing is accepted from, sent to or fetched from a suspended server. */

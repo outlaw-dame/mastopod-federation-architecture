@@ -6,11 +6,15 @@
  *   FEDERATION_BLOCKLISTS_REFRESH_HOURS      how often the lists are read again (default 6)
  *   FEDERATION_BLOCKLIST_SOURCES             JSON array replacing the default sources:
  *                                            [{"id":"…","url":"https://…","severity":"suspend"|"silence"}]
+ *                                            ("mode":"report" on a source only counts what it would block)
+ *   FEDERATION_BLOCKLIST_OLIPHANT_TIER0      the kept copy of Oliphant's retired tier 0 list:
+ *                                            report (default) | suspend | silence | off
  *   FEDERATION_BLOCKLIST_ALLOW               extra hosts never blocked by a list, comma separated
  *   FEDERATION_BLOCKLIST_EXACT_ONLY          extra shared-hosting domains blocked on the exact host only
  */
 import type { BlockSeverity } from "./FederationBlockSet.js";
 import { blockListHostname } from "./mastodonCsv.js";
+import { OLIPHANT_TIER0_DOMAINS } from "./oliphantTier0.js";
 
 export type FederationBlocklistMode = "enforce" | "report" | "off";
 
@@ -21,6 +25,10 @@ export interface BlockListSource {
   url: string;
   /** The severity this server applies to every domain on the list. */
   severity: BlockSeverity;
+  /** report: what it would block is counted and nothing is blocked because of it. */
+  mode?: "enforce" | "report";
+  /** A list kept in this code instead of read from `url`. */
+  domains?: readonly string[];
 }
 
 /**
@@ -60,7 +68,24 @@ export const DEFAULT_ALLOWED_HOSTS: readonly string[] = [
 ];
 
 /** Shared hosting: a listed one blocks only that exact host, never every app hosted under it. */
-export const DEFAULT_EXACT_ONLY_DOMAINS: readonly string[] = ["repl.co", "hf.space", "mooo.com", "workers.dev"];
+export const DEFAULT_EXACT_ONLY_DOMAINS: readonly string[] = ["repl.co", "hf.space", "mooo.com", "workers.dev", "ignorelist.com"];
+
+/** Oliphant's retired tier 0 list, as the operator set it; null when it is off. */
+function oliphantTier0(value: string | undefined): BlockListSource | null {
+  const choice = (value ?? "").trim().toLowerCase() || "report";
+  if (choice === "off" || choice === "false") return null;
+  if (choice !== "report" && choice !== "suspend" && choice !== "silence") {
+    throw new Error("FEDERATION_BLOCKLIST_OLIPHANT_TIER0 must be report, suspend, silence or off");
+  }
+  return {
+    id: "oliphant-tier0",
+    name: "Oliphant unified tier 0 (retired April 2026, kept copy)",
+    url: "https://codeberg.org/oliphant/blocklists",
+    severity: choice === "silence" ? "silence" : "suspend",
+    mode: choice === "report" ? "report" : "enforce",
+    domains: OLIPHANT_TIER0_DOMAINS,
+  };
+}
 
 export interface FederationBlocklistConfig {
   mode: FederationBlocklistMode;
@@ -101,7 +126,13 @@ export function parseBlockListSources(value: string | undefined): BlockListSourc
     if (item.severity !== "suspend" && item.severity !== "silence") {
       throw new Error(`FEDERATION_BLOCKLIST_SOURCES[${index}].severity must be suspend or silence`);
     }
-    return { id: item.id, name: typeof item.name === "string" ? item.name : item.id, url: item.url, severity: item.severity };
+    if (item.mode !== undefined && item.mode !== "enforce" && item.mode !== "report") {
+      throw new Error(`FEDERATION_BLOCKLIST_SOURCES[${index}].mode must be enforce or report`);
+    }
+    return {
+      id: item.id, name: typeof item.name === "string" ? item.name : item.id, url: item.url, severity: item.severity,
+      ...(item.mode ? { mode: item.mode } : {}),
+    };
   });
 }
 
@@ -109,11 +140,13 @@ export function resolveFederationBlocklistConfig(env: NodeJS.ProcessEnv): Federa
   const rawMode = (env["FEDERATION_BLOCKLISTS"] ?? "").trim().toLowerCase();
   const mode: FederationBlocklistMode =
     rawMode === "off" || rawMode === "false" ? "off" : rawMode === "report" ? "report" : "enforce";
+  const sources = parseBlockListSources(env["FEDERATION_BLOCKLIST_SOURCES"]);
+  const kept = oliphantTier0(env["FEDERATION_BLOCKLIST_OLIPHANT_TIER0"]);
   return {
     mode,
     reportWindowMs: positiveNumber(env["FEDERATION_BLOCKLISTS_REPORT_WINDOW_MINUTES"], 30) * 60_000,
     refreshIntervalMs: Math.max(15 * 60_000, positiveNumber(env["FEDERATION_BLOCKLISTS_REFRESH_HOURS"], 6) * 3_600_000),
-    sources: parseBlockListSources(env["FEDERATION_BLOCKLIST_SOURCES"]),
+    sources: kept && !sources.some((source) => source.id === kept.id) ? [...sources, kept] : sources,
     allow: [...new Set([...DEFAULT_ALLOWED_HOSTS, ...hostList(env["FEDERATION_BLOCKLIST_ALLOW"])])],
     exactOnly: [...new Set([...DEFAULT_EXACT_ONLY_DOMAINS, ...hostList(env["FEDERATION_BLOCKLIST_EXACT_ONLY"])])],
   };

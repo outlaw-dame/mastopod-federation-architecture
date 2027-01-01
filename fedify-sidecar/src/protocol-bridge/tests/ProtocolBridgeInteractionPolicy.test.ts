@@ -130,6 +130,29 @@ describe("AP → canonical: interactionPolicy parsing", () => {
     expect(intent.interactionPolicy).toBeNull();
   });
 
+  // The Pod's JSON-LD framing compacts the public collection to `as:Public`.
+  it.each([
+    ["as:Public", "as:Public"],
+    ["an as:Public array", ["as:Public"]],
+    ["Public", "Public"],
+  ])("reads %s as the default (everyone), not as nobody", async (_label, approval) => {
+    const { translationContext } = createProtocolBridgeContexts(
+      createIdentityRepo() as any,
+      new InMemoryAtAliasStore(),
+    );
+    const intent = await new ActivityPubToCanonicalTranslator().translate(
+      makeCreateNote({
+        canReply: { automaticApproval: approval },
+        canQuote: { automaticApproval: approval },
+      }),
+      translationContext,
+    );
+    expect(intent?.kind).toBe("PostCreate");
+    if (!intent || intent.kind !== "PostCreate") return;
+
+    expect(intent.interactionPolicy).toBeNull();
+  });
+
   it("parses canReply:followers (followers URI) from AP", async () => {
     const aliasStore = new InMemoryAtAliasStore();
     const { translationContext } = createProtocolBridgeContexts(
@@ -339,6 +362,25 @@ describe("canonical → AT: gate record emission", () => {
     expect(collections).not.toContain("app.bsky.feed.postgate");
     // Only the post record.
     expect(collections).toContain("app.bsky.feed.post");
+  });
+
+  it("emits only the post for the Pod's default quote policy, spelled as:Public", async () => {
+    const { translationContext, projectionContext } = createProtocolBridgeContexts(
+      createIdentityRepo() as any,
+      new InMemoryAtAliasStore(),
+    );
+    const intent = await new ActivityPubToCanonicalTranslator().translate(
+      makeCreateNote({ canQuote: { automaticApproval: ["as:Public"] } }),
+      translationContext,
+    );
+    expect(intent?.kind).toBe("PostCreate");
+    if (!intent || intent.kind !== "PostCreate") return;
+
+    const result = await new CanonicalToAtprotoProjector().project(intent, projectionContext);
+    expect(result.kind).toBe("success");
+    if (result.kind !== "success") return;
+
+    expect(result.commands.map((c) => c.collection)).toEqual(["app.bsky.feed.post"]);
   });
 
   it("emits a threadgate record for canReply:nobody", async () => {

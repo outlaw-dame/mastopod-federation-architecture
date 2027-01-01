@@ -1,0 +1,36 @@
+# Mitra as the gateway of a nomadic account (FEP-ef61). The account itself lives in Minimitra on the host, which holds
+# its key (scripts/register-nomadic-account.sh). The database is reachable only inside this test, and thrown away.
+services:
+  mitra-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: mitra
+      POSTGRES_USER: mitra
+      POSTGRES_HOST_AUTH_METHOD: trust
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mitra -d mitra"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - ap-interop
+
+  mitra-app:
+    image: codeberg.org/silverpill/mitra:6.2.0
+    depends_on:
+      mitra-db:
+        condition: service_healthy
+    entrypoint: ["mitra"]
+    command: ["server"]
+    environment:
+      CONFIG_PATH: /etc/mitra/config.yaml
+      # The fixture's CA is the only one this server needs.
+      SSL_CERT_FILE: /certs/rootCA.crt
+    volumes:
+      - ./runtime/mitra/config.yaml:/etc/mitra/config.yaml:ro
+      - ./runtime/certs/rootCA.crt:/certs/rootCA.crt:ro
+    # Mitra wants to own its folder, and nothing in it has to last.
+    tmpfs:
+      - /var/lib/mitra
+    networks:
+      - ap-interop

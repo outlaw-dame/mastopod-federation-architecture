@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ContentTermFilter, activityPubTermFields, atprotoTermFields, resolveContentTermConfig } from "./ContentTermFilter.js";
+import { ContentTermFilter, activityPubTermFields, atprotoTermFields, positionOf, resolveContentTermConfig } from "./ContentTermFilter.js";
 import { CONTENT_TERM_HITS_KEY, ContentTermScreen } from "./ContentTermScreen.js";
 import { SpamEvaluator } from "../mrf/SpamEvaluator.js";
 import { DefaultAtWriteGateway } from "../at-adapter/writes/DefaultAtWriteGateway.js";
@@ -44,6 +44,53 @@ describe("content terms", () => {
     expect(hit(filter, "c_o_c_k")?.term.key).toBe("cock");
   });
 
+  it("undoes disguises: characters nobody sees, look-alike letters, letters set apart", () => {
+    const filter = enforce();
+    const disguised = {
+      "zero-width space": "c\u200bo\u200bck", "soft hyphen": "co\u00adck", "word joiner": "co\u2060ck", "zero-width joiner": "co\u200dck",
+      "variation selector": "co\ufe0fck", "Cyrillic o": "c\u043eck", "Cyrillic throughout": "what a \u0441\u043e\u0441\u043a, look", "Greek o": "c\u03bfck",
+      "small capitals": "\u1d04\u1d0f\u1d04\u1d0b", "boxed letters": "\u{1f172}\u{1f17e}\u{1f172}\u{1f17a}", "set apart": "a big c o c k here",
+      "dots between": "c.o.c.k", "several at once": "look: \u0441 \u200b0 c \u043a", "beside a word of one letter": "what a c o c k",
+      "before one": "c o c k I said", "wide apart": "c     o     c     k",
+    };
+    for (const [how, text] of Object.entries(disguised)) expect(hit(filter, text)?.term.key, how).toBe("cock");
+    expect(hit(filter, "", ["#l\u043elicon"])?.term.key).toBe("lolicon");
+    expect(hit(filter, "", ["lol\u200bicon"])?.term.key).toBe("lolicon");
+    // A word written in another alphabet, with something hidden in it.
+    const russian = new ContentTermFilter(resolveContentTermConfig({ CONTENT_TERMS: "\u0441\u0443\u043a\u0430", CONTENT_TERMS_MODE: "enforce" }));
+    expect(hit(russian, "\u0441\u200b\u0443\u043a\u0430")).not.toBeNull();
+    const html = activityPubTermFields({ type: "Create", object: { type: "Note", content: "<p>loli&shy;con and loli&ZeroWidthSpace;con</p>" } });
+    expect(filter.match(html)?.term.key).toBe("lolicon");
+  });
+
+  it("leaves other languages, spelled-out letters and hidden characters that belong alone", () => {
+    const filter = new ContentTermFilter(resolveContentTermConfig({ CONTENT_TERMS: "cock, cum, pop, coco, con", CONTENT_TERMS_MODE: "enforce" }));
+    for (const text of [
+      // Real words that look like Latin ones, in posts with other words of their language.
+      "\u041c\u043e\u0439 \u0441\u043e\u0441\u043e \u0438 \u0440\u043e\u0440 \u0437\u0434\u0435\u0441\u044c", "\u03c4\u03bf \u03c1\u03bf\u03c1 \u03ba\u03b1\u03b9 \u03b8\u03ac\u03bb\u03b1\u03c3\u03c3\u03b1",
+      // Short ones with nothing else to tell by, a mention or an address aside.
+      "\u0441\u043e\u0441\u043e", "@anna@mastodon.social \u0440\u043e\u0440 https://example.com/a-doodle-doo", "c\u00f8ck",
+      "the U S A and the N B A", "a \u{1f468}\u200d\u{1f469}\u200d\u{1f467} family", "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", "document\u200bation", "A. B. Cummings",
+    ]) expect(hit(filter, text), text).toBeNull();
+    // A hashtag is read with its post.
+    expect(hit(filter, "\u041c\u043e\u0439 \u0434\u0435\u043d\u044c", ["#\u0440\u043e\u0440"])).toBeNull();
+    expect(hit(filter, "look at this", ["#\u0440\u043e\u0440"])).not.toBeNull();
+    const numbers = new ContentTermFilter(resolveContentTermConfig({ CONTENT_TERMS: "ass, hore, boobs", CONTENT_TERMS_MODE: "enforce" }));
+    for (const text of ["went for a 5.5 mile run", "I'd give it a 5/5 rating", "control A.5.5 applies", "my Galaxy A55", "at h\u00f8re det"]) {
+      expect(hit(numbers, text), text).toBeNull();
+    }
+    for (const text of ["b00b5", "a s s", "a$$"]) expect(hit(numbers, text), text).not.toBeNull();
+  });
+
+  it("finds where a disguised word stands, for the model to read around it", () => {
+    const filter = new ContentTermFilter(resolveContentTermConfig(env()));
+    const term = filter.terms.find(({ key }) => key === "cock")!;
+    const before = "\u200bw\u043erds **here** ";
+    expect(positionOf(`${before}c\u200b\u043eck after`, term.pattern)).toBe(before.length);
+    expect(positionOf(`${before}c o c k after`, term.pattern)).toBe(before.length);
+    expect(positionOf("nothing here\u200b", term.pattern)).toBe(-1);
+  });
+
   it("enforces always-reject terms in report mode, the rest only when enforcing", () => {
     expect(hit(report(), "lolicon art")).toMatchObject({ enforced: true, term: { tier: "always" } });
     expect(hit(report(), "", ["shota"])).toMatchObject({ enforced: true });
@@ -74,6 +121,34 @@ describe("content terms", () => {
         tag: [{ type: "Hashtag", name: "#Gooner" }],
       },
     });
+    // As a community passes it on, and with its types written the long way.
+    const post = { type: ["as:Note", "x"], content: "<p>pegging</p>" };
+    for (const activity of [{ type: "Announce", object: { type: "Create", object: post } }, { type: "as:Create", object: [post] }]) {
+      expect(activityPubTermFields(activity).texts.join("").trim()).toBe("pegging");
+    }
+    expect(activityPubTermFields({ type: "Announce", object: { type: "Undo", object: post } }).texts).toEqual([]);
+    // Nothing beside or inside a post takes it out of view, and each of several is read.
+    for (const activity of [
+      { type: "Create", object: { ...post, type: "Note", object: { type: "Person" } } },
+      { type: "Create", object: { ...post, type: "Note", object: { type: "Undo" } } },
+      { type: "Create", object: { ...post, type: ["Note", "Create"], object: { type: "Delete" } } },
+      { type: "Create", object: { ...post, type: ["Note", "Undo"] } },
+      { type: "Create", object: [{ type: "Person" }, { type: "Note", content: "fine" }, post] },
+      { ...post, type: "Note", object: "https://a.example/2" },
+    ]) expect(activityPubTermFields(activity).texts.join(" ")).toContain("pegging");
+    // As prefixed and expanded JSON-LD.
+    const AS = "https://www.w3.org/ns/activitystreams#";
+    for (const written of [
+      { type: "as:Note", "as:content": "<p>pegging</p>", "as:tag": { type: "as:Hashtag", "as:name": "#Gooner" } },
+      { "@type": [`${AS}Create`], [`${AS}object`]: [{
+        "@type": [`${AS}Note`], [`${AS}content`]: [{ "@value": "<p>pegging</p>" }, { "@value": "<p>two</p>", "@language": "en" }],
+        [`${AS}tag`]: [{ "@type": [`${AS}Hashtag`], [`${AS}name`]: [{ "@value": "#Gooner" }] }],
+      }] },
+    ]) {
+      const fields = activityPubTermFields(written);
+      expect(fields.texts.join(" ")).toContain("pegging");
+      expect(fields.hashtags).toEqual(["#Gooner"]);
+    }
     expect(fields.texts.join(" ")).toContain("pegging");
     expect(fields.texts.join(" ")).toContain("creampie");
     expect(fields.hashtags).toEqual(["#Gooner"]);
@@ -83,6 +158,19 @@ describe("content terms", () => {
     // Poll options are part of the post.
     expect(activityPubTermFields({ type: "Create", object: { type: "Question", content: "pick", oneOf: [{ type: "Note", name: "lolicon" }] } }).texts)
       .toContain("lolicon");
+    for (const field of ["oneOf", "anyOf"]) {
+      expect(activityPubTermFields({ "@id": "https://a.example/poll", type: "Question", [field]: [{ type: "Note", name: "lolicon" }] }).texts).toContain("lolicon");
+      expect(activityPubTermFields({ "@type": "as:Question", [`as:${field}`]: [{ "as:name": "one" }, { "as:name": "lolicon" }] }).texts).toContain("lolicon");
+    }
+    // Each part reads the same alone and in a list, as JSON-LD and RDF have it.
+    for (const wrap of [(value: unknown) => value, (value: unknown) => [value]]) {
+      for (const part of [
+        { source: wrap({ content: wrap("lolicon"), mediaType: wrap("text/plain") }) }, { oneOf: wrap({ name: wrap("lolicon") }) },
+        { attachment: wrap({ type: "Image", name: wrap("lolicon") }) }, { content: wrap("lolicon"), mediaType: wrap("text/html") },
+        { contentMap: wrap({ en: "lolicon" }) }, { summary: wrap("lolicon") },
+      ]) expect(activityPubTermFields({ type: wrap("Note"), ...part }).texts.join(" ")).toContain("lolicon");
+      expect(activityPubTermFields({ type: "Note", tag: wrap({ type: wrap("Hashtag"), name: wrap("#lolicon") }) }).hashtags).toEqual(["#lolicon"]);
+    }
     // A profile update isn't a post.
     expect(activityPubTermFields({ type: "Update", object: { type: "Person", name: "Shota" } }).texts).toEqual([]);
   });
@@ -241,6 +329,18 @@ describe("content terms", () => {
       const { screen } = setup(null);
       expect(await screen.screenAtproto({ text: "a cock crows" }, null, [], "a")).toMatchObject({ appliedAction: "accept" });
       expect(await outcomes(screen)).toEqual(["cock by-use unjudged"]);
+    });
+
+    it("reports a model that can't answer while those words are enforced", async () => {
+      const problems = (why: string | null, extra: Record<string, string> = {}) => {
+        const problem = vi.fn(async () => why);
+        const filter = new ContentTermFilter(resolveContentTermConfig(env({ CONTENT_TERMS: "incest", CONTENT_TERMS_BY_USE: "furry, cock", ...extra })));
+        return new ContentTermScreen(filter, null, { isSexual: async () => null, problem }).problems();
+      };
+      expect(await problems(null)).toEqual([]);
+      expect((await problems("ended with SIGKILL")).join()).toMatch(/one of 2 words doesn't answer.*ended with SIGKILL/u);
+      expect(await problems("ended", { CONTENT_TERMS_BY_USE: "" })).toEqual([]);
+      expect(await problems("ended", { CONTENT_TERMS_MODE: "off" })).toEqual([]);
     });
 
     it("takes the author's own adult label as the answer", async () => {

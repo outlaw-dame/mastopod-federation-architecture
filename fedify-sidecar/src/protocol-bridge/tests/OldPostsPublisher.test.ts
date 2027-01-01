@@ -72,7 +72,7 @@ function setup(records: ReturnType<typeof post>[]) {
     sent.push(event);
     return { objectId: `${ACTOR}/note/${sent.length}` };
   });
-  const profile = { publish: vi.fn(async () => undefined) };
+  const profile = { publish: vi.fn(async () => undefined), publishPictures: vi.fn(async (_commit: { rev: string }) => undefined) };
   const repo = {
     status: async () => ({ did: DID, active: true }),
     getRepoStatus: vi.fn(async (): Promise<never> => (await repo.status()) as never),
@@ -132,13 +132,14 @@ describe("the posts an account that moves here brings along", () => {
   let t: ReturnType<typeof setup>;
   beforeEach(() => { t = setup(records()); });
 
-  it("adds them quietly, oldest first, under their own dates and in their threads", async () => {
+  it("adds them quietly, under their own dates and in their threads", async () => {
     await (await t.moveIn()).run();
     expect(t.profile.publish).toHaveBeenCalledTimes(1);
-    expect(t.texts()).toEqual(["first", "a reply to myself", "third"]);
+    // The reply waits for its parent; the third needn't.
+    expect(t.texts()).toEqual(["first", "third", "a reply to myself"]);
     for (const event of t.sent) expect(event.bridge.quiet).toBe(true);
     expect(t.sent[0]!.activity["object"]).toMatchObject({ published: "2024-01-02T00:00:00.000Z", attributedTo: ACTOR });
-    expect(t.sent[1]!.activity["object"]).toMatchObject({ inReplyTo: `${ACTOR}/note/1` });
+    expect(t.sent[2]!.activity["object"]).toMatchObject({ inReplyTo: `${ACTOR}/note/1` });
     expect(await t.links.byAtUri(first.uri)).toMatchObject({ activityPubObjectId: `${ACTOR}/note/1` });
     expect(t.state()).toMatchObject({ added: 3, failed: 0 });
     expect(await t.waiting()).toEqual([]);
@@ -146,6 +147,20 @@ describe("the posts an account that moves here brings along", () => {
     // Hearing of the move again starts nothing over.
     await (await t.moveIn()).run();
     expect(t.sent).toHaveLength(3);
+    expect(t.profile.publishPictures).not.toHaveBeenCalled();
+
+    // The profile's pictures only reached this server now: they are sent again, once, and the posts are not.
+    const publisher = await t.moveIn();
+    await publisher.add("acct-1", { mediaArrived: true });
+    await publisher.stop();
+    const next = await t.moveIn();
+    await next.run();
+    await next.run();
+    expect(t.profile.publish).toHaveBeenCalledTimes(1);
+    expect(t.profile.publishPictures).toHaveBeenCalledTimes(1);
+    expect(t.profile.publishPictures.mock.calls[0]![0].rev).toMatch(/^pictures-/);
+    expect(t.sent).toHaveLength(3);
+    expect(await t.waiting()).toEqual([]);
   });
 
   it("leaves out what was written after the move, is there already, or answers a post that isn't there", async () => {
@@ -158,7 +173,7 @@ describe("the posts an account that moves here brings along", () => {
     ]);
     await t.links.save({ atUri: first.uri, canonicalRefId: "ref", activityPubObjectId: `${ACTOR}/note/loud` });
     await (await t.moveIn()).run();
-    expect(t.texts()).toEqual(["a reply to myself", "third"]);
+    expect(t.texts().sort()).toEqual(["a reply to myself", "third"]);
   });
 
   it("goes on where it was when the Pod could not be reached, and asks with the same id", async () => {
@@ -174,13 +189,16 @@ describe("the posts an account that moves here brings along", () => {
     });
     await publisher.run();
     expect(t.texts()).toEqual(["first"]);
-    expect(tried).toHaveLength(3);
+    expect(new Set(tried).size).toBe(2);
+    expect(tried).toHaveLength(6);
+    expect(t.state()).toMatchObject({ added: 1, cursor: first.uri.split("/").pop() });
     expect(await t.waiting()).toEqual([DID]);
 
     t.deliver.mockImplementation(answer);
     await publisher.run();
-    expect(t.texts()).toEqual(["first", "a reply to myself", "third"]);
-    expect(new Set([...tried, t.sent[1]!.bridge.canonicalIntentId]).size).toBe(1);
+    expect(t.texts().sort()).toEqual(["a reply to myself", "first", "third"]);
+    expect(new Set([...tried, ...t.sent.slice(1).map(({ bridge }) => bridge.canonicalIntentId)]).size).toBe(2);
+    expect(t.state()).toMatchObject({ added: 3, failed: 0 });
     expect(t.profile.publish).toHaveBeenCalledTimes(1);
   });
 
@@ -213,5 +231,76 @@ describe("the posts an account that moves here brings along", () => {
     await publisher.run();
     expect(t.sent).toEqual([]);
     expect(t.redis.values.get("protocol-bridge:old-posts:lock")).toBe("someone else");
+  });
+
+  it("adds a few side by side, and begins again after the last one that has none open before it", async () => {
+    const all = Array.from({ length: 120 }, (_, n) => post(day(n), `post ${n}`));
+    t = setup(all);
+    const publisher = await t.moveIn();
+    const answer = t.deliver.getMockImplementation()!;
+    let open = 0;
+    let most = 0;
+    let fail = true;
+    t.deliver.mockImplementation(async (event) => {
+      open += 1;
+      most = Math.max(most, open);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      open -= 1;
+      if (fail && String((event.activity["object"] as { content?: string }).content).includes("post 60<")) {
+        throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+      }
+      return answer(event);
+    });
+    await publisher.run();
+    expect(most).toBe(3);
+    expect(t.state().cursor).toBe(all[59]!.uri.split("/").pop());
+    expect(await t.waiting()).toEqual([DID]);
+    fail = false;
+    await publisher.run();
+    expect(t.sent).toHaveLength(120);
+    expect(new Set(t.texts()).size).toBe(120);
+    expect(t.state()).toMatchObject({ added: 120, failed: 0 });
+    expect(await t.waiting()).toEqual([]);
+  });
+
+  it("lets the account go only when no post is on its way any more", async () => {
+    t = setup(Array.from({ length: 6 }, (_, n) => post(day(n), `post ${n}`)));
+    const publisher = await t.moveIn();
+    const answer = t.deliver.getMockImplementation()!;
+    const lock = "protocol-bridge:old-posts:lock";
+    const heldAtTheEnd: boolean[] = [];
+    t.deliver.mockImplementation(async (event) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      heldAtTheEnd.push(t.redis.values.has(lock));
+      return answer(event);
+    });
+    const get = t.redis.get;
+    let looks = 0;
+    t.redis.get = async (key: string) => {
+      if (key === lock && (looks += 1) === 3) throw new Error("Redis went away");
+      return get(key);
+    };
+    await publisher.run();
+    expect(heldAtTheEnd).toEqual([true, true]);
+    expect(t.redis.values.has(lock)).toBe(false);
+    expect(await t.waiting()).toEqual([DID]);
+  });
+
+  it("gives another account its turn after a page", async () => {
+    t = setup(Array.from({ length: 60 }, (_, n) => post(day(n), `post ${n}`)));
+    const publisher = await t.moveIn();
+    const other = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+    const turns: string[] = [];
+    const listed = t.repo.listRecords.getMockImplementation()!;
+    t.repo.listRecords.mockImplementation(async (query) => {
+      const { did, collection } = query as unknown as { did: string; collection: string };
+      if (collection === "app.bsky.feed.post") turns.push(did);
+      return did === other ? { records: [] } : listed(query);
+    });
+    await t.redis.set(`protocol-bridge:old-posts:${other}`, JSON.stringify({ ...t.state(), canonicalAccountId: "acct-2" }));
+    await t.redis.sadd("protocol-bridge:old-posts:waiting", other);
+    await publisher.run();
+    expect(turns).toEqual([DID, other, DID]);
+    expect(t.sent).toHaveLength(60);
   });
 });

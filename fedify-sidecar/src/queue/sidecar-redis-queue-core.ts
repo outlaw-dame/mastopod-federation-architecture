@@ -711,6 +711,21 @@ export class RedisStreamsQueue {
     return location;
   }
 
+  /**
+   * Where the admitted intent is now. A call made at the same time can move it on (park or complete it), which removes
+   * its message, between reading the location and reading the message: then the later location counts.
+   */
+  private async currentDisposableManagedLocation(intent:OutboxIntent,source:DisposableManagedSourceBinding){
+    const {readDisposableManagedLocation}=await import("./managed-outbox-admission-proof.js");
+    const read=()=>readDisposableManagedLocation(this.redis as any,this.outboxIntentStateKey(intent.intentId),this.outboxIntentStreamKey,intent,source);
+    const first=await read();
+    return this.verifyDisposableManagedLocation(first,source,intent).catch(async(error)=>{
+      const later=await read();
+      if(!later||later.phase===first?.phase)throw error;
+      return this.verifyDisposableManagedLocation(later,source,intent);
+    });
+  }
+
   async qualifyDisposableManagedOutboxAdmission(intent:OutboxIntent,source:DisposableManagedSourceBinding,readOnly=false){
     if(!this.isConnected)throw new Error("Queue not connected");
     const {qualifyDisposableManagedAdmission}=await import("./managed-outbox-admission-proof.js");
@@ -727,9 +742,8 @@ export class RedisStreamsQueue {
 
   async qualifyDisposableManagedOutboxPark(messageId:string,intent:OutboxIntent,replacement:OutboxIntent,source:DisposableManagedSourceBinding){
     if(!this.isConnected)throw new Error("Queue not connected");
-    const {readDisposableManagedLocation,qualifyDisposableManagedPark}=await import("./managed-outbox-admission-proof.js");
-    const state=this.outboxIntentStateKey(intent.intentId),current=await this.verifyDisposableManagedLocation(
-      await readDisposableManagedLocation(this.redis as any,state,this.outboxIntentStreamKey,intent,source),source,intent);
+    const {qualifyDisposableManagedPark}=await import("./managed-outbox-admission-proof.js");
+    const state=this.outboxIntentStateKey(intent.intentId),current=await this.currentDisposableManagedLocation(intent,source);
     if(!current||current.phase==="completed"||(current.phase==="ready"&&current.messageId!==messageId))return null;
     return (await qualifyDisposableManagedPark(this.redis as any,state,this.outboxIntentStreamKey,this.consumerGroup,this.consumerId,messageId,
       intent,replacement,source))?.receipt??null;
@@ -748,9 +762,8 @@ export class RedisStreamsQueue {
 
   async qualifyDisposableManagedOutboxWithhold(messageId:string,intent:OutboxIntent,source:DisposableManagedSourceBinding,screen:ContentTermScreen){
     if(!this.isConnected)throw new Error("Queue not connected");
-    const {readDisposableManagedLocation,qualifyDisposableManagedWithhold}=await import("./managed-outbox-admission-proof.js");
-    const state=this.outboxIntentStateKey(intent.intentId),current=await this.verifyDisposableManagedLocation(
-      await readDisposableManagedLocation(this.redis as any,state,this.outboxIntentStreamKey,intent,source),source,intent);
+    const {qualifyDisposableManagedWithhold}=await import("./managed-outbox-admission-proof.js");
+    const state=this.outboxIntentStateKey(intent.intentId),current=await this.currentDisposableManagedLocation(intent,source);
     if(!current||current.phase==="parked")return null;
     if(current.phase==="completed")return current.kind==="withheld-terms"?current.receipt:null;
     if(current.messageId!==messageId)return null;
@@ -1206,7 +1219,8 @@ export class RedisStreamsQueue {
   // Domain Control (Blocklist, Rate Limiting, Concurrency)
   // ==========================================================================
 
-  async isDomainBlocked(domain: string): Promise<boolean> {
+  async isDomainBlocked(host: string): Promise<boolean> {
+    const domain = host.replace(/\.$/, "");
     // Server block lists (suspend) first: in memory, subdomains included.
     if (isFederationSuspended(domain)) return true;
     if (!this.isConnected) throw new Error("Queue not connected");

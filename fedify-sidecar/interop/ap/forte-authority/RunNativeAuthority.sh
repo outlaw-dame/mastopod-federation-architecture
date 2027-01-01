@@ -242,6 +242,41 @@ ready_https(){
   observe -e 'const dns=require("node:dns").promises; const wait=()=>new Promise(r=>setTimeout(r,1000)); (async()=>{let status=0,code="none";for(let i=0;i<40;i++){try{const a=await dns.lookup("forte-managed.test",{all:true,family:4});if(a.length!==1||a[0].address!==process.env.FORTE_EXPECTED_IP)throw Object.assign(Error(),{code:"WRONG_DNS"});const r=await fetch("https://forte-managed.test/",{redirect:"manual",signal:AbortSignal.timeout(3000)});status=r.status;await r.body?.cancel();if(status>=100&&status<=599){console.log("actual isolated TLS transport root status="+status+" exact private DNS; NOT native actor readiness");return;}}catch(e){code=e.cause?.code??e.code??e.name;}await wait();}console.error("native HTTPS transport unavailable: status="+status+" class="+code);process.exit(1);})().catch(()=>process.exit(1));'
 }
 ready_https
+step native-rewrite-file-readability
+# git archive extraction under the fixture's umask can leave the source
+# mode 0600. Docker COPY sets the source owner to www-data, but root's
+# cp may create a root-owned unreadable .htaccess. Verify before any correction.
+# Only fixture ownership may change: byte-exact native rules, mode, and
+# virtual-host dotfile denial remain intact. Never relax native access policy.
+apache_denial_counts(){
+  docker logs "$app" 2>&1 | awk '
+    /AH00529:/ { unreadable++ }
+    /AH01630:/ { authz++ }
+    /AH01276:/ { directory++ }
+    END { printf "apache diagnostic unreadable_htaccess=%d authorization_denied=%d directory_index=%d\n", unreadable, authz, directory }'
+}
+apache_denial_counts
+mode_owner=$(docker exec "$app" stat -c '%a:%u:%g' /var/www/html/.htaccess)
+[[ "$mode_owner" =~ ^[0-7]+:[0-9]+:[0-9]+$ ]]
+if docker exec --user www-data "$app" test -r /var/www/html/.htaccess; then
+  echo "native rewrite rules before mode_owner=$mode_owner readable=true correction=false"
+else
+  echo "native rewrite rules before mode_owner=$mode_owner readable=false"
+  if [[ "$mode_owner" == '600:0:0' ]] && docker exec "$app" sh -ec 'test -f /var/www/html/.htaccess && test ! -L /var/www/html/.htaccess && cmp -s /var/www/html/htaccess.dist /var/www/html/.htaccess'; then
+    docker exec "$app" chown --no-dereference www-data:www-data /var/www/html/.htaccess
+    after=$(docker exec "$app" stat -c '%a:%u:%g' /var/www/html/.htaccess)
+    [[ "$after" == '600:33:33' ]]
+    docker exec "$app" cmp -s /var/www/html/htaccess.dist /var/www/html/.htaccess
+    docker exec --user www-data "$app" test -r /var/www/html/.htaccess
+    echo "native rewrite rules after mode_owner=$after readable=true correction=fixture-owner-only exact_bytes=true"
+  else
+    echo 'native rewrite rules ownership guard did not match; absent correction'
+  fi
+fi
+# Check dotfile denial without consuming or logging response content.
+observe -e 'fetch("https://forte-managed.test/.htaccess",{redirect:"error",signal:AbortSignal.timeout(3000)}).then(async r=>{await r.body?.cancel();console.log("native dotfile denial status="+r.status);if(![403,404].includes(r.status))process.exitCode=1}).catch(()=>process.exit(1))'
+ready_https
+apache_denial_counts
 # Native schema starts empty, native helper creates only disposable identities/posts.
 # No direct account/key/item inserts and no outbound transport.
 step scoped-native-peer-dns
@@ -266,7 +301,10 @@ step native-public-manifest-parse
 node -e 'try {const m=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));if(m.actors?.length!==2)throw Error()} catch {console.error("invalid native public manifest");process.exit(1)}' "$work/public/manifest.json"
 # Retrieve actual native actor and activity HTTPS responses, independently verify signatures.
 step native-http-authority-and-crypto
-observe /proof/VerifyNativeAuthority.mjs /proof/evidence/manifest.json /proof/evidence/old-authority.json
+if ! observe /proof/VerifyNativeAuthority.mjs /proof/evidence/manifest.json /proof/evidence/old-authority.json; then
+  apache_denial_counts
+  exit 1
+fi
 # Genuine native actor withdrawal; this is not a mutation of a copied public map.
 # Exact named local alpha only, both DID identities explicitly fenced in helper.
 mapfile -t dids < <(node -e 'for(const a of JSON.parse(require("node:fs").readFileSync(process.argv[1])).actors) console.log(a.did)' "$work/public/manifest.json")

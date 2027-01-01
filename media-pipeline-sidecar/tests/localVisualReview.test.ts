@@ -1,6 +1,8 @@
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { logger } from '../src/logger';
 import assert from 'node:assert/strict';
-import { formatCandidatePdq, rgbToTensorValues, parseVisualScores, videoSampleSeconds, summarizeVisualReview, reviewPublicImage } from '../src/processing/localVisualReview';
+import { formatCandidatePdq, rgbToTensorValues, parseVisualScores, videoSampleSeconds, summarizeVisualReview, reviewPublicImage, checkVisualReview } from '../src/processing/localVisualReview';
 import { runSafetyAdapters, serializeSafetySignals, parseSafetySignals } from '../src/adapters/safetySignals';
 
 test('private and unspecified visibility cannot call external safety adapters', async () => {
@@ -39,6 +41,26 @@ test('private images never enter the experimental model even when a path is conf
     process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH = '/invalid';
     assert.deepEqual(await reviewPublicImage(Buffer.from('private'), 'private'), []);
   } finally {
+    if (old === undefined) delete process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH;
+    else process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH = old;
+  }
+});
+
+test('a model that is missing or damaged is an error at the start, not only unreviewed media later', async () => {
+  const old = process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH;
+  const messages: unknown[] = [];
+  const error = mock.method(logger, 'error', (...args: unknown[]) => { messages.push(args); });
+  try {
+    delete process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH;
+    assert.equal(await checkVisualReview(), null);
+    process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH = fileURLToPath(import.meta.url);
+    assert.equal(await checkVisualReview(), false);
+    assert.match(JSON.stringify(messages), /digest mismatch.*visual-review-not-working/);
+    // Media that arrives now goes on, marked as not reviewed.
+    const [signal] = await reviewPublicImage(Buffer.from('x'), 'public');
+    assert.deepEqual(signal.labels, ['review-unavailable']);
+  } finally {
+    error.mock.restore();
     if (old === undefined) delete process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH;
     else process.env.MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH = old;
   }

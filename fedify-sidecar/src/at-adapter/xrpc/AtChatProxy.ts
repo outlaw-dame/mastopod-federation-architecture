@@ -28,6 +28,10 @@
  * One app.bsky method goes to a feed's own server instead: sendInteractions ("show less like this"), which apps
  * address to the feed's DID with the service id bsky_fg. Anyone may run a feed, so any DID is taken there, and that
  * server is reached only at a public address.
+ *
+ * Reports (com.atproto.moderation.createReport) go to the labeler the client names with the service id
+ * atproto_labeler, Bluesky's own when it names none: createReportProxy. Anyone may run a labeler, so any DID is taken
+ * there too, under the same address rule.
  */
 
 import { ScopePermissions } from '@atproto/oauth-scopes';
@@ -39,6 +43,10 @@ export const DEFAULT_CHAT_SERVICE_DID = 'did:web:api.bsky.chat';
 export const DEFAULT_CHAT_SERVICE_ID = 'bsky_chat';
 export const DEFAULT_APPVIEW_SERVICE_DID = 'did:web:api.bsky.app';
 export const DEFAULT_APPVIEW_SERVICE_ID = 'bsky_appview';
+/** Bluesky's moderation service. */
+export const DEFAULT_LABELER_SERVICE_DID = 'did:plc:ar7c4by46qjdydhdevvrndac';
+export const LABELER_SERVICE_ID = 'atproto_labeler';
+export const CREATE_REPORT = 'com.atproto.moderation.createReport';
 
 const CHAT_LXM_RE = /^chat\.bsky\.[a-z][a-zA-Z0-9]{0,62}\.[a-z][a-zA-Z0-9]{0,62}$/;
 const APPVIEW_LXM_RE = /^app\.bsky\.[a-z][a-zA-Z0-9]{0,62}\.[a-z][a-zA-Z0-9]{0,62}$/;
@@ -92,6 +100,16 @@ export const APPVIEW_PROXY_KIND: AtServiceProxyKind = {
   refusal: 'Reading through Bluesky needs the atproto access with transition:generic or an rpc: grant for this method',
 };
 
+export const REPORT_PROXY_KIND: AtServiceProxyKind = {
+  lxm: /^com\.atproto\.moderation\.createReport$/,
+  defaultServiceDid: DEFAULT_LABELER_SERVICE_DID,
+  defaultServiceId: LABELER_SERVICE_ID,
+  // As on Bluesky: any password or app-password session may report.
+  mayUse: (session, call) => sessionMayUseAppView(session, call),
+  label: 'moderation service',
+  refusal: 'Reporting needs the atproto access with transition:generic or an rpc: grant for this method',
+};
+
 export interface ServiceAuthSigner {
   (req: { canonicalAccountId: string; did: string; aud: string; lxm: string }): Promise<{ token: string }>;
 }
@@ -103,7 +121,7 @@ export interface AtChatProxyOptions {
   /** Service DIDs calls may go to. Default: the kind's default service. */
   serviceDids?: readonly string[];
   fetchImpl?: typeof fetch;
-  /** Reaches a feed's own server. Default: public addresses only. */
+  /** Reaches a feed's own server, or a labeler. Default: public addresses only. */
   feedFetchImpl?: typeof fetch;
   timeoutMs?: number;
   /** Largest response passed back (bytes). Default 4 MiB. */
@@ -116,7 +134,8 @@ export interface AtChatProxyOptions {
 /** A feed's own server is asked with a token for it alone, which the AppView hands on (reference PDS: getFeed). */
 const GET_FEED = 'app.bsky.feed.getFeed';
 const GET_FEED_SKELETON = 'app.bsky.feed.getFeedSkeleton';
-const FEED_SERVICE_DID_RE = /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})$/;
+/** The DID of a server anyone may run: a feed's, or a labeler's. */
+const OPEN_SERVICE_DID_RE = /^(did:web:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?|did:plc:[a-z2-7]{24})$/;
 const MAX_FEED_SERVICES = 5000;
 const SEND_INTERACTIONS = 'app.bsky.feed.sendInteractions';
 const FEED_SERVICE_ID = 'bsky_fg';
@@ -198,12 +217,12 @@ export function oauthScopesAllowServiceCall(scopes: readonly string[], call: AtS
 }
 
 /**
- * The service call an app.bsky.* or chat.bsky.* route stands for: the service the atproto-proxy header names, else
+ * The service call an app.bsky.*, chat.bsky.* or report route stands for: the service the atproto-proxy header names, else
  * the one this server uses by default. Null for any other route, or a header that names no service.
  */
 export function serviceCallOfRoute(path: string, atprotoProxy: string | undefined): AtServiceCall | null {
   const lxm = path.startsWith('/xrpc/') ? path.slice('/xrpc/'.length) : '';
-  const kind = [APPVIEW_PROXY_KIND, CHAT_PROXY_KIND].find((k) => k.lxm.test(lxm));
+  const kind = [APPVIEW_PROXY_KIND, CHAT_PROXY_KIND, REPORT_PROXY_KIND].find((k) => k.lxm.test(lxm));
   if (!kind) return null;
   const target = parseProxyHeader(atprotoProxy, { did: kind.defaultServiceDid, serviceId: kind.defaultServiceId });
   return target && { lxm, aud: `${target.did}#${target.serviceId}` };
@@ -312,12 +331,20 @@ export class AtChatProxy {
       req.method === 'POST' &&
       req.nsid === SEND_INTERACTIONS &&
       target.serviceId === FEED_SERVICE_ID &&
-      FEED_SERVICE_DID_RE.test(target.did);
-    if (!toFeed && !this.serviceDids.has(target.did)) {
+      OPEN_SERVICE_DID_RE.test(target.did);
+    const toLabeler =
+      kind === REPORT_PROXY_KIND &&
+      req.method === 'POST' &&
+      target.serviceId === LABELER_SERVICE_ID &&
+      OPEN_SERVICE_DID_RE.test(target.did);
+    if (kind === REPORT_PROXY_KIND && !toLabeler) {
+      return xrpcError(400, 'InvalidRequest', 'A report goes to a labeler: name it as did#atproto_labeler');
+    }
+    if (!toFeed && !toLabeler && !this.serviceDids.has(target.did)) {
       return xrpcError(400, 'InvalidRequest', `This server passes these calls only to its allowed ${kind.label}`);
     }
 
-    const send = toFeed ? this.feedFetchImpl : this.fetchImpl;
+    const send = toFeed || toLabeler ? this.feedFetchImpl : this.fetchImpl;
     const origin = await this.resolveEndpoint(target.did, target.serviceId, send);
     if (!origin) return xrpcError(502, 'UpstreamFailure', `Could not resolve the ${kind.label}`);
 
@@ -386,7 +413,7 @@ export class AtChatProxy {
       if (res.status !== 200) return null;
       const raw = await readBounded(res, 256 * 1024);
       const did = raw ? (JSON.parse(raw.toString('utf8')) as { view?: { did?: unknown } })?.view?.did : null;
-      if (typeof did !== 'string' || !FEED_SERVICE_DID_RE.test(did)) return null;
+      if (typeof did !== 'string' || !OPEN_SERVICE_DID_RE.test(did)) return null;
       if (this.feedServices.size >= MAX_FEED_SERVICES) this.feedServices.delete(this.feedServices.keys().next().value!);
       this.feedServices.set(feed, { did, expiresAt: this.now() + this.endpointTtlMs });
       return did;
@@ -413,8 +440,8 @@ export class AtChatProxy {
 
   private async fetchEndpoint(did: string, serviceId: string, send: typeof fetch): Promise<string | null> {
     const host = DID_WEB_RE.exec(did)?.[1];
-    // did:plc only for a feed's server; the allowed services are all did:web.
-    if (!host && serviceId !== FEED_SERVICE_ID) return null;
+    // did:plc only for a feed's server or a labeler; the allowed services are all did:web.
+    if (!host && serviceId !== FEED_SERVICE_ID && serviceId !== LABELER_SERVICE_ID) return null;
     try {
       const res = await send(host ? `https://${host}/.well-known/did.json` : `https://plc.directory/${did}`, {
         headers: { accept: 'application/json' },
@@ -484,4 +511,9 @@ export async function sendFeedInteractionsAs(
 /** app.bsky.* reads passed on to Bluesky's AppView (or the allowed AppViews), as a PDS does for the Bluesky app. */
 export function createAppViewProxy(opts: Omit<AtChatProxyOptions, 'kind'>): AtChatProxy {
   return new AtChatProxy({ ...opts, kind: APPVIEW_PROXY_KIND });
+}
+
+/** com.atproto.moderation.createReport passed on to the labeler the client names, as a PDS does. */
+export function createReportProxy(opts: Omit<AtChatProxyOptions, 'kind' | 'serviceDids'>): AtChatProxy {
+  return new AtChatProxy({ ...opts, kind: REPORT_PROXY_KIND });
 }

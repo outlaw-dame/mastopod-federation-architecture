@@ -60,6 +60,13 @@ import { createCanonicalReportCreateIntent } from "../admin/moderation/reporting
 import type { ActivityPodsProviderInboxEventClient } from "../admin/moderation/ActivityPodsProviderInboxEventClient.js";
 import { evaluateActivityPubSubjectPolicy } from "../mrf/ActivityPubSubjectPolicy.js";
 import type { SpamEvaluator } from "../mrf/SpamEvaluator.js";
+import {
+  activityVisibility,
+  describeRefusal,
+  screenInboundActivity,
+  type InboundRefusal,
+  type InboundScreenDeps,
+} from "./inbound-screen.js";
 import { isRedisStreamCapacityError } from "../queue/redis-stream-retention.js";
 import {
   audienceIncludesPublic,
@@ -1397,114 +1404,19 @@ export class InboundWorker {
         }
       }
 
-      // Step 3.5b: Domain block check — reject activities from blocked domains.
+      // Steps 3.5b to 3.62: server blocks, posts taken down by moderators, subject rules, listed words and spam
+      // rules. The Pod provider asks the same check about what is delivered straight to a Pod (inbound-screen.ts).
       {
-        const actorDomain = extractDomain(verifiedActorUri);
-        if (actorDomain) {
-          const blocked = await this.queue.isDomainBlocked(actorDomain);
-          if (blocked) {
-            metrics.inboundActivityPubActivities.inc({ stage: "domain_blocked", activity_type: activityType });
-            await this.queue.ack("inbound", messageId);
-            logger.info("Activity from blocked domain discarded", {
-              envelopeId: envelope.envelopeId,
-              actorDomain,
-            });
-            return;
-          }
-        }
-      }
-
-      // Step 3.55: A post the provider's moderators took down is not accepted again, whether it comes back as a
-      // Create, an edit or a boost. Its Delete still passes.
-      if (this.config.isRemovedObject && (activityType === "Create" || activityType === "Update" || activityType === "Announce")) {
-        const object = (activity as Record<string, unknown>)["object"];
-        const objectId =
-          typeof object === "string"
-            ? object
-            : object && typeof object === "object" && typeof (object as Record<string, unknown>)["id"] === "string"
-              ? ((object as Record<string, unknown>)["id"] as string)
-              : null;
-        if (objectId && (await this.config.isRemovedObject(objectId).catch(() => false))) {
-          metrics.inboundActivityPubActivities.inc({ stage: "moderator_removed", activity_type: activityType });
-          await this.queue.ack("inbound", messageId);
-          logger.info("Activity on a post taken down by moderators discarded", {
-            envelopeId: envelope.envelopeId,
-            activityType,
-          });
-          return;
-        }
-      }
-
-      // Step 3.6: Subject-specific ActivityPub policy check. This is the real
-      // inbound enforcement path for provider-managed AP moderation rules.
-      {
-        const actorWebId = this.config.resolveWebIdForActorUri
-          ? await this.config.resolveWebIdForActorUri(verifiedActorUri).catch(() => null)
-          : null;
-        const subjectPolicyDecision = await evaluateActivityPubSubjectPolicy(
-          this.config.getMrfAdminStore?.() ?? null,
-          {
-            activityId: typeof activity.id === "string" ? activity.id : envelope.envelopeId,
-            actorUri: verifiedActorUri,
-            actorWebId: actorWebId ?? undefined,
-            originHost: extractDomain(verifiedActorUri) ?? undefined,
-            visibility: this.determineVisibility(activity),
-          },
-          { requestId: envelope.envelopeId },
-        );
-
-        if (
-          subjectPolicyDecision &&
-          (subjectPolicyDecision.appliedAction === "filter" || subjectPolicyDecision.appliedAction === "reject")
-        ) {
-          metrics.inboundActivityPubActivities.inc({
-            stage: subjectPolicyDecision.appliedAction === "reject"
-              ? "subject_policy_reject"
-              : "subject_policy_filter",
-            activity_type: activityType,
-          });
-          await this.queue.ack("inbound", messageId);
-          logger.info("Inbound activity discarded by ActivityPub subject policy", {
-            envelopeId: envelope.envelopeId,
-            actorUri: verifiedActorUri,
-            action: subjectPolicyDecision.appliedAction,
-            matchedOn: subjectPolicyDecision.matchedOn,
-            matchedValue: subjectPolicyDecision.matchedValue,
-            traceId: subjectPolicyDecision.traceId,
-          });
-          return;
-        }
-      }
-
-      // Step 3.62: Spam detection — actor reputation, content fingerprint, domain reputation.
-      if (this.config.spamEvaluator) {
-        const actorDoc = await this.fetchActorDocument(verifiedActorUri).catch(() => null);
-        const spamDecision = await this.config.spamEvaluator.evaluateAp({
-          activityId: typeof activity.id === "string" ? activity.id : envelope.envelopeId,
-          actorUri: verifiedActorUri,
-          actorDocument: actorDoc,
+        const refusal = await screenInboundActivity(this.inboundScreenDeps, {
           activity: activity as Record<string, unknown>,
-          originHost: extractDomain(verifiedActorUri) ?? undefined,
-          visibility: this.determineVisibility(activity),
+          actorUri: verifiedActorUri,
           requestId: envelope.envelopeId,
         });
-
-        if (
-          spamDecision &&
-          (spamDecision.appliedAction === "filter" || spamDecision.appliedAction === "reject")
-        ) {
-          metrics.inboundActivityPubActivities.inc({
-            stage: spamDecision.appliedAction === "reject" ? "spam_reject" : "spam_filter",
-            activity_type: activityType,
-          });
+        if (refusal) {
+          const { stage, message, details } = describeRefusal(refusal);
+          metrics.inboundActivityPubActivities.inc({ stage, activity_type: activityType });
           await this.queue.ack("inbound", messageId);
-          logger.info("Inbound activity discarded by spam evaluator", {
-            envelopeId: envelope.envelopeId,
-            actorUri: verifiedActorUri,
-            moduleId: spamDecision.moduleId,
-            action: spamDecision.appliedAction,
-            traceId: spamDecision.traceId,
-          });
+          logger.info(message, { envelopeId: envelope.envelopeId, actorUri: verifiedActorUri, activityType, ...details });
           return;
         }
       }
@@ -2345,23 +2257,24 @@ export class InboundWorker {
   }
 
   private determineVisibility(activity: any): "public" | "unlisted" | "followers" | "direct" {
-    const checkAddressing = (field: any): string[] => {
-      if (!field) return [];
-      return Array.isArray(field) ? field : [field];
+    return activityVisibility((activity ?? {}) as Record<string, unknown>);
+  }
+
+  /** What decides whether an activity may come in, as this worker knows it. */
+  private get inboundScreenDeps(): InboundScreenDeps {
+    return {
+      isDomainBlocked: (host) => this.queue.isDomainBlocked(host),
+      isRemovedObject: this.config.isRemovedObject,
+      resolveWebIdForActorUri: this.config.resolveWebIdForActorUri,
+      getMrfAdminStore: this.config.getMrfAdminStore,
+      spamEvaluator: this.config.spamEvaluator,
+      fetchActorDocument: (uri) => this.fetchActorDocument(uri),
     };
+  }
 
-    const to = checkAddressing(activity?.to);
-
-    if (audienceIncludesPublic(activity?.to)) {
-      return "public";
-    }
-    if (audienceIncludesPublic(activity?.cc)) {
-      return "unlisted";
-    }
-    if (to.some((recipient) => typeof recipient === "string" && recipient.endsWith("/followers"))) {
-      return "followers";
-    }
-    return "direct";
+  /** The same check for an activity a server delivered straight to a Pod, whose signature the Pod provider verified. */
+  async screenDelivered(activity: Record<string, unknown>, actorUri: string, requestId: string): Promise<InboundRefusal | null> {
+    return screenInboundActivity(this.inboundScreenDeps, { activity, actorUri, requestId });
   }
 
   private extractSearchableObject(activity: unknown): Record<string, unknown> | null {
@@ -2712,9 +2625,11 @@ export class InboundWorker {
   /**
    * A post of one of our Pods, read from it, with what it collected there: for Memory only, since our own posts reach
    * search as they are committed. `onlyIfKnown`: just the counts, for a post Memory has, which can then be from any
-   * server. True when Memory took it.
+   * server. `original`: where the post was before its author moved here, as the Pod confirmed; Memory shows that
+   * thread with this one. True when Memory took it.
    */
-  async passOwnPost(post: Record<string, unknown>, counts: PodCounts, options: { onlyIfKnown: boolean }): Promise<boolean> {
+  async passOwnPost(post: Record<string, unknown>, counts: PodCounts, options: { onlyIfKnown: boolean; original?: string }): Promise<boolean> {
+    const original = options.original ? { original: options.original } : {};
     const verdict = typeof post["id"] === "string" ? verifyOriginPost(post["id"], post) : null;
     if (options.onlyIfKnown) {
       // A Pod keeps no audience on a post that an app sent without its Create. It was read without any rights, and only
@@ -2722,12 +2637,12 @@ export class InboundWorker {
       const unaddressed = verdict?.ok === false && verdict.reason === "not-public" && post["to"] === undefined && post["cc"] === undefined;
       if (!verdict?.ok && !unaddressed) return false;
       const { id, type, attributedTo, updated } = post;
-      return this.forwardToMemory({ type: "Create", object: { id, type, attributedTo, ...(typeof updated === "string" ? { updated } : {}) } }, { requestId: `counts:${String(id)}`, source: "own-post", counts, onlyIfKnown: true });
+      return this.forwardToMemory({ type: "Create", object: { id, type, attributedTo, ...(typeof updated === "string" ? { updated } : {}) } }, { requestId: `counts:${String(id)}`, source: "own-post", counts, onlyIfKnown: true, ...original });
     }
     if (!verdict?.ok) return false;
     const requestId = `own:${verdict.post.objectId}`;
     if (await this.conversationBackfillSink(requestId).screen(verdict.post)) return false;
-    return this.forwardToMemory(originFetchedCreate(verdict.post), { requestId, source: "own-post", counts });
+    return this.forwardToMemory(originFetchedCreate(verdict.post), { requestId, source: "own-post", counts, ...original });
   }
 
   /**
@@ -2754,7 +2669,7 @@ export class InboundWorker {
    */
   private async forwardToMemory(
     activity: Record<string, unknown>,
-    options: { requestId: string; source: string; counts?: PodCounts | null; onlyIfKnown?: boolean; onAnswer?: (answer: Record<string, unknown>) => void },
+    options: { requestId: string; source: string; counts?: PodCounts | null; onlyIfKnown?: boolean; original?: string; onAnswer?: (answer: Record<string, unknown>) => void },
   ): Promise<boolean> {
     const url = this.config.apRemoteWebhookUrl;
     const secret = this.config.apRemoteWebhookSecret ?? "";
@@ -2773,6 +2688,7 @@ export class InboundWorker {
       }
       // Memory then takes the counts of a post it has, and leaves any other alone.
       if (options.onlyIfKnown) headers["x-counts-only"] = "1";
+      if (options.original) headers["x-original-post"] = options.original;
       const webhookResponse = await request(url, {
         method: "POST",
         headers,

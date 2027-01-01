@@ -221,7 +221,8 @@ async function resolveBlobUrl(
   }
   const baseOrigin = binding && isExternalAtprotoBinding(binding)
     ? normalizePublicOrigin(binding.atprotoPdsEndpoint)
-    : normalizePublicOrigin(localPdsOrigin ?? binding?.atprotoPdsEndpoint ?? null);
+    // The address the account's DID document names, which others can reach; ours by configuration may be a local one.
+    : normalizePublicOrigin(binding?.atprotoPdsEndpoint) ?? normalizePublicOrigin(localPdsOrigin);
   if (!baseOrigin) {
     return null;
   }

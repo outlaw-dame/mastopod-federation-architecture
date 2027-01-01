@@ -24,7 +24,7 @@ import { oauthScopesAllowServiceCall, serviceCallOfRoute } from '../xrpc/AtChatP
  *   - `repo:` grants reach the four repo write methods, which check every
  *     record's collection and action (assertOAuthRepoWrite) before writing.
  *   - `blob:` grants reach uploadBlob for the media types they name.
- *   - `rpc:` grants reach the app.bsky and chat.bsky methods they name, for the
+ *   - `rpc:` grants reach the app.bsky and chat.bsky methods and the report method they name, for the
  *     service they name (the atproto-proxy header, or this server's default; for
  *     a method answered here, always the default).
  *

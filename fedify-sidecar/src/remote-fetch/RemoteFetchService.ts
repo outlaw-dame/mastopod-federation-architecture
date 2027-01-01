@@ -36,7 +36,9 @@ export interface RemoteFetchSignature {
  *   6. must come from the origin it claims: an object whose `id` is on
  *      another origin is fetched again from that `id`, as Mastodon does. RDF
  *      text has no `id` to check, so it must come from the origin asked for;
- *   7. is refused when the object's author (the actor itself, or its
+ *   7. is refused when it is a post with words this server keeps out (left out, in
+ *      a collection page), as it would be if its server had sent it here;
+ *   8. is refused when the object's author (the actor itself, or its
  *      `attributedTo`/`actor`) is blocked or matched by a subject rule, so a
  *      suspended account's posts can't be read by URL either.
  *
@@ -146,6 +148,12 @@ export interface RemoteFetchDeps {
    * request either way.
    */
   screenAuthors?: boolean;
+  /**
+   * Whether a post this service read holds something this server keeps out (its listed words). Asked about a post
+   * that is the document itself, which then is refused, and about each post embedded in a collection page, which
+   * then is left out. Not asked with screenAuthors off: that caller screens every post itself.
+   */
+  refusesPost?(post: Record<string, unknown>): Promise<boolean>;
   cache?: RemoteFetchCache;
   instanceActorUri: string;
   userAgent: string;
@@ -497,7 +505,7 @@ export class RemoteFetchService {
     }
     if (url.protocol !== "https:" && url.protocol !== "http:") return { ok: false, status: 400, reason: "invalid-url" };
     if (url.username || url.password) return { ok: false, status: 400, reason: "invalid-url" };
-    const host = url.hostname.toLowerCase();
+    const host = url.hostname.toLowerCase().replace(/\.$/, "");
     if (await this.deps.isDomainBlocked(host)) return { ok: false, status: 403, reason: "domain-blocked" };
     if (this.deps.subjectPolicy) {
       const verdict = await this.deps.subjectPolicy({ url: url.href, actorUri: url.href, originHost: host });
@@ -532,12 +540,15 @@ export class RemoteFetchService {
     if (result.text !== undefined) {
       // RDF text can't be filtered in place, so it is all or nothing: every
       // author, actor and collection item it names must pass, or the read is refused.
-      const refs = rdfReferences(result.text, result.contentType, result.finalUrl);
-      if (!refs) return { ok: false, status: 502, reason: "invalid-rdf" };
-      for (const ref of refs) {
+      const read = rdfReferences(result.text, result.contentType, result.finalUrl);
+      if (!read) return { ok: false, status: 502, reason: "invalid-rdf" };
+      for (const ref of read.refs) {
         const verdict = await check(ref);
         if (verdict === "too-many") return tooMany;
         if (verdict) return verdict;
+      }
+      for (const post of read.nodes()) {
+        if (await this.holdsRefusedPost(post)) return { ok: false, status: 403, reason: "policy" };
       }
       return result;
     }
@@ -549,6 +560,7 @@ export class RemoteFetchService {
         if (verdict === "too-many") return tooMany;
         if (verdict) return verdict;
       }
+      if (await this.holdsRefusedPost(node)) return { ok: false, status: 403, reason: "policy" };
     }
 
     // Collection pages, wherever they sit (the document itself, an embedded
@@ -564,7 +576,7 @@ export class RemoteFetchService {
         if (verdict === "too-many") throw TOO_MANY;
         if (verdict) return false;
       }
-      return true;
+      return !(await this.holdsRefusedPost(item));
     };
     const filterItems = async (value: unknown): Promise<unknown> => {
       if (Array.isArray(value)) {
@@ -603,6 +615,12 @@ export class RemoteFetchService {
       throw error;
     }
     return filtered ? { ...result, body } : result;
+  }
+
+  /** The post itself, or the post an activity embeds. A link or a profile holds none. */
+  private async holdsRefusedPost(node: unknown): Promise<boolean> {
+    if (!this.deps.refusesPost || !node || typeof node !== "object" || Array.isArray(node)) return false;
+    return this.deps.refusesPost(node as Record<string, unknown>);
   }
 
 }
@@ -731,9 +749,10 @@ const TOO_MANY = Symbol("too-many");
  * What an RDF document speaks for, read with a real parser (N3.js): the
  * objects of as:attributedTo and as:actor, subjects typed as an
  * ActivityStreams actor, and the members of as:items / as:orderedItems
- * (directly or through an rdf:List). Null when the document doesn't parse.
+ * (directly or through an rdf:List); and its nodes as the same document in
+ * JSON has them, to read a post's words. Null when the document doesn't parse.
  */
-function rdfReferences(text: string, contentType: string, baseIRI: string): string[] | null {
+function rdfReferences(text: string, contentType: string, baseIRI: string): { refs: string[]; nodes: () => Iterable<Record<string, unknown>> } | null {
   const format = contentType === "text/turtle" ? "text/turtle"
     : contentType === "application/n-triples" ? "application/n-triples"
     : contentType === "application/n-quads" ? "application/n-quads"
@@ -788,7 +807,38 @@ function rdfReferences(text: string, contentType: string, baseIRI: string): stri
     for (const member of firstOf.get(cell) ?? []) refs.add(member);
     for (const next of restOf.get(cell) ?? []) if (!seen.has(next)) pending.push(next);
   }
-  return [...refs].filter((ref) => /^https?:\/\//.test(ref));
+  const nodes = () => rdfNodes(quads.map(({ subject, predicate, object }) => ({
+    subject: subject.value,
+    name: predicate.value === RDF_TYPE ? "type" : asTerm(predicate.value),
+    value: predicate.value === RDF_TYPE ? asTerm(object.value) : object.value,
+    literal: object.termType === "Literal" || predicate.value === RDF_TYPE,
+  })));
+  return { refs: [...refs].filter((ref) => /^https?:\/\//.test(ref)), nodes };
+}
+
+/** What a post is made of besides its own text, each a node of its own in RDF. */
+const PARTS = new Set(["tag", "attachment", "source", "oneOf", "anyOf"]);
+
+function* rdfNodes(statements: Array<{ subject: string; name: string | null; value: string | null; literal: boolean }>): Generator<Record<string, unknown>> {
+  const nodes = new Map<string, Map<string, unknown[]>>();
+  const parts: Array<{ of: string; name: string; id: string }> = [];
+  const add = (subject: string, name: string, value: unknown) => {
+    const node = nodes.get(subject) ?? nodes.set(subject, new Map()).get(subject)!;
+    const values = node.get(name);
+    if (values) values.push(value);
+    else node.set(name, [value]);
+  };
+  for (const { subject, name, value, literal } of statements) {
+    if (!name || value === null) continue;
+    if (literal) add(subject, name, value);
+    else if (PARTS.has(name)) parts.push({ of: subject, name, id: value });
+  }
+  const written = (id: string) => Object.fromEntries([...(nodes.get(id) ?? [])].map(([name, values]) =>
+    [name, name !== "type" && values.every((value) => typeof value === "string") ? values.join("\n") : values]));
+  // Each part is written without parts of its own, so a loop between nodes ends here.
+  const held = parts.filter(({ id }) => nodes.has(id)).map((part) => ({ ...part, node: written(part.id) }));
+  for (const { of, name, node } of held) add(of, name, node);
+  for (const id of nodes.keys()) yield { id, ...written(id) };
 }
 
 function isListObject(value: unknown): value is Record<string, unknown> & { "@list": unknown[] } {

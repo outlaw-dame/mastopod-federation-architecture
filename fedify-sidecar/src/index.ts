@@ -87,6 +87,8 @@ import { createDiscovery, discoveryAppView, outsideList } from "./discovery/crea
 import { PackIndex } from "./discovery/PackIndex.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
 import { registerConversationRefreshRoute, registerCountsRefreshRoute } from "./federation/conversation-backfill/routes.js";
+import { registerInboundScreenRoute } from "./delivery/inbound-screen-route.js";
+import { ListsInForce, registerListsInForceRoute } from "./admin/moderation/lists-in-force.js";
 import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
 import { FederationBlockService } from "./federation-blocks/FederationBlockService.js";
 import { resolveFederationBlocklistConfig } from "./federation-blocks/config.js";
@@ -101,12 +103,11 @@ import { isExcludedFromDiscovery, isFederationSuspended } from "./federation-blo
 import { inboundSignerHost } from "./federation-blocks/signer-host.js";
 import { HttpAtSyncRebuilder } from "./at-adapter/ingress/HttpAtSyncRebuilder.js";
 import { registerStarterPackAtSyncRoute } from "./at-adapter/starterpacks/routes.js";
-import {
+import { blueskyShortLink,
   RemoteStarterPackReader,
   noteListLeft,
   type RemoteStarterPackReaderCache,
-  type RemoteStarterPackReaderDeps,
-} from "./starter-packs/RemoteStarterPackReader.js";
+  type RemoteStarterPackReaderDeps } from "./starter-packs/RemoteStarterPackReader.js";
 import { OriginalAccounts } from "./starter-packs/OriginalAccounts.js";
 import { registerRemoteStarterPackRoute } from "./starter-packs/routes.js";
 import { StarterPackAtSync } from "./at-adapter/starterpacks/StarterPackAtSync.js";
@@ -114,6 +115,7 @@ import {
   PackOptOutObserver, packLeftNotifier, ReferenceListOptOut, registerReferenceListOptOutRoute,
 } from "./at-adapter/starterpacks/ReferenceListOptOut.js";
 import { UnaddressedPacks } from "./discovery/UnaddressedPacks.js";
+import { PackLinks } from "./discovery/PackLinks.js";
 import { ModerationListAtSync } from "./at-adapter/moderationlists/ModerationListAtSync.js";
 import { registerModerationListAtSyncRoute } from "./at-adapter/moderationlists/routes.js";
 import { StarterPackAvatarResolver } from "./at-adapter/starterpacks/StarterPackAvatarResolver.js";
@@ -123,7 +125,7 @@ import type { LoopsCreators } from "./discovery/LoopsCreators.js";
 import { ConversationRecheck } from "./federation/conversation-backfill/ConversationRecheck.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
-import { AtChatProxy, createAppViewProxy, readAppViewAs, sendFeedInteractionsAs } from "./at-adapter/xrpc/AtChatProxy.js";
+import { AtChatProxy, createAppViewProxy, createReportProxy, readAppViewAs, sendFeedInteractionsAs } from "./at-adapter/xrpc/AtChatProxy.js";
 import { AtNotificationXrpc, HttpAtPodNotificationClient } from "./at-adapter/notifications/AtNotificationXrpc.js";
 import { AtViewerMutes } from "./at-adapter/blocks/AtViewerMutes.js";
 import { registerAtPostMediaRoute } from "./at-adapter/xrpc/AtPostMediaRoute.js";
@@ -268,6 +270,8 @@ import { OwnLinks } from "./discovery/OwnLinks.js";
 import { BridgedReactions } from "./discovery/BridgedReactions.js";
 import { CountsRefresh } from "./discovery/CountsRefresh.js";
 import { OwnPosts } from "./discovery/OwnPosts.js";
+import { BroughtThreads } from "./discovery/BroughtThreads.js";
+import { OldPostOriginals } from "./discovery/OldPostOriginals.js";
 import { ReactedPosts } from "./discovery/ReactedPosts.js";
 import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
 import { RelayTagCounts } from "./discovery/RelayTagCounts.js";
@@ -378,6 +382,7 @@ import {
   resolveRelayActorUrls,
   parseLitePubRelayActorUrls,
   LOOPS_RELAY_ACTOR_URL,
+  serverRelayActorUrls,
   videoServerRelays,
 } from "./federation/relay/ApRelaySubscriptionService.js";
 import {
@@ -716,6 +721,9 @@ const config = {
   // ApRelaySubscriptionService.ts); "none" disables relay
   // subscription entirely. Feeds dropped from the list are unfollowed.
   apRelayActorUrls: resolveRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
+  // AP_SERVER_RELAY_HOSTS: Akkoma and Pleroma servers whose own relay is followed on top of that list, receive only.
+  // Unset or blank -> DEFAULT_SERVER_RELAY_HOSTS; "none" follows none of them.
+  apServerRelayActorUrls: serverRelayActorUrls(process.env["AP_SERVER_RELAY_HOSTS"], process.env["AP_RELAY_ACTOR_URLS"]),
   // AP_RELAY_LOCAL_ACTOR_URI: the local AP actor that sends Follow activities
   // to relay servers.  Must be an actor whose private key is held by
   // ActivityPods.  Defaults to https://${DOMAIN}/users/relay.
@@ -929,6 +937,7 @@ let mrfAdminStore: MRFAdminStore | null = null;
 let domainReputationStore: RedisDomainReputationStore | null = null;
 let federationBlockService: FederationBlockService | null = null;
 let contentTermScreen: ContentTermScreen | null = null;
+let listsInForce: ListsInForce | null = null;
 let blobHolderSource: BlobHolderSource | null = null;
 /** Reads an ActivityPub author's profile for what they allow (AuthorChoice); set once this server can fetch. */
 let readAuthor: ApReader["fetch"] | null = null;
@@ -969,6 +978,7 @@ let moderationListAtSync: ModerationListAtSync | null = null;
 // Other people's starter packs, read from their origin: each part is set where its services are built.
 let remotePackCache: RemoteStarterPackReaderCache | null = null;
 let unaddressedPacks: UnaddressedPacks | null = null;
+let packLinks: PackLinks | null = null;
 let referenceListOptOut: ReferenceListOptOut | null = null;
 /** The DID a handle belongs to; set once the ATProto side is up. */
 let packHandleResolver: ((handle: string) => Promise<string | null>) | null = null;
@@ -1452,6 +1462,7 @@ async function main() {
     let ownPosts: OwnPosts | null = null;
     let ownLinks: OwnLinks | null = null;
     let countsRefresh: CountsRefresh | null = null;
+    let broughtThreads: BroughtThreads | null = null;
     if (!/^(false|off|0|no)$/i.test(process.env["DISCOVERY_REACTED_POSTS"] ?? "")) {
       remoteFetchCacheRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
       remoteFetchCacheRedis.on("error", (err: Error) =>
@@ -1528,6 +1539,7 @@ async function main() {
         maxBytes: opts.maxBytes,
         timeoutMs: opts.timeoutMs,
         ...(opts.screenAuthors === false ? { screenAuthors: false } : {}),
+        refusesPost: (post) => (contentTermScreen ??= startContentTermScreen()).refusesRead(post),
       });
     };
     let authorReads: RemoteFetchService | null = null;
@@ -1759,6 +1771,16 @@ async function main() {
             process.env["ACTIVITYPUB_REPORT_FETCH_RETRY_MAX_MS"] || "2500",
             10,
           ),
+          signFetch: async (url) => {
+            const result = await signingClient.signOne({
+              actorUri: config.apRelayLocalActorUri || `https://${config.domain}/users/relay`,
+              method: "GET",
+              targetUrl: url,
+            });
+            return result.ok
+              ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature }
+              : null;
+          },
         },
         {
           info: (message, meta) => logger.info(meta || {}, message),
@@ -1960,6 +1982,8 @@ async function main() {
         queue!,
         {
           relayActorUrls: config.apRelayActorUrls,
+          serverRelayActorUrls: config.apServerRelayActorUrls,
+          isServerBlocked: isExcludedFromDiscovery,
           ...(tagRelaysOn || videoRelays.length ? {
             dynamicRelayActorUrls: async () => {
               const tags = tagRelaysOn ? await tagRelaysFrom.tags(tagRelayMax) : [];
@@ -1996,7 +2020,7 @@ async function main() {
         start: async () => {
           await apRelaySubscriptionService!.start();
           logger.info("AP relay subscription service started", {
-            relays: config.apRelayActorUrls,
+            relays: [...config.apRelayActorUrls, ...config.apServerRelayActorUrls],
             localActorUri: relayLocalActorUri,
           });
         },
@@ -2020,6 +2044,7 @@ async function main() {
         packIndex: /^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_INDEX"] ?? "")
           ? null
           : new PackIndex(searchIndexerRedis as any),
+        packLinks: { observeActivity: (activity) => packLinks?.observeActivity(activity) },
       });
       startupTasks.push({
         name: "bootstrap OpenSearch indices and pipelines",
@@ -2235,7 +2260,7 @@ async function main() {
         logger.warn("Relay Announce hydration disabled (AP_RELAY_HYDRATION=false): relayed Announce{object: URL} will not be searchable");
       }
       const relayActorUris = new Set<string>();
-      for (const url of config.apRelayActorUrls) {
+      for (const url of [...config.apRelayActorUrls, ...config.apServerRelayActorUrls]) {
         try {
           relayActorUris.add(new URL(url).href);
         } catch {
@@ -2911,15 +2936,34 @@ async function main() {
         // Authors are screened where a post is shown or passed on.
         screenAuthors: false,
       });
+      const oldPostOriginals = new OldPostOriginals({
+        podUrl: process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000",
+        ap: createSidecarRemoteFetchService({
+          rateLimitPrefix: "old-post-originals", perDomainPerMinute: 60, maxBytes: 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
+        }),
+        statusGet: (url) => publicStatusList(url),
+      });
       if (reactedPosts) {
         ownPosts = new OwnPosts({
           // An allowance of its own: a flood of likes can't use up what popular posts are read with.
           ap: createSidecarRemoteFetchService({
             rateLimitPrefix: "own-post-counts", perDomainPerMinute: 240, maxBytes: 4 * 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
           }),
+          originals: oldPostOriginals,
           redis: remoteFetchCacheRedis as any,
           isOurs,
           pass: async (post, counts, options) => (await inboundWorker?.passOwnPost(post, counts, options)) ?? false,
+          logger,
+        });
+        broughtThreads = new BroughtThreads({
+          ap: createSidecarRemoteFetchService({
+            rateLimitPrefix: "brought-threads", perDomainPerMinute: 240, maxBytes: 4 * 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
+          }),
+          redis: remoteFetchCacheRedis as any,
+          isOurs,
+          originals: oldPostOriginals,
+          bring: async (uri) => (await ownPosts?.bring(uri)) ?? false,
+          readOriginal: (uri) => { inboundWorker?.refreshConversation(uri); },
           logger,
         });
       }
@@ -2930,6 +2974,7 @@ async function main() {
         isDomainBlocked: (host) => isExcludedFromDiscovery(host)
           ? Promise.resolve(true)
           : queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+        isDomainSuspended: (host) => queue ? queue.isDomainBlocked(host) : Promise.resolve(isFederationSuspended(host)),
         isSubjectRefused: async ({ url, actorUri, originHost }) => {
           const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
             activityId: url,
@@ -2962,10 +3007,11 @@ async function main() {
           rateLimitPrefix: "shown-counts", perDomainPerMinute: 60, maxBytes: 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
         }),
         redis: remoteFetchCacheRedis as any,
+        originals: oldPostOriginals,
         isOurs,
         statusGet: publicStatusList,
         bridged: { copies: bridgedCopies, reactions: bridgedReactions },
-        pass: async (post, counts) => (await inboundWorker?.passOwnPost(post, counts, { onlyIfKnown: true })) ?? false,
+        pass: async (post, counts, original) => (await inboundWorker?.passOwnPost(post, counts, { onlyIfKnown: true, ...(original ? { original } : {}) })) ?? false,
         gone: async (uri) => { await inboundWorker?.passGone(uri); },
         logger,
       });
@@ -3048,6 +3094,19 @@ async function main() {
           packIndex,
           logger,
         });
+        // Starter kits and collections nobody announces, by the links people share (DISCOVERY_PACK_LINKS=false: none).
+        if (packIndex && !/^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_LINKS"] ?? "")) {
+          packLinks = new PackLinks({
+            ap: createSidecarRemoteFetchService({
+              rateLimitPrefix: "pack-links", perDomainPerMinute: 20, maxBytes: 512 * 1024, timeoutMs: 5000,
+            }),
+            index: packIndex,
+            cache: remoteFetchCacheRedis as any,
+            kits: suggestions.kits,
+            logger: { warn: (message, meta) => logger.warn(meta || {}, message), info: (message, meta) => logger.info(meta || {}, message) },
+          });
+          packLinks.start();
+        }
       } catch (error) {
         logger.error("Discovery suggestions are off: setup failed", { error: error instanceof Error ? error.message : String(error) });
       }
@@ -3068,7 +3127,10 @@ async function main() {
     registerConversationRefreshRoute(app, {
       token: config.sidecarToken,
       refresh: (postId) => {
-        if (!postId.startsWith("at://")) return inboundWorker?.refreshConversation(postId) ?? "unavailable";
+        if (!postId.startsWith("at://")) {
+          if (broughtThreads && isOurs(postId)) void broughtThreads.open(postId);
+          return inboundWorker?.refreshConversation(postId) ?? "unavailable";
+        }
         if (parseAtUri(postId)?.collection !== POST_COLLECTION) return "invalid";
         if (!atPostReader) return "unavailable";
         void atPostReader.open(postId).then((read) => { if (read === null) void conversationRecheck?.scheduleSoon("at", postId); });
@@ -3146,6 +3208,23 @@ async function main() {
     // Server-wide domain blocks, read by the Pod provider (starter packs drop accounts on blocked domains).
     if (config.sidecarToken) {
       registerServerDomainBlockRoute(app, { sidecarToken: config.sidecarToken, getStore: () => mrfAdminStore, logger });
+      listsInForce = new ListsInForce({
+        blocks: () => federationBlockService,
+        words: () => (contentTermScreen ??= startContentTermScreen()),
+        store: () => mrfAdminStore,
+        logger,
+      });
+      registerListsInForceRoute(app, { sidecarToken: config.sidecarToken, lists: listsInForce });
+      listsInForce.start();
+      // What another server delivers straight to a Pod gets the checks of the inbound worker.
+      if (inboundWorker) {
+        const worker = inboundWorker;
+        registerInboundScreenRoute(app, {
+          sidecarToken: config.sidecarToken,
+          screen: (activity, actorUri, requestId) => worker.screenDelivered(activity, actorUri, requestId),
+          logger,
+        });
+      }
       // Starter packs written to the curator's own ATProto repo (list, list items, starterpack), called by the Pod
       // provider. ENABLE_STARTER_PACK_ATPROTO_SYNC=false answers every pack "skipped".
       registerStarterPackAtSyncRoute(app, {
@@ -3221,6 +3300,7 @@ async function main() {
               appView: packAppView,
             } : {}),
             ...(packHandleResolver ? { resolveHandle: packHandleResolver } : {}),
+            shortLink: blueskyShortLink(process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)"),
             ...(originalAccounts ? { originals: originalAccounts.originals.bind(originalAccounts) } : {}),
             logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
           });
@@ -4349,7 +4429,7 @@ async function main() {
           const meta = await blobStore.getBlobMetadata(did, cid);
           const cdnUrl = meta && blobStore.publicUrl ? await blobStore.publicUrl(cid, meta.mimeType) : null;
           if (cdnUrl) return cdnUrl;
-          const origin = config.atOauthResourceServerOrigin;
+          const origin = binding.atprotoPdsEndpoint ?? config.atOauthResourceServerOrigin;
           if (!origin) return null;
           const url = new URL("/xrpc/com.atproto.sync.getBlob", origin);
           url.searchParams.set("did", did);
@@ -5225,7 +5305,7 @@ async function main() {
           preferences: atPreferencesService,
           repoStatus: (did) => podRepo.getRepoStatus(did),
           maxBlobBytes: AT_BLOB_MAX_BYTES,
-          addOldPosts: async (canonicalAccountId) => oldPostsPublisher?.add(canonicalAccountId),
+          addOldPosts: async (canonicalAccountId, options) => oldPostsPublisher?.add(canonicalAccountId, options),
           logger: { error: (meta, message) => logger.error(meta, message) },
         });
 
@@ -5452,6 +5532,12 @@ async function main() {
                     : {}),
                 })),
               }),
+          // Reports made in the Bluesky app, and Paper's reports about Bluesky
+          // accounts and posts: passed on to the labeler they are for.
+          // On by default; AT_REPORT_PROXY_ENABLED=false turns it off.
+          ...(process.env["AT_REPORT_PROXY_ENABLED"] === "false"
+            ? {}
+            : { reportProxy: createReportProxy({ signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req) }) }),
           // The Bluesky app's reads (timeline, threads, profiles, search,
           // notifications): app.bsky.* goes to Bluesky's AppView with a
           // service-auth token, as a PDS does. Preferences, mutes and bookmarks
@@ -5838,7 +5924,16 @@ async function main() {
                   postCounts: relayPostCounts,
                   tagPosts: relayTagPosts,
                   feedCounts: relayFeedCounts,
-                  links: relayLinks,
+                  // Finding packs people link to doesn't depend on counting links for Trending.
+                  links: relayLinks || packLinks ? {
+                    counts: {
+                      observe: (did, blocks) => {
+                        relayLinks?.counts.observe(did, blocks);
+                        packLinks?.observeBlocks(blocks);
+                      },
+                    },
+                    posts: { observe: (did, blocks, ops) => relayLinks?.posts.observe(did, blocks, ops) },
+                  } : undefined,
                   // AT_INGRESS_PREFILTER=false queues every relay frame again and filters afterwards.
                   prefilter: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_PREFILTER"] ?? ""),
                   // AT_RELAY_SINGLE=false listens to every configured relay at once instead of one with backups.
@@ -6276,6 +6371,7 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
     }
 
     // After the workers that screen posts have stopped: write the last content-term counts.
+    listsInForce?.stop();
     if (contentTermScreen) {
       await contentTermScreen.stop();
       logger.info("Content term counts flushed");
@@ -6298,6 +6394,9 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
       identityWarmupService = null;
       logger.info("Identity warmup service stopped");
     }
+
+    packLinks?.stop();
+    packLinks = null;
 
     if (searchIndexerRedis) {
       await searchIndexerRedis.quit().catch(() => searchIndexerRedis!.disconnect());

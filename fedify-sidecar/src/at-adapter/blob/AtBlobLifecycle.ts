@@ -92,6 +92,8 @@ export interface AtBlobLifecycleOptions {
 }
 
 const MIN_TEMP_TTL_SECONDS = 3_600;
+/** Blobs of a repository that moved here, linked side by side. */
+const LINKED_AT_ONCE = 25;
 
 export class AtBlobLifecycle {
   private readonly prefix: string;
@@ -329,24 +331,27 @@ export class AtBlobLifecycle {
     blobs: ReadonlyArray<{ cid: string; recordUris: readonly string[] }>,
     { live = false }: { live?: boolean } = {}
   ): Promise<string[]> {
-    const missing: string[] = [];
-    for (const { cid, recordUris } of blobs) {
-      if (recordUris.length === 0) continue;
+    const missing = new Set<string>();
+    const link = async ({ cid, recordUris }: (typeof blobs)[number]): Promise<void> => {
+      if (recordUris.length === 0) return;
       if (live) {
-        if ((await this.index.scard(this.key('records', did, cid))) === 0) continue;
+        if ((await this.index.scard(this.key('records', did, cid))) === 0) return;
       } else {
-        await this.index.sadd(this.key('records', did, cid), ...recordUris);
-        for (const uri of recordUris) await this.index.sadd(this.key('recblobs', did, uri), cid);
-        await this.index.sadd(this.key('linked', did), cid);
+        await Promise.all([
+          this.index.sadd(this.key('records', did, cid), ...recordUris),
+          ...recordUris.map((uri) => this.index.sadd(this.key('recblobs', did, uri), cid)),
+          this.index.sadd(this.key('linked', did), cid),
+        ]);
       }
       const meta = await this.store.getBlobMetadata(did, cid);
-      if (!meta) {
-        missing.push(cid);
-        continue;
-      }
-      await this.keepImported(did, meta);
+      if (meta) await this.keepImported(did, meta);
+      else missing.add(cid);
+    };
+    // Side by side: a large account names tens of thousands, and each takes several trips to the index.
+    for (let start = 0; start < blobs.length; start += LINKED_AT_ONCE) {
+      await Promise.all(blobs.slice(start, start + LINKED_AT_ONCE).map(link));
     }
-    return missing;
+    return blobs.map(({ cid }) => cid).filter((cid) => missing.has(cid));
   }
 
   /** The bytes of a blob that linkImported named, exactly as the old server had them. */

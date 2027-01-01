@@ -54,6 +54,11 @@ https://iceshrimp.test {
   reverse_proxy iceshrimp-app:3000
 }
 
+https://mitra.test {
+  tls /certs/mitra.test.crt /certs/mitra.test.key
+  reverse_proxy mitra-app:8383
+}
+
 https://piefed.test {
   tls /certs/piefed.test.crt /certs/piefed.test.key
   reverse_proxy piefed-app:5000
@@ -117,4 +122,12 @@ https://activitypods.test {
 https://activitypods.internal {
   tls /certs/activitypods.internal.crt /certs/activitypods.internal.key
   reverse_proxy host.docker.internal:3000
+}
+
+# A person's own domain, set up as Settings > Your own domain says: only WebFinger is sent on to their Pod. The name
+# exists inside this fixture alone; a Pod takes no .test or .internal name for one.
+https://person.interop-own-domain.org {
+  tls /certs/person.interop-own-domain.org.crt /certs/person.interop-own-domain.org.key
+  redir /.well-known/webfinger https://{$ACTIVITYPODS_HOST}{uri}
+  respond "My own site" 200
 }

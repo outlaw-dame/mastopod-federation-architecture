@@ -48,14 +48,15 @@ function appView(feeds: ReturnType<typeof view>[], contents: Record<string, unkn
 }
 
 describe("what a feed is", () => {
-  it("leaves out labelled feeds, adult ones without a label, and views that name another maker", () => {
+  it("leaves out labelled feeds, marks adult ones, labelled or not, and leaves out views that name another maker", () => {
     expect(feedFromView(view("Birds"))).toMatchObject({ name: "Birds", category: "nature", service: "feeds.example", madeWith: null, likes: 100 });
-    expect(feedFromView(view("Hot", { labels: [{ val: "porn" }] }))).toBeNull();
-    expect(feedFromView(view("Hot", { labels: [{ val: "porn", neg: true }] }))).not.toBeNull();
-    expect(feedFromView(view("BoobSky"))).toBeNull();
-    expect(feedFromView(view("Anime", { description: "NSFW ok" }))).toBeNull();
-    expect(feedFromView(view("GamerTok", { description: "Gamers gaming (No NSFW)" }))).not.toBeNull();
-    expect(feedFromView(view("GamerTok", { description: "No NSFW? No: porn" }))).toBeNull();
+    expect(feedFromView(view("Hot", { labels: [{ val: "porn" }] }))?.adult).toBe(true);
+    expect(feedFromView(view("Hot", { labels: [{ val: "porn" }, { val: "!hide" }] }))).toBeNull();
+    expect(feedFromView(view("Hot", { labels: [{ val: "porn", neg: true }] }))?.adult).toBe(false);
+    expect(feedFromView(view("BoobSky"))?.adult).toBe(true);
+    expect(feedFromView(view("Anime", { description: "NSFW ok" }))?.adult).toBe(true);
+    expect(feedFromView(view("GamerTok", { description: "Gamers gaming (No NSFW)" }))?.adult).toBe(false);
+    expect(feedFromView(view("GamerTok", { description: "No NSFW? No: porn" }))?.adult).toBe(true);
     expect(feedFromView(view("Birds", { creator: { did: did("other") } }))).toBeNull();
     expect(feedFromView(view("Birds", { uri: "https://x.example" }))).toBeNull();
     expect(feedFromView(view("Middlesex History", { uri: feedUri("history") }))).not.toBeNull();
@@ -93,6 +94,25 @@ describe("the directory", () => {
     expect(lists.popular.map((feed) => [feed.name, feed.personal])).toEqual([["Mutuals", true], ["Science", false], ["Birds", false]]);
     expect(lists.categories.map(({ category, feeds: listed }) => [category, listed.map((feed) => feed.name)])).toEqual([["science", ["Science"]], ["nature", ["Birds"]]]);
     expect(lists.popular[1]!.lastPostAt).toBe(new Date(NOW - HOUR).toISOString());
+  });
+
+  it("gives feeds for adults only when asked to, in every list, in search and by address", async () => {
+    const { directory } = setup(
+      [view("Science"), view("nsfw-science", { displayName: "NSFW science" }, "friend"), view("Birds", { labels: [{ val: "porn" }] })], {},
+      { relayFeeds: { rising: async () => [{ uri: feedUri("Birds"), people: 9, usual: 1 }] } },
+    );
+    const names = async (adult?: boolean) => {
+      const lists = await directory.lists(10, ["science"], [did("friend")], adult);
+      const everywhere = [lists.popular, lists.trending, lists.forTags, lists.byPeople, ...lists.categories.map(({ feeds }) => feeds)].flat();
+      return [...new Set(everywhere.map((feed) => feed.name))].sort();
+    };
+    expect(await names()).toEqual(["Science"]);
+    expect(await names(true)).toEqual(["Birds", "NSFW science", "Science"]);
+    expect(await names(false)).toEqual(["Science"]);
+    expect((await directory.search("birds", 10)).feeds.some((feed) => feed.adult)).toBe(false);
+    expect((await directory.search("birds", 10, null, true)).feeds.some((feed) => feed.adult)).toBe(true);
+    expect(await directory.info([feedUri("Birds")])).toEqual([]);
+    expect(await directory.info([feedUri("Birds")], true)).toHaveLength(1);
   });
 
   it("picks feeds by the reader's hashtags and by the people they follow", async () => {
@@ -313,13 +333,16 @@ describe("routes", () => {
     const send = setup({ feeds, feedPosts });
     expect((await send("feeds", {}, "wrong")).statusCode).toBe(401);
     expect((await send("feeds", { tags: ["art"], people: [did("a")], limit: 99 })).statusCode).toBe(200);
-    expect(feeds.lists).toHaveBeenCalledWith(30, ["art"], [did("a")]);
+    expect(feeds.lists).toHaveBeenCalledWith(30, ["art"], [did("a")], false);
     expect((await send("feeds", { people: ["someone"] })).statusCode).toBe(400);
     expect((await send("search-feeds", { q: " birds " })).statusCode).toBe(200);
-    expect(feeds.search).toHaveBeenCalledWith("birds", 25, null);
+    expect(feeds.search).toHaveBeenCalledWith("birds", 25, null, false);
+    await send("search-feeds", { q: "birds", adult: true });
+    expect(feeds.search).toHaveBeenLastCalledWith("birds", 25, null, true);
     expect((await send("search-feeds", { q: "b" })).statusCode).toBe(400);
     expect((await send("feed-info", { uris: [] })).statusCode).toBe(400);
     expect((await send("feed-info", { uris: [feedUri("f")] })).json()).toEqual({ feeds: [] });
+    expect(feeds.info).toHaveBeenCalledWith([feedUri("f")], false);
     expect((await send("feed-posts", { uri: feedUri("f"), viewer: "https://pod.example/ada" })).statusCode).toBe(200);
     expect(feedPosts.open).toHaveBeenCalledWith(feedUri("f"), { cursor: null, viewer: "https://pod.example/ada", limit: 20 });
     expect((await send("feed-posts", { uri: "https://x.example" })).statusCode).toBe(400);

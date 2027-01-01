@@ -34,7 +34,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
 import { WebSocketServer } from 'ws';
 import type { DefaultAtXrpcServer } from './AtXrpcServer.js';
-import type { AtChatProxy } from './AtChatProxy.js';
+import { CREATE_REPORT, type AtChatProxy } from './AtChatProxy.js';
 import type { AtSessionContext, AtSessionService } from '../auth/AtSessionTypes.js';
 import type { OAuthAccessTokenVerifier } from '../oauth/OAuthTokenVerifier.js';
 import { OAUTH_IDENTITY_ROUTES, oauthScopesAllowRoute } from '../oauth/OAuthScopePolicy.js';
@@ -117,6 +117,12 @@ export interface AtXrpcFastifyBridgeOptions {
    * never passed on. Omitted: not registered.
    */
   appViewProxy?: AtChatProxy;
+
+  /**
+   * com.atproto.moderation.createReport passed on to the labeler named in atproto-proxy (Bluesky's by default), with
+   * an inter-service token for the reporter. Omitted: not registered.
+   */
+  reportProxy?: AtChatProxy;
 
   /**
    * The Bluesky app's notification list, unread count and updateSeen, from the account's own Pod (the same list as
@@ -331,6 +337,25 @@ export function registerAtXrpcRoutes(
         });
         return reply.status(result.status).headers(result.headers).send(result.body);
       },
+    });
+  }
+
+  // ---- Reports: passed on to a labeler -------------------------------------
+
+  if (opts.reportProxy) {
+    const reportProxy = opts.reportProxy;
+    app.post(`/xrpc/${CREATE_REPORT}`, async (req: FastifyRequest, reply: FastifyReply) => {
+      const sessionCtx = await authenticate(req, reply, 'POST');
+      if (!sessionCtx) return reply;
+      const result = await reportProxy.handle({
+        method: 'POST',
+        nsid: CREATE_REPORT,
+        rawQuery: '',
+        body: req.body,
+        headers: req.headers,
+        session: sessionCtx,
+      });
+      return reply.status(result.status).headers(result.headers).send(result.body);
     });
   }
 

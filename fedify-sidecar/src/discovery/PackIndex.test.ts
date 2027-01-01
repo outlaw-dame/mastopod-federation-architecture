@@ -60,10 +60,10 @@ describe("reading packs from activities and records", () => {
     expect(packChangeFromActivity({ type: "Create", actor: curator, object: { type: "Note", id: packId, attributedTo: curator } }, 1)).toBeNull();
   });
 
-  it("takes out a pack that goes private, undiscoverable or sensitive, and one that is deleted", () => {
+  it("takes out a pack that goes private or undiscoverable, and one that is deleted", () => {
     expect(packChangeFromActivity(collectionActivity({ to: [] }, "Update"), 1)).toEqual({ kind: "remove", uri: packId, by: curator });
     expect(packChangeFromActivity(collectionActivity({ discoverable: false }, "Update"), 1)).toMatchObject({ kind: "remove" });
-    expect(packChangeFromActivity(collectionActivity({ sensitive: true }), 1)).toMatchObject({ kind: "remove" });
+    expect(packChangeFromActivity(collectionActivity({ sensitive: true }), 1)).toMatchObject({ kind: "upsert", pack: { sensitive: true } });
     expect(packChangeFromActivity({ type: "Delete", actor: curator, object: packId }, 1)).toEqual({ kind: "remove", uri: packId, by: curator });
     expect(packChangeFromActivity({ type: "Delete", actor: "https://other.example/bob", object: packId }, 1)).toBeNull();
   });

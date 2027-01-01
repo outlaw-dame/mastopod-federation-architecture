@@ -187,6 +187,44 @@ describe("people search", () => {
     }
   });
 
+  it("does not wait for the slowest source to answer with who the others found, and asks about nobody twice", async () => {
+    vi.useFakeTimers();
+    try {
+      const names = ["a", "b", "c", "d", "e", "spam"];
+      let finish = (_: string[]) => {};
+      const slow = { name: "slow.example", search: vi.fn(() => new Promise<string[]>((resolve) => { finish = resolve; })) };
+      const { search, check } = build({ sources: [source("a", names, { spam: ["spam"] })], apSources: [slow] });
+      const first = search.search("photo", 10);
+      await vi.advanceTimersByTimeAsync(700);
+      const soon = await first;
+      expect(ids(soon)).toEqual(names.slice(0, 5).map(did));
+      expect(soon.partial).toBe(true);
+      const whole = search.search("photo", 10);
+      finish([ap("ada")]);
+      expect(await whole).toMatchObject({ partial: false });
+      expect(ids(await whole)).toEqual([did("a"), ap("ada"), ...["b", "c", "d", "e"].map(did)]);
+      expect(check.mock.calls.map(([id]) => id).sort()).toEqual([...names.slice(0, 5).map(did), ap("ada")].sort());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits with an early answer when an address is typed, whose account comes first", async () => {
+    vi.useFakeTimers();
+    try {
+      let finish = () => {};
+      const appView = vi.fn(() => new Promise((_, reject) => { finish = () => reject(new Error("HTTP 400")); }));
+      const { search, check } = build({ sources: [source("a", ["a", "b", "c", "d", "e"])], appView });
+      const answer = search.search("someone.example.com", 10);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(check).not.toHaveBeenCalled();
+      finish();
+      expect(ids(await answer)).toHaveLength(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("stops at its time limit", async () => {
     let time = 0;
     const { search } = build({ sources: [source("a", ["one", "two"])], now: () => (time += 600), budgetMs: 500 });
