@@ -15,7 +15,7 @@ concurrency: { group: taste-models-cloudflare, cancel-in-progress: true }
 jobs:
   trial:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
@@ -27,5 +27,5 @@ jobs:
           [ -n "$CLOUDFLARE_ACCOUNT_ID" ] && echo "account is there" || { echo "no account"; exit 1; }
           python3 fedify-sidecar/scripts/taste-trial/key.py
           docker run --rm -v "$PWD/fedify-sidecar/scripts/taste-trial:/s:ro" -e CLOUDFLARE_API_TOKEN -e CLOUDFLARE_ACCOUNT_ID \
-            -e TASTE_CLOUD=1 -e TASTE_CPU=1 -e TASTE_QUICK=1 -e TASTE_UNITS=600 -e TASTE_STUDENTS=cloud-gemma26 \
+            -e TASTE_CLOUD=1 -e TASTE_CPU=1 -e TASTE_MINUTES=1 -e TASTE_UNITS=7500 -e TASTE_STUDENTS="cloud-gemma26 gemmaE2" \
             -e PYTHONUNBUFFERED=1 -e PYTHONWARNINGS=ignore --entrypoint python3 ghcr.io/ggml-org/llama.cpp:full /s/models.py

@@ -26,7 +26,7 @@ FILES = dict(
   qwen4=("ggml-org/Qwen3.5-4B-GGUF", "Qwen3.5-4B-Q4_K_M.gguf"), gemmaE2=("ggml-org/gemma-4-E2B-it-GGUF", "gemma-4-E2B-it-Q4_0.gguf"),
   gemmaE4=("ggml-org/gemma-4-E4B-it-GGUF", "gemma-4-E4B-it-Q4_0.gguf"),
   rerank=("ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF", None), embed=("ggml-org/embeddinggemma-2-GGUF", None))
-JUDGES = ["cloud-qwen30", "cloud-glm47"] if CLOUD else ["qwen08", "qwen2"] if QUICK else ["gemmaE4", "qwen4"] if CPU else ["gemma26", "qwen27"]
+JUDGES = ["cloud-glm47", "cloud-oss20"] if CLOUD else ["qwen08", "qwen2"] if QUICK else ["gemmaE4", "qwen4"] if CPU else ["gemma26", "qwen27"]
 STUDENTS = os.environ.get("TASTE_STUDENTS", "qwen08" if QUICK else "qwen08 qwen2 qwen4 gemmaE2").split()
 def download(name):
     repo, file = FILES[name]
@@ -116,7 +116,7 @@ def collect():
     with cf.ThreadPoolExecutor(6) as ex:
         ap = [ex.submit(fediverse, s) for s in (SERVERS[:1] if QUICK else SERVERS)]; rows = atproto(0); [rows.extend(f.result()) for f in ap]
     seen, out = set(), []
-    random.Random(5).shuffle(rows); room = {"at": 24 if QUICK else 430 if CLOUD else 600 if CPU else 800, "ap": 12 if QUICK else 220 if CLOUD else 300 if CPU else 400}
+    random.Random(5).shuffle(rows); room = {"at": 24 if QUICK else 290 if CLOUD else 600 if CPU else 800, "ap": 12 if QUICK else 150 if CLOUD else 300 if CPU else 400}
     for r in rows:
         everything = " ".join([r["text"], *r["ctx"].values()]); same = re.sub(r"[\W\d_]+", "", r["text"].lower())
         if r["author"] in seen or (len(same) > 20 and same in seen) or ADULT.search(everything) or NO_AI.search(everything) or letters(r["text"]) < (3 if r["ctx"] else 40) or room[r["net"]] <= 0: continue
@@ -126,7 +126,7 @@ posts = collect(); n = len(posts); clock("collected")
 has = np.array([bool(p["ctx"]) for p in posts]); short = np.array([letters(p["text"]) < 40 for p in posts]); net = np.array([p["net"] for p in posts])
 fold = np.array([int(hashlib.sha256(p["author"].encode()).hexdigest(), 16) % 5 for p in posts])
 say("servers", {" ".join(k): v for k, v in ANSWERS.items()}); say("posts", n, {k: int((net == k).sum()) for k in ("at", "ap")}, "with context", int(has.sum()), {k: sum(k in p["ctx"] for p in posts) for k in ("answers", "quotes", "link", "pictures")}, "short", int(short.sum()))
-if n < (12 if QUICK else 500): sys.exit("too few posts")
+if n < (12 if QUICK else 300): sys.exit("too few posts")
 NAMES = dict(answers="It answers this post", quotes="It quotes this post", link="It links to", pictures="Its pictures show")
 def shown(p, ctx): return "Post: " + p["text"][:600] + ("".join(f"\n{NAMES[k]}: {t}" for k, t in p["ctx"].items()) if ctx else "")
 
@@ -155,9 +155,9 @@ def read_one(i, q, ctx):
         top = ask("/v1/chat/completions", dict(messages=[dict(role="system", content=system), dict(role="user", content=shown(posts[i], ctx))], max_tokens=1, temperature=0, logprobs=True, top_logprobs=20, cache_prompt=True, chat_template_kwargs=dict(enable_thinking=False)))["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
         p = np.array([sum(math.exp(t["logprob"]) for t in top if t["token"].strip() == a) for a in L]); return p / p.sum() if p.sum() > .05 else None
     except Exception: return None
-CLOUDS = {"cloud-qwen30": ("@cf/qwen/qwen3-30b-a3b-fp8", 4625, 30475), "cloud-glm47": ("@cf/zai-org/glm-4.7-flash", 5500, 36400), "cloud-gemma26": ("@cf/google/gemma-4-26b-a4b-it", 9091, 27273)}
+CLOUDS = {"cloud-oss20": ("@cf/openai/gpt-oss-20b", 18182, 27273), "cloud-glm47": ("@cf/zai-org/glm-4.7-flash", 5500, 36400), "cloud-gemma26": ("@cf/google/gemma-4-26b-a4b-it", 9091, 27273)}
 units = 0.0; LIMIT = float(os.environ.get("TASTE_UNITS", "8000"))
-def read_cloud(name):
+def read_cloud(name, some=None):
     """All three answers in one call, each post with its context. Only the text of public posts goes out."""
     global units
     model, price_in, price_out = CLOUDS[name]; out = {(q, ctx): np.full((n, SIZES[q]), np.nan) for q in QUESTIONS for ctx in (True, False)}; t = time.time(); start = units; problems = {}; bad = []
@@ -169,7 +169,7 @@ def read_cloud(name):
         for attempt in range(3):
             if units > LIMIT: problems["over the limit"] = problems.get("over the limit", 0) + 1; return
             try:
-                body = dict(model=model, messages=[dict(role="system", content=system), dict(role="user", content=shown(posts[i], True))], max_tokens=24, temperature=0, chat_template_kwargs=dict(enable_thinking=False))
+                body = dict(model=model, messages=[dict(role="system", content=system), dict(role="user", content=shown(posts[i], True))], max_tokens=400 if "oss" in name else 24, temperature=0, **(dict(reasoning_effort="low") if "oss" in name else dict(chat_template_kwargs=dict(enable_thinking=False))))
                 a = json.load(urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json", "user-agent": "taste-trial/1.0", "authorization": "Bearer " + os.environ["CLOUDFLARE_API_TOKEN"].strip()}), timeout=60))
                 u = a.get("usage") or {}; units += (u.get("prompt_tokens", 700) * price_in + u.get("completion_tokens", 24) * price_out) / 1e6
                 text = a["choices"][0]["message"].get("content") or ""; found = re.findall(r"\b[A-M]\b", re.sub(r"<think>.*?</think>", "", text, flags=re.S))[:3]
@@ -183,10 +183,10 @@ def read_cloud(name):
                 if x.code in (400, 401, 403, 404): return
             except Exception as x: problems[type(x).__name__] = problems.get(type(x).__name__, 0) + 1
             time.sleep(3 * (attempt + 1))
-    with cf.ThreadPoolExecutor(4) as ex: list(ex.map(one, range(n)))
+    with cf.ThreadPoolExecutor(4) as ex: list(ex.map(one, range(some or n)))
     read = int((~np.isnan(out["subject", True][:, 0])).sum())
-    say(f"{name}: {read} of {n} read in {time.time()-t:.0f} s, {units-start:.0f} units ({units:.0f} in all), problems {problems}", "odd answers: letters, why it ended, fields " + str(bad[:3]) if bad else ""); clock(name)
-    return out if read >= n / 2 else None
+    say(f"{name}: {read} of {some or n} read in {time.time()-t:.0f} s, {units-start:.0f} units ({units:.0f} in all), problems {problems}", "odd answers: letters, why it ended, fields " + str(bad[:3]) if bad else ""); clock(name)
+    return out if read >= (some or n) * .6 else None
 def read_all(name, alone=True, minutes=20):
     """Every post with its context, and those that have any also without it. What isn't read in time stays unread."""
     if name.startswith("cloud-"): return CLOUD_READ[name]
@@ -205,7 +205,9 @@ def read_all(name, alone=True, minutes=20):
     if done[1] > done[0] / 4 or done[0] < len(work) / 2: sys.exit(f"{name} mostly did not answer")
     return out
 # All of Cloudflare's models first, so one look shows which of them answer.
-CLOUD_READ = {m: read_cloud(m) for m in dict.fromkeys(JUDGES + STUDENTS) if m.startswith("cloud-")}
+CLOUD_USED = [m for m in dict.fromkeys(STUDENTS + JUDGES) if m.startswith("cloud-")]
+if any([read_cloud(m, 8) is None for m in CLOUD_USED]): sys.exit("a Cloudflare model mostly did not answer")
+CLOUD_READ = {m: read_cloud(m) for m in CLOUD_USED}
 if any(r is None for r in CLOUD_READ.values()): sys.exit("a Cloudflare model mostly did not answer")
 J = [read_all(JUDGES[0], alone=not CPU, minutes=100 if CPU else 20), read_all(JUDGES[1], alone=False, minutes=120 if CPU else 35)]
 pick = lambda x: np.where(np.isnan(x[:, 0]), -1, np.nan_to_num(x).argmax(1))
