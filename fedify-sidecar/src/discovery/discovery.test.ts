@@ -331,7 +331,11 @@ describe("discovery route", () => {
     const ok = await post({ authorization: "Bearer secret" }, { tags: ["ai"], limit: 500 });
     expect(ok.statusCode).toBe(200);
     expect(ok.json()).toEqual({ packs: [{ uri: "https://a.example/u/p", protocol: "ap" }] });
-    expect(packs.suggest).toHaveBeenCalledWith(["ai"], 30);
+    expect(packs.suggest).toHaveBeenCalledWith(["ai"], 30, false);
+    await post({ authorization: "Bearer secret" }, { tags: ["ai"], adult: true });
+    expect(packs.suggest).toHaveBeenLastCalledWith(["ai"], 10, true);
+    await post({ authorization: "Bearer secret" }, { tags: ["ai"], adult: "yes" });
+    expect(packs.suggest).toHaveBeenLastCalledWith(["ai"], 10, false);
     await app.close();
 
     const without = Fastify();

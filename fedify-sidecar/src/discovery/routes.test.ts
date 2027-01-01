@@ -58,7 +58,7 @@ describe("discovery routes on the sidecar's own server", () => {
       expect(list).toHaveBeenCalledWith(5, "science", ["ja"]);
     }
     expect(await send(at("pack-suggestions"), { tags: ["art"], limit: 4 })).toBe(200);
-    expect(suggestions.packs.suggest).toHaveBeenCalledWith(["art"], 4);
+    expect(suggestions.packs.suggest).toHaveBeenCalledWith(["art"], 4, false);
     const pages = [{ url: "https://news.example/tides", title: "Tides", language: "en" }];
     expect(await send(at("same-story"), { pages })).toBe(200);
     expect(suggestions.sameStory.group).toHaveBeenCalledWith(pages);

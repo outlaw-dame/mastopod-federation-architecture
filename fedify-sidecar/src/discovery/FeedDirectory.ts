@@ -67,11 +67,16 @@ const HIDDEN_LABELS = new Set([
   "!hide", "!warn", "!takedown", "!suspend", "!no-unauthenticated", "spam", "impersonation", "scam",
   "porn", "sexual", "nudity", "graphic-media", "gore", "nsfw", "corpse", "self-harm", "intolerant", "threat",
 ]);
-/** Adult feeds are often not labelled, but say so. */
+/** Adult feeds and starter packs are often not labelled, but say so. */
 const ADULT_WORDS = /(?:^|[^\p{L}\p{N}])(?:nsfw|18\+|porn\p{L}*|boob\p{L}*|nudes?|nudity|hentai|onlyfans|xxx|lewds?|smut|bdsm|fetish\p{L}*|kink\p{L}*|erotic\p{L}*)(?:$|[^\p{L}\p{N}])/iu;
 
 /** "No NSFW please" says the opposite. */
 const ADULT_DENIED = /(?:^|[^\p{L}\p{N}])(?:no|not|non|never|without|zero|free of)[\s-]+(?:nsfw|porn\p{L}*|nudes?|nudity)(?![\p{L}\p{N}])/giu;
+
+/** Whether a name or description says that what it names is for adults. */
+export function saysAdult(words: string): boolean {
+  return words.includes("🔞") || ADULT_WORDS.test(words.replace(ADULT_DENIED, " "));
+}
 
 /** Feeds that answer with a plain server error, not 401, when they aren't told who reads. */
 export const PERSONAL_FEEDS: ReadonlySet<string> = new Set([
@@ -168,7 +173,7 @@ export function feedFromView(raw: unknown, paperServices: ReadonlySet<string> = 
   if (!view || typeof uri !== "string" || !FEED_URI.test(uri) || typeof did !== "string" || !DID_PATTERN.test(did) || !name) return null;
   if (!uri.startsWith(`at://${did}/`) || labelled(view) || labelled(creator)) return null;
   const description = text(view["description"], DESCRIPTION_MAX);
-  if (ADULT_WORDS.test(`${name}\n${description ?? ""}`.replace(ADULT_DENIED, " "))) return null;
+  if (saysAdult(`${name}\n${description ?? ""}`)) return null;
   const service = typeof view["did"] === "string" ? view["did"] : "";
   const handle = typeof creator!["handle"] === "string" && creator!["handle"] !== "handle.invalid" ? creator!["handle"].slice(0, 253) : null;
   return {

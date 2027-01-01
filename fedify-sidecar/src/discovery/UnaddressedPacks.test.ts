@@ -28,7 +28,7 @@ describe("collections announced without an audience", () => {
   });
 
   it("believes the server over the activity, and takes out one that is no longer discoverable", async () => {
-    for (const now of [doc({ discoverable: false }), doc({ discoverable: undefined }), doc({ sensitive: true }), doc({ to: [`${ACTOR}/followers`] })]) {
+    for (const now of [doc({ discoverable: false }), doc({ discoverable: undefined }), doc({ to: [`${ACTOR}/followers`] })]) {
       const { packs, apply } = setup(now);
       await packs.observe(add({ type: "Update" }), ACTOR);
       expect(apply).toHaveBeenCalledWith({ kind: "remove", uri: ID, by: ACTOR });

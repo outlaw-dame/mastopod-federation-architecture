@@ -52,6 +52,8 @@ export interface IndexedPack {
   terms: Record<string, number>;
   /** ActivityPub totalItems as the pack states it; ATProto counts are read from the AppView when suggesting. */
   members: number | null;
+  /** Its maker marked it sensitive: only for people who turned adult content on. */
+  sensitive?: true;
   updatedAt: number;
 }
 
@@ -192,7 +194,7 @@ export function packChangeFromActivity(activity: unknown, now: number): PackChan
   const curator = httpsUrl(idOf(o["attributedTo"]));
   if (!id || !curator || curator.href !== actor.href || id.origin !== curator.origin) return null;
 
-  if (!addressedToPublic(o, a) || o["discoverable"] === false || o["sensitive"] === true) {
+  if (!addressedToPublic(o, a) || o["discoverable"] === false) {
     return { kind: "remove", uri: id.href, by: actor.href };
   }
   const name = plainText(o["name"], NAME_MAX) || plainText(firstMapValue(o["nameMap"]), NAME_MAX);
@@ -225,6 +227,7 @@ export function packChangeFromActivity(activity: unknown, now: number): PackChan
       description,
       terms: packTerms({ name, description, topic: typeof topicName === "string" ? topicName : null, hashtags }),
       members: typeof total === "number" && Number.isFinite(total) && total >= 0 ? Math.floor(total) : null,
+      ...(o["sensitive"] === true ? { sensitive: true as const } : {}),
       updatedAt: now,
     },
   };
@@ -271,9 +274,15 @@ export class PackIndex {
     else await this.remove(change.uri, change.by);
   }
 
-  async upsert(pack: IndexedPack): Promise<void> {
+  /** Puts right a pack that was read at its own server, unless an update of it came in while it was being read. */
+  correct(pack: IndexedPack): Promise<void> {
+    return this.upsert(pack, pack.updatedAt);
+  }
+
+  async upsert(pack: IndexedPack, onlyRevision?: number): Promise<void> {
     const key = packKey(pack.uri);
     const before = await this.read(key);
+    if (onlyRevision !== undefined && before?.updatedAt !== onlyRevision) return;
     // A pack can only be replaced by its own curator (an Update from another server names a URI that isn't its own).
     if (before && before.curator !== pack.curator) return;
     const multi = this.redis.multi();
