@@ -8,6 +8,10 @@ import { isPublicPost } from "../utils/searchConsent.js";
 import { AuthorChoice } from "./AuthorChoice.js";
 import { ContentTermFilter } from "./ContentTermFilter.js";
 import { ContentTermScreen } from "./ContentTermScreen.js";
+import { ensureDefaultModuleConfigs } from "../admin/mrf/bootstrap.js";
+import { InMemoryMRFAdminStore } from "../admin/mrf/store.memory.js";
+import { InMemoryDomainReputationStore } from "../delivery/DomainReputationStore.js";
+import { buildEnvelopeFromAT } from "../mrf/MRFActivityEnvelope.js";
 import { HarmCheck, harmText } from "./HarmCheck.js";
 import { type HarmScores, ModerationError, OpenAiModeration } from "./OpenAiModeration.js";
 
@@ -284,13 +288,46 @@ describe("which posts reach the harm check", () => {
     expect(note).toHaveBeenLastCalledWith(expect.objectContaining({ source: "local", author: "https://pod/ann" }));
   });
 
+  it("gets nothing that a later rule refuses, on either network", async () => {
+    const { note, screen } = screenWith();
+    const store = new InMemoryMRFAdminStore(() => "2026-12-27T00:00:00.000Z");
+    await ensureDefaultModuleConfigs(store, () => "2026-12-27T00:00:00.000Z");
+    const links = new InMemoryDomainReputationStore();
+    await links.addDomain("spam.example", false);
+    const module = (await store.getModuleConfig("domain-reputation"))!;
+    await store.setModuleConfig("domain-reputation", { ...module, enabled: true, mode: "enforce", config: { ...module.config, action: "filter" } });
+    const evaluator = new SpamEvaluator(() => store, null, links, screen);
+    const words = (host: string) => create({ to: [PUBLIC] }, {}, `<p>look <a href="https://${host}/buy">here</a></p>`);
+    const ap = (host: string) => evaluator.evaluateAp({ activityId: `https://x/${host}`, actorUri: "https://x/ann", actorDocument: null, activity: words(host) });
+    const at = (host: string) => {
+      const uri = `https://${host}/buy`;
+      const record = { $type: "app.bsky.feed.post", text: "look here", createdAt: "2026-12-27T00:00:00Z", facets: [{ index: { byteStart: 5, byteEnd: 9 }, features: [{ $type: "app.bsky.richtext.facet#link", uri }] }] };
+      return evaluator.evaluateAt(buildEnvelopeFromAT({ did: "did:plc:x", collection: "app.bsky.feed.post", rkey: "1", record })!, { record });
+    };
+    expect(await ap("spam.example")).toMatchObject({ moduleId: "domain-reputation" });
+    expect(await at("spam.example")).toMatchObject({ moduleId: "domain-reputation" });
+    expect(note).not.toHaveBeenCalled();
+    expect([await ap("fine.example"), await at("fine.example")]).toEqual([null, null]);
+    expect(note.mock.calls.map(([post]) => post.source)).toEqual(["ap", "at"]);
+  });
+
   it("gets ATProto posts of public repos, and never a space's records", async () => {
     const { note, screen } = screenWith();
     await screen.screenLocalAtproto({ text: "for members" }, null, [], "at://did:plc:me/space/1");
     expect(note).not.toHaveBeenCalled();
-    await screen.screenAtproto({ text: "hello", labels: { values: [{ val: "!no-unauthenticated" }] } }, "hello", [], "at://did:plc:x/app.bsky.feed.post/1", "did:plc:x");
+    const evaluator = new SpamEvaluator(() => null, null, null, screen);
+    const receive = (record: Record<string, unknown>, edit = false) => {
+      const envelope = buildEnvelopeFromAT({ did: "did:plc:x", collection: "app.bsky.feed.post", rkey: "1", record: { $type: "app.bsky.feed.post", createdAt: "2026-12-27T00:00:00Z", ...record } })!;
+      return edit ? evaluator.screenAtContentTerms(envelope, record) : evaluator.evaluateAt(envelope, { record });
+    };
+    await receive({ text: "hello", labels: { values: [{ val: "!no-unauthenticated" }] } });
+    await receive({ text: "a blockedword" });
+    await receive({ text: "a blockedword" }, true);
     expect(note).not.toHaveBeenCalled();
-    await screen.screenAtproto({ text: "hello" }, "hello", [], "at://did:plc:x/app.bsky.feed.post/1", "did:plc:x");
+    await receive({ text: "hello, edited" }, true);
+    expect(note).toHaveBeenCalledTimes(1);
+    note.mockClear();
+    await receive({ text: "hello" });
     expect(note).toHaveBeenLastCalledWith(expect.objectContaining({ source: "at", author: "did:plc:x" }));
     let result: object | null = null;
     const gateway = new DefaultAtWriteGateway({

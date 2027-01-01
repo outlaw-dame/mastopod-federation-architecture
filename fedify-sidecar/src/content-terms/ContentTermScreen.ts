@@ -7,7 +7,8 @@
  * author marked it so, or the sense model says so. When the model can't answer, the post goes through and is
  * counted as unjudged.
  *
- * Public posts that no term keeps out are also counted by kind of harm, when an OpenAI key is set (HarmCheck.ts).
+ * Public posts are also counted by kind of harm, when an OpenAI key is set (HarmCheck.ts). That check takes a post
+ * only once it is let in by every rule, not by the words alone: see `admittedActivityPub` and `admittedAtproto`.
  *
  * Counts go to Redis every minute and are logged every hour, so a report-only run can be judged
  * on real numbers before enforcement is switched on.
@@ -28,7 +29,7 @@ import {
 } from "./ContentTermFilter.js";
 import { hasPublicSearchOptOut, isPublicPost } from "../utils/searchConsent.js";
 import type { AuthorChoice } from "./AuthorChoice.js";
-import { HarmCheck, type HarmPost } from "./HarmCheck.js";
+import { HarmCheck } from "./HarmCheck.js";
 import { OpenAiModeration } from "./OpenAiModeration.js";
 import { RedisCounts } from "./RedisCounts.js";
 import { contextOf, TermSense } from "./TermSense.js";
@@ -91,7 +92,7 @@ export class ContentTermScreen {
   constructor(
     readonly filter: ContentTermFilter,
     private readonly redis: Pick<Redis, "hincrby" | "hgetall" | "hset"> | null = null,
-    private readonly sense: Pick<TermSense, "isSexual"> | null = null,
+    private readonly sense: (Pick<TermSense, "isSexual"> & Partial<Pick<TermSense, "problem">>) | null = null,
     private readonly harm: HarmCheck | null = null,
     private readonly emptyMeant = process.env["CONTENT_TERMS_ALLOW_EMPTY"] === "true",
   ) {
@@ -172,6 +173,10 @@ export class ContentTermScreen {
         if (!this.filter.match({ texts: [text] })?.enforced) found.add("a listed word is not kept out");
       }
     }
+    if (this.filter.config.byUseMode === "enforce" && now["by-use"] > 0) {
+      const wrong = this.sense ? await this.sense.problem?.() : "there is none";
+      if (wrong) found.add(`the model that reads posts with one of ${now["by-use"]} words doesn't answer, so those posts come in unread (${wrong})`);
+    }
     return [...found];
   }
 
@@ -185,11 +190,14 @@ export class ContentTermScreen {
     await this.flush();
   }
 
-  /** `sender`: the verified one, with their profile where it could be read. */
-  screenActivityPub(activity: Record<string, unknown>, activityId: string, sender: { id: string; actor: Record<string, unknown> | null } | null = null):
-    Promise<ContentTermDecision | null> {
-    const post = sender && publicPostBy(activity, sender.id);
-    return this.screen(activityPubTermFields(activity), "ap", activityId, false, post && { ...post, actor: sender.actor });
+  screenActivityPub(activity: Record<string, unknown>, activityId: string): Promise<ContentTermDecision | null> {
+    return this.screen(activityPubTermFields(activity), "ap", activityId, false);
+  }
+
+  /** An activity that every rule has let in. `sender`: the verified one, with their profile where it could be read. */
+  admittedActivityPub(activity: Record<string, unknown>, sender: { id: string; actor: Record<string, unknown> | null }): void {
+    const post = this.harm && publicPostBy(activity, sender.id);
+    if (post) this.harm?.note({ ...activityPubTermFields(activity), ...post, actor: sender.actor, source: "ap" });
   }
 
   /**
@@ -208,8 +216,12 @@ export class ContentTermScreen {
   }
 
   /** A post by one of our own users, before it federates (to ActivityPub servers and to ATProto). */
-  screenLocal(activity: Record<string, unknown>, activityId: string, actorUri: string | null = null): Promise<ContentTermDecision | null> {
-    return this.screen(activityPubTermFields(activity), "local", activityId, false, actorUri ? publicPostBy(activity, actorUri) : null);
+  async screenLocal(activity: Record<string, unknown>, activityId: string, actorUri: string | null = null): Promise<ContentTermDecision | null> {
+    const fields = activityPubTermFields(activity);
+    const decision = await this.screen(fields, "local", activityId, false);
+    const post = this.harm && actorUri && decision?.appliedAction !== "reject" ? publicPostBy(activity, actorUri) : null;
+    if (post) this.harm?.note({ ...fields, ...post, source: "local" });
+    return decision;
   }
 
   /** Whether a fediverse post read by its address is kept out. */
@@ -219,22 +231,18 @@ export class ContentTermScreen {
   }
 
   /** A post from someone's public ATProto repo. */
-  screenAtproto(record: Record<string, unknown> | null, text: string | null, hashtags: readonly string[], activityId: string, did: string | null = null):
+  screenAtproto(record: Record<string, unknown> | null, text: string | null, hashtags: readonly string[], activityId: string):
     Promise<ContentTermDecision | null> {
+    return this.screen(atprotoTermFields(record ?? {}, text, hashtags), "at", activityId, selfLabelledAdult(record));
+  }
+
+  /** A post from someone's public ATProto repo that every rule has let in. */
+  admittedAtproto(record: Record<string, unknown> | null, text: string | null, hashtags: readonly string[], did: string | null): void {
     const author = shownTo(record, did);
-    return this.screen(atprotoTermFields(record ?? {}, text, hashtags), "at", activityId, selfLabelledAdult(record), author ? { author } : null);
+    if (author) this.harm?.note({ ...atprotoTermFields(record ?? {}, text, hashtags), author, source: "at" });
   }
 
-  /** `publicPost`: who wrote it, for a post anyone can read; null for every other. */
-  private async screen(
-    fields: ContentTermInput, source: Source, activityId: string, adult: boolean, publicPost: Pick<HarmPost, "author" | "actor"> | null = null,
-  ): Promise<ContentTermDecision | null> {
-    const decision = await this.screenTerms(fields, source, activityId, adult);
-    if (publicPost && source !== "read" && decision?.appliedAction !== "reject") this.harm?.note({ ...fields, ...publicPost, source });
-    return decision;
-  }
-
-  private async screenTerms(fields: ContentTermInput, source: Source, activityId: string, adult: boolean): Promise<ContentTermDecision | null> {
+  private async screen(fields: ContentTermInput, source: Source, activityId: string, adult: boolean): Promise<ContentTermDecision | null> {
     const match = this.filter.match(fields);
     if (match?.enforced) return this.decide(match, "rejected", source, activityId);
     const byUse = this.filter.matchByUse(fields);
