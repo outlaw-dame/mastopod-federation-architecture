@@ -20,6 +20,7 @@
 import { createHash } from "node:crypto";
 import type { AccountConsentChecker, ApReader, AppViewGet, DiscoveryCache } from "./AccountConsent.js";
 import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
+import { saysAdult } from "./FeedDirectory.js";
 import { packChangeFromDocument, packKey, packSearchTerms, type IndexedPack, type PackIndex } from "./PackIndex.js";
 import { normalizeTags } from "./SuggestionService.js";
 
@@ -121,6 +122,8 @@ export class PackSuggestions {
     for (const pack of await this.deps.index.candidates(wanted, PER_TERM, MAX_CANDIDATES)) {
       const matched = wanted.filter((tag) => (pack.terms[tag] ?? 0) > 0);
       if (!matched.length || (every && matched.length < wanted.length)) continue;
+      // Bluesky has no way to mark a pack as adult, so what it says of itself counts, as for feeds.
+      if (saysAdult(`${pack.name}\n${pack.description}`)) continue;
       ranked.push({
         pack,
         match: matched.reduce((sum, tag) => sum + (pack.terms[tag] ?? 0), 0),

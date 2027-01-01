@@ -63,6 +63,19 @@ async function setup(packs: IndexedPack[], options: {
 }
 
 describe("pack suggestions", () => {
+  it("leaves out packs that say they are for adults, in suggestions and in search", async () => {
+    const photo = (n: number, name: string, description = "") =>
+      pack({ uri: `https://s${n}.example/u/p`, curator: `https://s${n}.example/u`, name, description, terms: { photography: 2 } });
+    const { service } = await setup([
+      photo(1, "Artistic Nude/Lewd photography"),
+      photo(2, "Studio light", "18+ circle for boudoir photography"),
+      photo(3, "Great artists", "To spice up your feed 🔞"),
+      photo(4, "Vermont photography", "Birds and trails. No NSFW please"),
+    ]);
+    expect((await service.suggest(["photography"], 10)).map((p) => p.name)).toEqual(["Vermont photography"]);
+    expect((await service.search("photography", 10)).map((p) => p.name)).toEqual(["Vermont photography"]);
+  });
+
   it("ranks a topic match over a word match, and leaves out packs that match nothing", async () => {
     const { service } = await setup([
       pack({ uri: "https://a.example/u/p1", curator: "https://a.example/u", name: "AI words", terms: { ai: 1, robots: 1 } }),

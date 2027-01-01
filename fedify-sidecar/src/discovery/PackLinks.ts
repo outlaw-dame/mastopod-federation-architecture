@@ -56,7 +56,7 @@ export class PackLinks {
     cache: DiscoveryCache;
     kits?: { list(limit: number): Promise<{ uri: string }[]> } | null;
     now?: () => number;
-    logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+    logger?: { warn(message: string, meta?: Record<string, unknown>): void; info?(message: string, meta?: Record<string, unknown>): void };
   }) {}
 
   /** Puts Loops' list in the index now and once a day, where it may be read. */
@@ -158,7 +158,10 @@ export class PackLinks {
     const change = document["discoverable"] === true
       ? packChangeFromDocument(document, named, now)
       : { kind: "remove" as const, uri: String(document["id"]), by: named };
-    if (change) await this.deps.index.apply(change);
+    if (!change) return;
+    await this.deps.index.apply(change);
+    // The server only: enough to see that packs are found, without naming who made one.
+    this.deps.logger?.info?.("discovery: a shared pack was read", { server: new URL(String(document["id"])).host, kept: change.kind === "upsert" });
   }
 
   private warn(error: unknown): void {

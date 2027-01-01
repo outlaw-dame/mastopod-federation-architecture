@@ -3079,7 +3079,7 @@ async function main() {
             index: packIndex,
             cache: remoteFetchCacheRedis as any,
             kits: suggestions.kits,
-            logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+            logger: { warn: (message, meta) => logger.warn(meta || {}, message), info: (message, meta) => logger.info(meta || {}, message) },
           });
           packLinks.start();
         }
