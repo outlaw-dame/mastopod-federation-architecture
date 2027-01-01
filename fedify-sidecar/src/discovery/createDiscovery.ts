@@ -10,6 +10,7 @@
  *   DISCOVERY_BLUESKY_POPULAR  false leaves the listed well-known Bluesky accounts out; see BlueskyPopular
  *   DISCOVERY_BLUESKY_TRENDS  false leaves Bluesky's own trends out of trending
  *   DISCOVERY_FEDIVERSE_TRENDS_SERVERS  Mastodon servers whose public trends are read, comma separated (default none); see FediverseTrends
+ *   DISCOVERY_COLLECTION_SERVERS  Mastodon servers whose public collections are looked for, comma separated (default none); see ServerCollections
  *   DISCOVERY_CLIP_VIDEOS     false turns off PeerTube videos for Clips; see ClipVideos
  *   DISCOVERY_PODCASTS        false turns off podcast episodes; see PodcastSources
  *   DISCOVERY_FUNKWHALE_SERVERS  Funkwhale servers whose public podcasts are read, comma separated ("off": none); see PodcastSources

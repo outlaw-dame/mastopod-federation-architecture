@@ -51,7 +51,7 @@ export class PackLinks {
   private hour = 0;
   private reads = 0;
   private timers: ReturnType<typeof setInterval>[] = [];
-  private seen = { at: 0, ap: 0, links: 0, read: 0, kept: 0 };
+  private seen = { at: 0, ap: 0, links: 0, listed: 0, read: 0, kept: 0 };
   private refused: Record<string, number> = {};
 
   constructor(private readonly deps: {
@@ -70,7 +70,7 @@ export class PackLinks {
     this.every(HOUR_MS, () => this.report());
     if (!kits) return;
     const read = () => void kits.list(MAX_READS)
-      .then((list) => list.forEach(({ uri }) => this.note(uri)))
+      .then((list) => list.forEach(({ uri }) => this.offer(uri)))
       .catch((error: unknown) => this.warn(error));
     read();
     this.every(KITS_EVERY_MS, read);
@@ -82,10 +82,10 @@ export class PackLinks {
     this.timers.push(timer);
   }
 
-  /** Logs how many posts were looked at, how many links to packs they had, and what reading those came to. Called by start(); public for tests. */
+  /** Logs how many posts were looked at, how many links to packs they had, how many were found in servers' lists, and what reading those came to. Called by start(); public for tests. */
   report(): void {
     this.deps.logger?.info?.("discovery: links to packs", { ...this.seen, refused: this.refused });
-    this.seen = { at: 0, ap: 0, links: 0, read: 0, kept: 0 };
+    this.seen = { at: 0, ap: 0, links: 0, listed: 0, read: 0, kept: 0 };
     this.refused = {};
   }
 
@@ -130,14 +130,19 @@ export class PackLinks {
     }
   }
 
+  /** One found in a server's own public list, to be read like a shared one. */
+  offer(page: string): void {
+    this.note(page, "listed");
+  }
+
   /** Resolves when nothing is waiting to be read (for tests and shutdown). */
   async settled(): Promise<void> {
     while (this.working) await this.working;
   }
 
-  private note(page: string): void {
+  private note(page: string, from: "links" | "listed" = "links"): void {
     if (!mayBePack(page)) return;
-    this.seen.links += 1;
+    this.seen[from] += 1;
     if (this.waiting.size >= MAX_WAITING) return this.refuse("queue_full");
     this.waiting.add(page);
     this.working ??= this.work().catch((error: unknown) => this.warn(error)).finally(() => {
