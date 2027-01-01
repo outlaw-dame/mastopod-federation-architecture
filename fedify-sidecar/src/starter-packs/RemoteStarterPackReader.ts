@@ -8,7 +8,8 @@
  *   remote fetch service (signed as the instance actor, egress policy, blocks, subject rules, rate limits). Each
  *   member counts only when their FeatureAuthorization, on the member's own server, names this collection and them:
  *   a collection cannot claim someone who never agreed. Authorizations are checked a few at a time and the answer is
- *   remembered for an hour.
+ *   remembered for an hour. A pack on Fedidevs has no authorizations: each member is looked at on their own server
+ *   instead (ListedMembers), for as long as LISTED_MS; who wasn't reached by then is there the next time.
  *
  *   ATProto (app.bsky.graph.starterpack): the starterpack record and its list are read from the creator's own PDS and
  *   proven against the repo's signed commit. The list's items are listed from the same PDS (listRecords; a bounded
@@ -29,6 +30,7 @@
 import { createHash } from 'node:crypto';
 import type { RemoteFetchRequest, RemoteFetchResult } from '../remote-fetch/RemoteFetchService.js';
 import { didOfBridgedActor } from '../discovery/CrossNetwork.js';
+import { asCollection, isFedidevsPack } from '../discovery/FedidevsPack.js';
 import type { ProvenRecord } from '../at-adapter/ingress/ProductionAtCommitVerifier.js';
 
 export const MAX_PACK_MEMBERS = 150;
@@ -41,6 +43,7 @@ const MAX_LISTITEM_PAGES = 20;
 const FOUND_TTL_SECONDS = 300;
 const ABSENT_TTL_SECONDS = 60;
 const AUTH_TTL_SECONDS = 3_600;
+const LISTED_MS = 8_000;
 const CACHE_PREFIX = 'remote-pack:v3:';
 const APPVIEW_LIST_PAGES = 5;
 const LEFT_TTL_SECONDS = 24 * 60 * 60;
@@ -150,6 +153,8 @@ export interface RemoteStarterPackReaderDeps {
   appView?: (method: string, params: Record<string, string | string[]>) => Promise<unknown>;
   /** Which accounts are bridged copies, with the person's own account (OriginalAccounts). */
   originals?: (ids: readonly string[]) => Promise<ReadonlyMap<string, string>>;
+  /** Whether someone a Fedidevs pack names may be shown in it. Without it, those packs are refused. */
+  listedMember?: (uri: string) => Promise<'ok' | 'no' | 'unknown'>;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
 }
 
@@ -450,12 +455,14 @@ export class RemoteStarterPackReader {
       if (fetched.state !== 'found') return fetched;
       if (fetched.body['id'] !== named) return { state: 'absent' };
     }
-    const collection = fetched.body;
+    const collection = asCollection(fetched.body) as Record<string, unknown>;
     const id = typeof collection['id'] === 'string' ? collection['id'] : null;
     if (!id || !isHttpsUrl(id) || !hasType(collection, 'FeaturedCollection')) return { state: 'absent' };
     const curator = idOf(collection['attributedTo']);
+    const listed = isFedidevsPack(id);
+    if (listed && !this.deps.listedMember) return { state: 'refused', reason: 'Fedidevs packs are not read here' };
     // The collection is its curator's: both on one server.
-    if (!curator || !sameOrigin(curator, id)) return { state: 'absent' };
+    if (!curator || (!listed && !sameOrigin(curator, id))) return { state: 'absent' };
 
     let items = arrayOf(collection['orderedItems'] ?? collection['items']);
     let complete = true;
@@ -505,6 +512,7 @@ export class RemoteStarterPackReader {
     const seen = new Set<string>();
     // Items given by address only are read from the collection's own server.
     const readItems = await mapLimit(items, AUTH_CONCURRENCY, async (raw): Promise<Record<string, unknown> | null> => {
+      if (listed) return isHttpsUrl(raw) ? { featuredObject: raw } : null;
       if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
       if (!isHttpsUrl(raw) || !sameOrigin(raw, id)) return null;
       try {
@@ -527,14 +535,16 @@ export class RemoteStarterPackReader {
       if (!member || seen.has(member)) continue;
       const onAtproto = MEMBER_DID.test(member);
       // Consent is given by the member's own server, never by the collection's.
-      if (!onAtproto && (!authorization || !isHttpsUrl(member) || !sameOrigin(member, authorization))) continue;
+      if (!onAtproto && !listed && (!authorization || !isHttpsUrl(member) || !sameOrigin(member, authorization))) continue;
       seen.add(member);
       const featuredAt = isoOrNull(item['published']);
       candidates.push({ member, authorization: onAtproto ? null : authorization, ...(featuredAt ? { featuredAt } : {}) });
     }
 
+    const until = Date.now() + LISTED_MS;
     const verdicts = await mapLimit(candidates, AUTH_CONCURRENCY, async (candidate) =>
-      candidate.authorization ? this.authorized(id, candidate.member, candidate.authorization) : 'ok');
+      listed && !MEMBER_DID.test(candidate.member) ? (Date.now() < until ? this.deps.listedMember!(candidate.member) : 'unknown')
+        : candidate.authorization ? this.authorized(id, candidate.member, candidate.authorization) : 'ok');
     const members: RemotePackMember[] = [];
     // People whose own server doesn't confirm them aren't in the pack, whatever its server counts.
     let unconfirmed = readItems.filter((item) => item && idOf(item['featuredObject'])).length - candidates.length;

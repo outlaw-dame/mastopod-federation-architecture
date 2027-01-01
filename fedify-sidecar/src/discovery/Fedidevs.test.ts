@@ -1,0 +1,110 @@
+import { describe, expect, it, vi } from "vitest";
+import { FedidevsPacks, ListedMembers, packsInPage } from "./Fedidevs.js";
+import { packChangeFromActivity, packChangeFromDocument } from "./PackIndex.js";
+import { PackSuggestions } from "./PackSuggestions.js";
+import { RemoteStarterPackReader } from "../starter-packs/RemoteStarterPackReader.js";
+
+const NOW = Date.parse("2027-01-01T12:00:00Z");
+const PACK = "https://fedidevs.com/s/abc123/";
+const MAKER = "https://masto.example/users/maker";
+const PUBLIC = "https://www.w3.org/ns/activitystreams#Public";
+const member = (n: string) => `https://masto.example/users/${n}`;
+const pack = (items: string[], more: object = {}) => ({
+  "@context": "https://www.w3.org/ns/activitystreams", type: "Collection", id: PACK, name: "Gardeners", summary: "People who #garden",
+  totalItems: items.length, items, attributedTo: MAKER, ...more,
+});
+
+/** Who is on masto.example: the profile, and the day of their last post. */
+function setup(people: Record<string, { last?: string | null; actor?: object }>, document: object = pack(Object.keys(people).map(member))) {
+  const kept = new Map<string, string>();
+  const fetch = vi.fn(async ({ url }: { url: string }) => {
+    const at = new URL(url);
+    const answer = (body: unknown) => ({ ok: true as const, body, finalUrl: url });
+    if (url === PACK) return answer(document);
+    const name = at.searchParams.get("acct") ?? at.pathname.split("/").pop()!;
+    const person = people[name];
+    if (!person) return { ok: false as const, status: 404, reason: "remote-status" };
+    if (at.pathname !== "/api/v1/accounts/lookup") return answer({ id: member(name), type: "Person", preferredUsername: name, discoverable: true, indexable: false, ...person.actor });
+    return person.last === undefined ? { ok: false as const, status: 429, reason: "rate-limited" } : answer({ id: "1", uri: member(name), last_status_at: person.last });
+  });
+  const cache = { get: async (key: string) => kept.get(key) ?? null, set: async (key: string, value: string) => kept.set(key, value) };
+  const members = new ListedMembers({ ap: { fetch }, cache, now: () => NOW });
+  const apply = vi.fn(async () => undefined);
+  const info = vi.fn();
+  const packs = new FedidevsPacks({
+    ap: { fetch }, members, index: { apply }, readPage: async () => `<a href="/s/abc123/">Gardeners</a>`, pauseMs: 0, now: () => NOW, logger: { warn: vi.fn(), info },
+  });
+  return { fetch, cache, members, packs, apply, info };
+}
+const active = { last: "2026-12-20" };
+
+describe("packs on Fedidevs", () => {
+  it("finds the packs its list links to, and no address with a question mark", () => {
+    expect(packsInPage(`<a href="/s/abc/">a</a> <a href="/s/abc/">a</a> <a href="/s/de-f_1/">b</a> <a href="/s/x/?page=2">c</a> <a href="/starter-packs/?page=2">d</a> <a href="https://evil.example/s/x/">e</a>`))
+      .toEqual(["https://fedidevs.com/s/abc/", "https://fedidevs.com/s/de-f_1/"]);
+  });
+
+  it("shows only people who want to be found, may be featured, and posted in the last 45 days", async () => {
+    const { members, fetch } = setup({
+      fine: active, edge: { last: "2026-11-17" }, quiet: { last: "2026-11-16" }, never: { last: null },
+      hidden: { ...active, actor: { discoverable: false } }, unsaid: { ...active, actor: { discoverable: undefined } },
+      tagged: { ...active, actor: { summary: "<p>#NoBots</p>" } },
+      asks: { ...active, actor: { interactionPolicy: { canFeature: { automaticApproval: [member("asks")] } } } },
+      open: { ...active, actor: { interactionPolicy: { canFeature: { automaticApproval: [PUBLIC] } } } },
+      unsure: {},
+    });
+    const answers: Record<string, string> = {};
+    for (const name of ["fine", "edge", "quiet", "never", "hidden", "unsaid", "tagged", "asks", "open", "unsure", "gone"]) answers[name] = await members.check(member(name));
+    expect(answers).toEqual({ fine: "ok", edge: "ok", quiet: "no", never: "no", hidden: "no", unsaid: "no", tagged: "no", asks: "no", open: "ok", unsure: "unknown", gone: "no" });
+    const asked = fetch.mock.calls.length;
+    await members.check(member("fine"));
+    expect(fetch).toHaveBeenCalledTimes(asked);
+    // Not kept, so asked again.
+    await members.check(member("unsure"));
+    expect(fetch).toHaveBeenCalledTimes(asked + 2);
+  });
+
+  it("puts a pack in the index with the people who may be shown, and takes out one with too few", async () => {
+    const enough = setup({ a: active, b: active, c: active, d: { last: "2025-01-01" } });
+    await enough.packs.round();
+    expect(enough.apply.mock.calls).toEqual([[{ kind: "upsert", pack: expect.objectContaining({ uri: PACK, curator: MAKER, name: "Gardeners", members: 3 }) }]]);
+    expect(enough.info).toHaveBeenCalledWith("discovery: packs on Fedidevs", { packs: 1, kept: 1, few: 0, failed: 0, members: 4, shown: 3, activeDays: 45 });
+    const few = setup({ a: active, b: active, d: { last: "2025-01-01" } });
+    await few.packs.round();
+    expect(few.apply.mock.calls).toEqual([[{ kind: "remove", uri: PACK, by: MAKER }]]);
+  });
+
+  it("believes a maker elsewhere only from Fedidevs' own answer", () => {
+    const document = pack([member("a")]);
+    expect(packChangeFromDocument(document, MAKER, NOW)).toMatchObject({ kind: "upsert", pack: { uri: PACK, curator: MAKER } });
+    expect(packChangeFromActivity({ type: "Update", actor: MAKER, to: PUBLIC, object: { ...document, type: "FeaturedCollection" } }, NOW)).toBeNull();
+    expect(packChangeFromDocument({ ...document, id: "https://other.example/s/abc123/", type: "FeaturedCollection", discoverable: true }, MAKER, NOW)).toBeNull();
+  });
+
+  it("opens with the same people, and is refused where Fedidevs isn't read", async () => {
+    const { fetch, cache, members } = setup({ a: active, b: { last: "2025-01-01" }, c: {} });
+    const sets = { sadd: async () => 1, srem: async () => 1, smembers: async () => [], expire: async () => 1 };
+    const read = (more: object) => new RemoteStarterPackReader({ cache: { ...cache, ...sets }, apFetch: fetch, ...more } as never).read(PACK);
+    expect(await read({})).toMatchObject({ state: "refused" });
+    expect(await read({ listedMember: members.check.bind(members) })).toMatchObject({
+      state: "found", pack: { uri: PACK, curator: MAKER, name: "Gardeners", members: [{ id: member("a") }], complete: false },
+    });
+  });
+
+  it("is found in search with its shown members, until its maker takes it off the list", async () => {
+    for (const [published_at, found] of [["2026-12-30T00:00:00Z", 1], [null, 0]] as const) {
+      const change = packChangeFromDocument(pack([member("a")]), MAKER, NOW);
+      if (change?.kind !== "upsert") throw new Error("no pack");
+      const remove = vi.fn(async () => undefined);
+      const fetch = async ({ url, accept }: { url: string; accept?: string }) => ({ ok: true as const, finalUrl: url, body: accept === "application/json" ? { published_at } : pack(Array.from({ length: 9 }, (_, n) => member(`m${n}`))) });
+      const suggestions = new PackSuggestions({
+        index: { candidates: async () => [{ ...change.pack, members: 4 }], remove, correct: async () => undefined }, appView: async () => ({}), ap: { fetch },
+        consent: { checkActor: async () => ({ ok: true, account: { handle: "maker@masto.example" } }) }, cache: { get: async () => null, set: async () => undefined },
+      } as never);
+      const { packs } = await suggestions.search("gardeners", 5);
+      expect(packs).toHaveLength(found);
+      if (found) expect(packs[0]).toMatchObject({ uri: PACK, members: 4, curatorHandle: "maker@masto.example" });
+      expect(remove).toHaveBeenCalledTimes(1 - found);
+    }
+  });
+});

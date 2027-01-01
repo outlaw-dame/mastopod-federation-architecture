@@ -17,6 +17,7 @@
  * last change, so a pack nobody touches for three months drops out by itself.
  */
 import { createHash } from "node:crypto";
+import { asCollection, isFedidevsPack } from "./FedidevsPack.js";
 
 export const STARTERPACK_COLLECTION = "app.bsky.graph.starterpack";
 export const MAX_TERMS_PER_PACK = 40;
@@ -173,6 +174,11 @@ export type PackChange = { kind: "upsert"; pack: IndexedPack } | { kind: "remove
  * be the pack's curator, on the pack's own server; anything else is ignored.
  */
 export function packChangeFromActivity(activity: unknown, now: number): PackChange | null {
+  return changeFrom(activity, now, false);
+}
+
+/** `read`: the pack is what its own server answered, which Fedidevs may say of a maker elsewhere. */
+function changeFrom(activity: unknown, now: number, read: boolean): PackChange | null {
   if (!activity || typeof activity !== "object" || Array.isArray(activity)) return null;
   const a = activity as Record<string, unknown>;
   const type = a["type"];
@@ -192,7 +198,7 @@ export function packChangeFromActivity(activity: unknown, now: number): PackChan
   if (!hasType(o, "FeaturedCollection")) return null;
   const id = httpsUrl(idOf(o["id"]));
   const curator = httpsUrl(idOf(o["attributedTo"]));
-  if (!id || !curator || curator.href !== actor.href || id.origin !== curator.origin) return null;
+  if (!id || !curator || curator.href !== actor.href || (id.origin !== curator.origin && !(read && isFedidevsPack(id.href)))) return null;
 
   if (!addressedToPublic(o, a) || o["discoverable"] === false) {
     return { kind: "remove", uri: id.href, by: actor.href };
@@ -237,10 +243,11 @@ export function packChangeFromActivity(activity: unknown, now: number): PackChan
  * A pack as its own server answers it now. Mastodon, Pixelfed and Loops give a collection no audience: `discoverable`
  * and being served are what make it public. An audience that is given still counts, so one without Public is private.
  */
-export function packChangeFromDocument(document: unknown, curator: string, now: number): PackChange | null {
+export function packChangeFromDocument(answer: unknown, curator: string, now: number): PackChange | null {
+  const document = asCollection(answer);
   const o = document && typeof document === "object" && !Array.isArray(document) ? (document as Record<string, unknown>) : null;
   const unaddressed = o?.["discoverable"] === true && o["to"] === undefined && o["cc"] === undefined;
-  return packChangeFromActivity({ type: "Update", actor: curator, object: document, ...(unaddressed ? { to: "as:Public" } : {}) }, now);
+  return changeFrom({ type: "Update", actor: curator, object: document, ...(unaddressed ? { to: "as:Public" } : {}) }, now, true);
 }
 
 /** What a verified ATProto starterpack record write means for the index, or null when it is not one. */

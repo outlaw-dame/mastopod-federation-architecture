@@ -19,6 +19,7 @@
  * The caller sends only words and whether adult packs may be among them: nothing about who asks. Members are not checked here: a pack is opened through its
  * origin with the viewer's blocks applied (the Pod's starter-pack view).
  */
+import { isFedidevsPack, isListed } from "./FedidevsPack.js";
 import { createHash } from "node:crypto";
 import type { AccountConsentChecker, ApReader, AppViewGet, DiscoveryCache } from "./AccountConsent.js";
 import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
@@ -272,14 +273,20 @@ export class PackSuggestions {
     } catch {
       sameDocument = false;
     }
-    const change = sameDocument ? packChangeFromDocument(answer.body, pack.curator, pack.updatedAt) : null;
+    const listed = isFedidevsPack(pack.uri);
+    // Fedidevs answers for a pack its maker took off the list, too.
+    const still = listed && sameDocument ? await isListed(this.deps.ap, pack.uri).catch(() => null) : true;
+    if (still === null) return null;
+    const change = sameDocument && still ? packChangeFromDocument(answer.body, pack.curator, pack.updatedAt) : null;
     if (change?.kind !== "upsert" || change.pack.uri !== pack.uri) {
       await this.deps.index.remove(pack.uri, pack.curator).catch(() => undefined);
       await this.deps.cache.set(key, "no", "EX", ORIGIN_CHECK_TTL_SECONDS).catch(() => undefined);
       return null;
     }
+    // There it counts everyone, here only who may be shown.
+    if (listed) change.pack.members = pack.members;
     entry.members = change.pack.members;
-    entry.stated = record(answer.body)?.["discoverable"] === true;
+    entry.stated = listed || record(answer.body)?.["discoverable"] === true;
     const now = change.pack;
     const adults = forAdults(now);
     entry.pack = now;
