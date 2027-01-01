@@ -250,11 +250,18 @@ describe("RemoteFetchService hardening", () => {
   });
 
   it("refuses a document naming more authors than it can screen, rather than checking only some", async () => {
-    const many = Array.from({ length: 100 }, (_, i) => `${base}/users/u${i}`);
+    const many = Array.from({ length: 200 }, (_, i) => `${base}/users/u${i}`);
     routes.set("/crowd", json({ id: `${base}/crowd`, type: "Note", attributedTo: [...many, `${base}/users/one-more`] }));
     expect(await service().svc.fetch({ url: `${base}/crowd` })).toEqual({ ok: false, status: 502, reason: "too-many-authors" });
-    routes.set("/hundred", json({ id: `${base}/hundred`, type: "Note", attributedTo: many }));
-    expect((await service().svc.fetch({ url: `${base}/hundred` })).ok).toBe(true);
+    routes.set("/at-the-limit", json({ id: `${base}/at-the-limit`, type: "Note", attributedTo: many }));
+    expect((await service().svc.fetch({ url: `${base}/at-the-limit` })).ok).toBe(true);
+  });
+
+  it("reads a full starter pack of 150 people, without those who are blocked", async () => {
+    const people = Array.from({ length: 150 }, (_, i) => `${base}/users/p${i}`);
+    routes.set("/pack", json({ id: `${base}/pack`, type: "Collection", attributedTo: `${base}/users/maker`, items: people }));
+    const subjectPolicy = async ({ actorUri }: { actorUri: string }) => (actorUri === people[149] ? "reject" as const : "accept" as const);
+    expect(await service({ subjectPolicy }).svc.fetch({ url: `${base}/pack` })).toMatchObject({ ok: true, body: { items: people.slice(0, 149) } });
   });
 
   it("with screenAuthors off, reads a blocked account's post (its caller screens it), but still never contacts a blocked domain", async () => {
