@@ -386,7 +386,7 @@ describe("FederationBlockService", () => {
       redis: redis as unknown as BlockRedis,
       config: config({ reportWindowMs: 30 * 60_000, sources: [{ id: "dni", name: "DNI", url: "https://lists.example/dni.csv", severity: "suspend" },
         // A list that only reports, and comes with the server, doesn't count as one.
-        { id: "watched", name: "Watched", domains: ["watched.social"], severity: "suspend", mode: "report" }] }),
+        { id: "watched", name: "Watched", url: "", domains: ["watched.social"], severity: "suspend", mode: "report" }] }),
       ownHosts: [],
       fetchImpl: (async () => (typeof body === "number" ? new Response("", { status: body }) : new Response(body))) as typeof fetch,
       now: () => now,
