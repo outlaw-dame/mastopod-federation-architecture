@@ -584,8 +584,9 @@ export class FederationBlockService {
     await this.redis.del(KEYS.held);
     for (const [domain, entry] of held) await this.redis.hset(KEYS.held, domain, JSON.stringify(entry));
     // The first snapshot with list data opens the report window; later ones keep the date. A start where
-    // every download failed opens nothing, so the window still runs once the lists do arrive.
-    if (states.some((state) => state.rows.length > 0)) {
+    // every download failed opens nothing, so the window still runs once the lists do arrive. Nor does a list
+    // that only reports.
+    if (states.some((state) => state.rows.length > 0 && !onlyReports.has(state.id))) {
       await this.redis.set(
         FEDERATION_BLOCKS_ENFORCE_AFTER_KEY,
         new Date(this.now() + this.config.reportWindowMs).toISOString(),

@@ -14,7 +14,7 @@
 import type { MRFAdminStore } from "../admin/mrf/store.js";
 import { evaluateActivityPubSubjectPolicy } from "../mrf/ActivityPubSubjectPolicy.js";
 import type { SpamDecision, SpamEvaluator } from "../mrf/SpamEvaluator.js";
-import { activityTypes } from "../utils/activityTypes.js";
+import { activityTypes, shortNames } from "../utils/activityTypes.js";
 import { audienceIncludesPublic } from "../utils/searchConsent.js";
 
 type Json = Record<string, unknown>;
@@ -64,7 +64,7 @@ const MAX_OBJECTS = 20;
 /** Who a post is from: its own address and its authors. For an activity that is passed on, also its sender and its post. */
 function sourcesOf(object: unknown, level = 0): Array<{ uri: string; host: string }> {
   const found = new Map<string, string>();
-  const body = object && typeof object === "object" && !Array.isArray(object) ? object as Json : {};
+  const body = object && typeof object === "object" && !Array.isArray(object) ? shortNames(object as Json) : {};
   for (const from of [object, ...[body["attributedTo"], body["actor"]].flatMap((stated) => Array.isArray(stated) ? stated.slice(0, MAX_OBJECTS) : [stated])]) {
     const uri = idOf(from);
     const host = uri && hostOf(uri);
@@ -81,7 +81,8 @@ export async function screenInboundActivity(
   deps: InboundScreenDeps,
   input: { activity: Json; actorUri: string; requestId: string },
 ): Promise<InboundRefusal | null> {
-  const { activity, actorUri, requestId } = input;
+  const { actorUri, requestId } = input;
+  const activity = shortNames(input.activity);
   const types = activityTypes(activity);
   const brings = types.some((type) => BRINGS_A_POST.has(type));
   const activityId = typeof activity["id"] === "string" ? activity["id"] : requestId;

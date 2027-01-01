@@ -269,5 +269,9 @@ describe("evaluateKeywordFilter — disguised words", () => {
   it("reads a case-sensitive rule exactly as written", async () => {
     const mrf = await makeStore({ rules: [rule({ pattern: "casino", caseSensitive: true })] });
     expect(await evaluateKeywordFilter(mrf, { ...BASE_INPUT, text: "cas\u200bino" })).toBeNull();
+    // A hashtag too, whatever else is hidden in the post.
+    const tags = await makeStore({ rules: [rule({ pattern: "#tag", caseSensitive: true })] });
+    expect(await evaluateKeywordFilter(tags, { ...BASE_INPUT, text: "#TAG hello\u200b" })).toBeNull();
+    expect(await evaluateKeywordFilter(tags, { ...BASE_INPUT, text: "#tag hello\u200b" })).not.toBeNull();
   });
 });

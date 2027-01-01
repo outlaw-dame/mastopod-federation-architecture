@@ -111,6 +111,7 @@ describe("a blocked server, a limited server and a listed word at every way in",
       boost(`https://${BLOCKED}./notes/1`),
       boost({ ...create(BLOCKED), id: "https://friend.example/activities/3" }),
       { ...create("friend.example"), object: note(BLOCKED) },
+      { "@type": ["https://www.w3.org/ns/activitystreams#Announce"], "https://www.w3.org/ns/activitystreams#object": [{ "@id": `https://${BLOCKED}/notes/1` }] },
     ]) expect(await arrives(activity, FRIEND), JSON.stringify(activity)).toBe("server-block");
     expect(await arrives(create(`${BLOCKED}.`), `https://${BLOCKED}./users/a`)).toBe("server-block");
     expect(await arrives(boost(Array.from({ length: 21 }, (_, n) => `https://friend.example/notes/${n}`)), FRIEND)).toBe("malformed");

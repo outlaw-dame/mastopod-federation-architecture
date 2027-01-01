@@ -127,6 +127,19 @@ describe("content terms", () => {
       expect(activityPubTermFields(activity).texts.join("").trim()).toBe("pegging");
     }
     expect(activityPubTermFields({ type: "Announce", object: { type: "Undo", object: post } }).texts).toEqual([]);
+    // As prefixed and expanded JSON-LD.
+    const AS = "https://www.w3.org/ns/activitystreams#";
+    for (const written of [
+      { type: "as:Note", "as:content": "<p>pegging</p>", "as:tag": { type: "as:Hashtag", "as:name": "#Gooner" } },
+      { "@type": [`${AS}Create`], [`${AS}object`]: [{
+        "@type": [`${AS}Note`], [`${AS}content`]: [{ "@value": "<p>pegging</p>" }, { "@value": "<p>two</p>", "@language": "en" }],
+        [`${AS}tag`]: [{ "@type": [`${AS}Hashtag`], [`${AS}name`]: [{ "@value": "#Gooner" }] }],
+      }] },
+    ]) {
+      const fields = activityPubTermFields(written);
+      expect(fields.texts.join(" ")).toContain("pegging");
+      expect(fields.hashtags).toEqual(["#Gooner"]);
+    }
     expect(fields.texts.join(" ")).toContain("pegging");
     expect(fields.texts.join(" ")).toContain("creampie");
     expect(fields.hashtags).toEqual(["#Gooner"]);

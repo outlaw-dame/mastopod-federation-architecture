@@ -71,10 +71,14 @@ const undisguised = (text: string, post: string = text) =>
   unmask(text, (character) => character.normalize("NFKC").toLowerCase(), post).map((version) => version.text);
 
 /** `others`: the text with its disguises undone; a case-sensitive rule asks for exact letters, so it reads only the text itself. */
-function literalMatch(rule: KeywordRule, text: string, tags: string[], others: readonly string[]): MatchResult | null {
+function literalMatch(
+  rule: KeywordRule, text: string, tags: readonly string[], others: readonly string[], otherTags: readonly string[],
+): MatchResult | null {
   if (rule.pattern.startsWith("#")) {
     const pattern = rule.pattern.slice(1).normalize("NFKC");
-    const found = tags.some(tag => rule.caseSensitive ? tag === pattern : tag.toLowerCase() === pattern.toLowerCase());
+    const found = rule.caseSensitive
+      ? tags.includes(pattern)
+      : [...tags, ...otherTags].some(tag => tag.toLowerCase() === pattern.toLowerCase());
     return found ? { pattern: rule.pattern, field: "hashtag" } : null;
   }
   try {
@@ -97,7 +101,8 @@ export async function evaluateKeywordFilter(
   if (!mrfStore) return null;
   const text = (input.text ?? "").slice(0, MAX_TEXT).normalize("NFC");
   const others = undisguised(text);
-  const tags = [...new Set([...tagsFor(text, input.hashtags), ...others.flatMap((other) => tagsFor(other)),
+  const tags = tagsFor(text, input.hashtags);
+  const otherTags = [...new Set([...others.flatMap((other) => tagsFor(other)),
     ...tagsFor("", (input.hashtags ?? []).flatMap((tag) => undisguised(tag, [text, ...(input.hashtags ?? [])].join("\n"))))])];
   if (!text && !tags.length) return null;
 
@@ -116,7 +121,7 @@ export async function evaluateKeywordFilter(
   const rules = config.rules.filter(rule => !rule.protocol || rule.protocol === (input.protocol ?? "ap"));
   let match: MatchResult | null = null;
   for (const rule of rules) {
-    match = literalMatch(rule, text, tags, others);
+    match = literalMatch(rule, text, tags, others, otherTags);
     if (match) break;
   }
   if (!match) return null;
