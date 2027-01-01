@@ -83,7 +83,7 @@ import {
 import { logger } from "./utils/logger.js";
 import type { ApReader } from "./discovery/AccountConsent.js";
 import type { ProfileScreen } from "./discovery/AccountProfiles.js";
-import { createDiscovery, discoveryAppView, outsideList } from "./discovery/createDiscovery.js";
+import { createDiscovery, discoveryAppView, getJson, outsideList } from "./discovery/createDiscovery.js";
 import { PackIndex } from "./discovery/PackIndex.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
 import { registerConversationRefreshRoute, registerCountsRefreshRoute } from "./federation/conversation-backfill/routes.js";
@@ -114,6 +114,7 @@ import {
 } from "./at-adapter/starterpacks/ReferenceListOptOut.js";
 import { UnaddressedPacks } from "./discovery/UnaddressedPacks.js";
 import { PackLinks } from "./discovery/PackLinks.js";
+import { collectionServers, ServerCollections } from "./discovery/ServerCollections.js";
 import { ModerationListAtSync } from "./at-adapter/moderationlists/ModerationListAtSync.js";
 import { registerModerationListAtSyncRoute } from "./at-adapter/moderationlists/routes.js";
 import { StarterPackAvatarResolver } from "./at-adapter/starterpacks/StarterPackAvatarResolver.js";
@@ -971,6 +972,7 @@ let moderationListAtSync: ModerationListAtSync | null = null;
 let remotePackCache: RemoteStarterPackReaderCache | null = null;
 let unaddressedPacks: UnaddressedPacks | null = null;
 let packLinks: PackLinks | null = null;
+let serverCollections: ServerCollections | null = null;
 let referenceListOptOut: ReferenceListOptOut | null = null;
 /** The DID a handle belongs to; set once the ATProto side is up. */
 let packHandleResolver: ((handle: string) => Promise<string | null>) | null = null;
@@ -3082,6 +3084,18 @@ async function main() {
             logger: { warn: (message, meta) => logger.warn(meta || {}, message), info: (message, meta) => logger.info(meta || {}, message) },
           });
           packLinks.start();
+          // Mastodon collections, asked for on the servers that hold them (DISCOVERY_COLLECTION_SERVERS; none by default).
+          const [links, index] = [packLinks, packIndex];
+          serverCollections = new ServerCollections({
+            servers: collectionServers(process.env),
+            getJson: (url) => getJson(url, userAgent),
+            cache: remoteFetchCacheRedis as any,
+            isDomainBlocked: (host) => profileScreen.isDomainBlocked(host),
+            offer: (page) => links.offer(page),
+            remove: (uri, maker) => index.remove(uri, maker),
+            logger: { warn: (message, meta) => logger.warn(meta || {}, message), info: (message, meta) => logger.info(meta || {}, message) },
+          });
+          serverCollections.start();
         }
       } catch (error) {
         logger.error("Discovery suggestions are off: setup failed", { error: error instanceof Error ? error.message : String(error) });
@@ -6350,6 +6364,8 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
       logger.info("Identity warmup service stopped");
     }
 
+    serverCollections?.stop();
+    serverCollections = null;
     packLinks?.stop();
     packLinks = null;
 

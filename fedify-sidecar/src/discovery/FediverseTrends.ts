@@ -69,12 +69,12 @@ export function trendServers(env: NodeJS.ProcessEnv): string[] {
 }
 
 /** The hosts a setting names, comma separated; none for "off". */
-export function hostsNamed(setting: string, value: string | undefined): string[] {
+export function hostsNamed(setting: string, value: string | undefined, most = MAX_SERVERS): string[] {
   const raw = (value ?? "").trim().toLowerCase();
   if (/^(off|false|0|no|none)$/u.test(raw)) return [];
   const hosts = raw.split(",").map((host) => host.trim()).filter(Boolean);
   for (const host of hosts) if (!HOST.test(host)) throw new Error(`${setting} must be host names, comma separated`);
-  return [...new Set(hosts)].slice(0, MAX_SERVERS);
+  return [...new Set(hosts)].slice(0, most);
 }
 
 const count = (value: unknown): number => {

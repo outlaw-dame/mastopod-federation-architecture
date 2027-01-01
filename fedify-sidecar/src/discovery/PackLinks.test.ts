@@ -60,9 +60,9 @@ describe("packs found by the links people share", () => {
     await links.settled();
     info.mockClear();
     links.report();
-    expect(info).toHaveBeenCalledWith("discovery: links to packs", { at: 1, ap: 4, links: 4, read: 4, kept: 1, refused: { http_403: 1, http_429: 1, "domain-blocked": 1 } });
+    expect(info).toHaveBeenCalledWith("discovery: links to packs", { at: 1, ap: 4, links: 4, listed: 0, read: 4, kept: 1, refused: { http_403: 1, http_429: 1, "domain-blocked": 1 } });
     links.report();
-    expect(info).toHaveBeenLastCalledWith("discovery: links to packs", { at: 0, ap: 0, links: 0, read: 0, kept: 0, refused: {} });
+    expect(info).toHaveBeenLastCalledWith("discovery: links to packs", { at: 0, ap: 0, links: 0, listed: 0, read: 0, kept: 0, refused: {} });
   });
 
   it("knows a pack by the shape of its address", () => {
