@@ -20,11 +20,12 @@ jobs:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
       - env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_AI_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
-          NEW_ACCOUNT: ${{ secrets.CLOUDFLARE_AI_ACCOUNT_ID != '' }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_AI_WORKERS }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           [ -n "$CLOUDFLARE_API_TOKEN" ] && echo "key is there" || { echo "no key"; exit 1; }
           [ -n "$CLOUDFLARE_ACCOUNT_ID" ] && echo "account is there" || { echo "no account"; exit 1; }
-          echo "account under the new name: $NEW_ACCOUNT"
           python3 fedify-sidecar/scripts/taste-trial/key.py
+          docker run --rm -v "$PWD/fedify-sidecar/scripts/taste-trial:/s:ro" -e CLOUDFLARE_API_TOKEN -e CLOUDFLARE_ACCOUNT_ID \
+            -e TASTE_CLOUD=1 -e TASTE_CPU=1 -e TASTE_QUICK=1 -e TASTE_UNITS=600 -e TASTE_STUDENTS=cloud-gemma26 \
+            -e PYTHONUNBUFFERED=1 -e PYTHONWARNINGS=ignore --entrypoint python3 ghcr.io/ggml-org/llama.cpp:full /s/models.py
