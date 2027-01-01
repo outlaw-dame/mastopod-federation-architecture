@@ -248,6 +248,13 @@ base = READ["numbers, with context"]; emotional = {**base, "tone": READ["numbers
 WAYS = {"closest marked, post alone": lambda m, l, t: closest(m, l, t, X), "closest marked": closest, "personal model": personal, "parts": parts(base), "closest + parts": add(closest, parts(base)), "closest + parts with emotion": add(closest, parts(emotional))}
 for s in STUDENTS: WAYS[f"closest + parts by {s}"] = add(closest, parts(READ[f"{s}, with context"]))
 WAYS["personal + parts"] = add(personal, parts(base))
+def learned(r):
+    """One small model per person on the numbers and the named parts together."""
+    f = np.hstack([XC, *(r[q] for q in QUESTIONS)]); return lambda m, l, t: LogisticRegression(C=10, max_iter=500, class_weight="balanced").fit(f[np.r_[m, l]], np.r_[np.ones(len(m)), np.zeros(len(l))]).decision_function(f[t])
+WAYS["personal model on all"] = learned(base)
+for s in STUDENTS:
+    own = READ[f"{s}, with context"]; mixed = {q: np.where(base[q].max(1, keepdims=True) < .6, own[q], base[q]) for q in QUESTIONS}
+    WAYS[f"personal model on all, {s} where unsure"] = learned(mixed); WAYS[f"personal model on all by {s}"] = learned(own)
 server("rerank", "--reranking", "-np", "8", "-c", "16384", "-b", "2048", "-ub", "2048"); known = {}
 def compare(a, b):
     if (a, b) not in known:
