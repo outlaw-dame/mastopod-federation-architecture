@@ -112,6 +112,19 @@ describe("packs on Fedidevs", () => {
     });
   });
 
+  it("checks a bridged Bluesky account as the pack names it, before showing it under its own id", async () => {
+    const did = `did:plc:${"a".repeat(24)}`;
+    const bridged = `https://bsky.brid.gy/ap/${did}`;
+    const { fetch, cache } = setup({}, pack([bridged]));
+    const sets = { sadd: async () => 1, srem: async () => 1, smembers: async () => [], expire: async () => 1 };
+    for (const [verdict, shown] of [["ok", [{ id: did }]], ["no", []]] as const) {
+      const listedMember = vi.fn(async () => verdict);
+      const read = await new RemoteStarterPackReader({ cache: { ...cache, ...sets, get: async () => null }, apFetch: fetch, listedMember } as never).read(PACK);
+      expect(listedMember).toHaveBeenCalledWith(bridged);
+      expect(read).toMatchObject({ state: "found", pack: { members: shown } });
+    }
+  });
+
   it("is found in search with its shown members, until its maker takes it off the list", async () => {
     for (const [published_at, found] of [["2026-12-30T00:00:00Z", 1], [null, 0]] as const) {
       const change = packChangeFromDocument(pack([member("a")]), MAKER, NOW);

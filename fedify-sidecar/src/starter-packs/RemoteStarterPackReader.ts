@@ -508,7 +508,7 @@ export class RemoteStarterPackReader {
     if (totalItems > items.length) complete = false;
 
     // Without an authorization: an ATProto account, which has no way to give one (as in any Bluesky starter pack).
-    const candidates: Array<{ member: string; authorization: string | null; featuredAt?: string }> = [];
+    const candidates: Array<{ member: string; named: string; authorization: string | null; featuredAt?: string }> = [];
     const seen = new Set<string>();
     // Items given by address only are read from the collection's own server.
     const readItems = await mapLimit(items, AUTH_CONCURRENCY, async (raw): Promise<Record<string, unknown> | null> => {
@@ -532,18 +532,19 @@ export class RemoteStarterPackReader {
       const bridged = named ? didOfBridgedActor(named) : null;
       const member = bridged ?? named;
       const authorization = idOf(item['featureAuthorization']);
-      if (!member || seen.has(member)) continue;
+      if (!named || !member || seen.has(member)) continue;
       const onAtproto = MEMBER_DID.test(member);
       // Consent is given by the member's own server, never by the collection's.
       if (!onAtproto && !listed && (!authorization || !isHttpsUrl(member) || !sameOrigin(member, authorization))) continue;
       seen.add(member);
       const featuredAt = isoOrNull(item['published']);
-      candidates.push({ member, authorization: onAtproto ? null : authorization, ...(featuredAt ? { featuredAt } : {}) });
+      candidates.push({ member, named, authorization: onAtproto ? null : authorization, ...(featuredAt ? { featuredAt } : {}) });
     }
 
     const until = Date.now() + LISTED_MS;
     const verdicts = await mapLimit(candidates, AUTH_CONCURRENCY, async (candidate) =>
-      listed && !MEMBER_DID.test(candidate.member) ? (Date.now() < until ? this.deps.listedMember!(candidate.member) : 'unknown')
+      // As the pack names them: a bridged account is checked at the bridge, like when the pack was found.
+      listed ? (Date.now() < until ? this.deps.listedMember!(candidate.named) : 'unknown')
         : candidate.authorization ? this.authorized(id, candidate.member, candidate.authorization) : 'ok');
     const members: RemotePackMember[] = [];
     // People whose own server doesn't confirm them aren't in the pack, whatever its server counts.

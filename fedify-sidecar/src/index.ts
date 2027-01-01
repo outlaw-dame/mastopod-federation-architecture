@@ -3099,12 +3099,14 @@ async function main() {
             logger: { warn: (message, meta) => logger.warn(meta || {}, message), info: (message, meta) => logger.info(meta || {}, message) },
           });
           serverCollections.start();
-          // The newest packs on fedidevs.com (DISCOVERY_FEDIDEVS=true; off by default).
-          if (/^(true|on|1|yes)$/i.test(process.env["DISCOVERY_FEDIDEVS"] ?? "")) {
-            const ap = createSidecarRemoteFetchService({ rateLimitPrefix: "fedidevs", perDomainPerMinute: 60, maxBytes: 512 * 1024, timeoutMs: 5000 });
-            listedMembers = new ListedMembers({ ap, cache: remoteFetchCacheRedis as any });
+        }
+        // The newest packs on fedidevs.com (DISCOVERY_FEDIDEVS=true; off by default).
+        if (/^(true|on|1|yes)$/i.test(process.env["DISCOVERY_FEDIDEVS"] ?? "")) {
+          const ap = createSidecarRemoteFetchService({ rateLimitPrefix: "fedidevs", perDomainPerMinute: 60, maxBytes: 512 * 1024, timeoutMs: 5000 });
+          listedMembers = new ListedMembers({ ap, cache: remoteFetchCacheRedis as any });
+          if (packIndex) {
             fedidevsPacks = new FedidevsPacks({
-              ap, members: listedMembers, index, userAgent, cache: remoteFetchCacheRedis as any,
+              ap, members: listedMembers, index: packIndex, userAgent, cache: remoteFetchCacheRedis as any,
               isDomainBlocked: (host) => profileScreen.isDomainBlocked(host),
               logger: { warn: (message, meta) => logger.warn(meta || {}, message), info: (message, meta) => logger.info(meta || {}, message) },
             });
