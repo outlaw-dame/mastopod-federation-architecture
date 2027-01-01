@@ -46,13 +46,25 @@ async function assertDoc(){
   const hit=await docs();
   assert.equal(hit.length,positive?1:0);
   if(positive){
+    assert.equal(hit[0]!._id,object.id);
     assert.equal(hit[0]!._source.ap.objectUri,object.id);
     assert.equal(hit[0]!._source.author.apUri,intent.actorUri);
     assert.equal(hit[0]!._source.text,object.content);
     assert.ok(!JSON.stringify(hit[0]!._source).includes("managedSourceBinding"));
   }
-  assert.equal(await redis.get("search:doc:ap:"+object.id),null);
-  assert.equal(await redis.get("search:doc:canonical:"+object.id),positive?hit[0]!._id:null);
+  // Local canonical identity is the bare URI, distinct from the remote
+  // fallback ap:<URI>. Both local alias keys must resolve to the same document.
+  const apKey="search:doc:ap:"+object.id,canonicalKey="search:doc:canonical:"+object.id;
+  assert.equal(await redis.get(apKey),positive?object.id:null);
+  assert.equal(await redis.get(canonicalKey),positive?object.id:null);
+  // This runner's isolated Valkey only receives the two controlled cases.
+  const actualKeys=new Set<string>();let cursor="0";
+  do {
+    const page=await redis.sendCommand(["SCAN",cursor,"MATCH","search:doc:*","COUNT","100"]) as [string,string[]];
+    cursor=String(page[0]);for(const key of page[1])actualKeys.add(key);
+    assert.ok(actualKeys.size<=2,"unexpected search aliases");
+  }while(cursor!=="0");
+  assert.deepEqual([...actualKeys].sort(),positive?[apKey,canonicalKey].sort():[]);
 }
 if(process.argv[2]==="consume"){
   const service=createSearchIndexerService({brokers:[broker],groupId:group,clientId:group,firehoseTopic:topic,tombstoneTopic:tomb,dlqTopic:dlq,
@@ -145,7 +157,7 @@ try{
   await assertDoc();
   live.child.send("stop");assert.equal((await live.exit).code,0);live=undefined;
   assert.equal((await admin.fetchTopicOffsets(dlq))[0]!.high,"0");
-  console.log(JSON.stringify({positive,realPhysical:2,committed:high,docs:positive?1:0,postEffectCrash:positive,completionMarker:true,redundantApAlias:0}));
+  console.log(JSON.stringify({positive,realPhysical:2,committed:high,docs:positive?1:0,postEffectCrash:positive,completionMarker:true,canonicalAliasCount:positive?2:0,unexpectedAliases:0}));
 }finally{
   if(live){live.child.kill("SIGKILL");await live.exit;}
   await reader.disconnect().catch(()=>{});await producer.disconnect().catch(()=>{});
