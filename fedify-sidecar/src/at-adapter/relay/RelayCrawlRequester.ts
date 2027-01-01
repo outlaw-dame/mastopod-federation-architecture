@@ -5,7 +5,7 @@
  *   POST https://<relay>/xrpc/com.atproto.sync.requestCrawl   {"hostname": AT_PDS_HOSTNAME}
  *
  * after repository writes, as Bluesky's reference PDS and Blacksky's rsky-pds do (each sequenced frame calls
- * `notifyOfUpdate()`, at most one round per 20 minutes), plus once at startup, after the XRPC routes are listening and
+ * `notifyOfUpdate()`, at most one round per 20 minutes; a write inside those 20 minutes gets its round when they end), plus once at startup, after the XRPC routes are listening and
  * the Pod sequencer has answered (a relay that connects earlier would find a stream with nothing behind it), and every
  * 12 hours as a backstop: a relay that turned a request away (Bluesky's caps new hosts per day) hears again even when
  * no one writes.
@@ -153,6 +153,8 @@ export interface RelayCrawlRequesterOptions {
   now?: () => number;
   setIntervalImpl?: (fn: () => void, ms: number) => { unref?: () => void };
   clearIntervalImpl?: (handle: unknown) => void;
+  setTimeoutImpl?: (fn: () => void, ms: number) => { unref?: () => void };
+  clearTimeoutImpl?: (handle: unknown) => void;
 }
 
 export class RelayCrawlRequester {
@@ -163,7 +165,11 @@ export class RelayCrawlRequester {
   private readonly now: () => number;
   private readonly setIntervalImpl: (fn: () => void, ms: number) => { unref?: () => void };
   private readonly clearIntervalImpl: (handle: unknown) => void;
+  private readonly setTimeoutImpl: (fn: () => void, ms: number) => { unref?: () => void };
+  private readonly clearTimeoutImpl: (handle: unknown) => void;
   private timer: unknown = null;
+  /** The round owed to a write that came too soon after the last one. */
+  private lateRound: unknown = null;
   private lastRoundAt: number | null = null;
   private round: Promise<RelayCrawlOutcome[]> | null = null;
   private stopped = false;
@@ -177,6 +183,8 @@ export class RelayCrawlRequester {
     this.now = options.now ?? Date.now;
     this.setIntervalImpl = options.setIntervalImpl ?? ((fn, ms) => setInterval(fn, ms));
     this.clearIntervalImpl = options.clearIntervalImpl ?? ((handle) => clearInterval(handle as NodeJS.Timeout));
+    this.setTimeoutImpl = options.setTimeoutImpl ?? ((fn, ms) => setTimeout(fn, ms));
+    this.clearTimeoutImpl = options.clearTimeoutImpl ?? ((handle) => clearTimeout(handle as NodeJS.Timeout));
   }
 
   /**
@@ -200,20 +208,32 @@ export class RelayCrawlRequester {
   }
 
   /**
-   * A repository write was sequenced: request a crawl unless a round ran within the minimum interval (then the
-   * update is covered by the relays already following the stream, or by the next write or the backstop). Cheap and
-   * synchronous for the caller: called for every frame. Nothing before the sequencer has answered.
+   * A repository write was sequenced: request a crawl, or, when a round ran within the minimum interval, plan one for
+   * when it ends. A relay gives up on a host that stays away through a restart or two and then follows nothing until
+   * it is asked again, so a write that is only skipped stays unseen until someone writes again or the backstop, hours
+   * later. Cheap and synchronous for the caller: called for every frame. Nothing before the sequencer has answered.
    */
   public notifyOfUpdate(): void {
-    if (!this.ready || this.stopped || this.round) return;
-    if (this.lastRoundAt !== null && this.now() - this.lastRoundAt < this.minRoundIntervalMs) return;
-    void this.requestCrawlRound();
+    if (!this.ready || this.stopped || this.lateRound !== null) return;
+    const wait = this.lastRoundAt === null ? 0 : this.lastRoundAt + this.minRoundIntervalMs - this.now();
+    if (wait <= 0) {
+      void this.requestCrawlRound();
+      return;
+    }
+    const handle = this.setTimeoutImpl(() => {
+      this.lateRound = null;
+      void this.requestCrawlRound();
+    }, wait);
+    handle.unref?.();
+    this.lateRound = handle;
   }
 
   public stop(): void {
     this.stopped = true;
     if (this.timer !== null) this.clearIntervalImpl(this.timer);
     this.timer = null;
+    if (this.lateRound !== null) this.clearTimeoutImpl(this.lateRound);
+    this.lateRound = null;
   }
 
   /** One request per relay. Skipped while a round runs or within the minimum interval of the last one. */
