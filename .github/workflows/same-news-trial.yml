@@ -1,10 +1,9 @@
-name: Entity linking trial
+name: Same event trial (Cloudflare)
 
-# A one-off run on its own branch: the rule for stories across languages, and links without a name model, on public headlines of earlier days.
-# It asks Wikidata a few bulk questions, one at a time, and keeps nothing.
+# A one-off run on its own branch, not for merging. Sends pairs of public headlines to Cloudflare and nothing else; keeps nothing.
 on:
   push:
-    branches: [claude/entity-linking-trial]
+    branches: [claude/same-event-cloudflare]
 
 permissions:
   contents: read
@@ -12,18 +11,21 @@ permissions:
 jobs:
   trial:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with: { persist-credentials: false }
       - uses: actions/setup-node@v4
         with: { node-version: '22' }
       - run: npm ci --silent && node prefetch.mjs "$RUNNER_TEMP/models"
         working-directory: fedify-sidecar/topic-model
       - run: pip install -q numpy
-      - run: python fedify-sidecar/scripts/same-news-trial/earlier.py "$RUNNER_TEMP/news.json"
-      - run: python -u fedify-sidecar/scripts/same-news-trial/phrases.py "$RUNNER_TEMP"
+      - run: python -u fedify-sidecar/scripts/same-news-trial/collect.py "$RUNNER_TEMP/news.json"
       - run: |
           cp ../scripts/same-news-trial/embed.mjs .
           seq 0 3 | xargs -P 4 -I{} node embed.mjs "$RUNNER_TEMP/models" "$RUNNER_TEMP/news.json" "$RUNNER_TEMP/v{}.json" {} 4 | grep CPU
         working-directory: fedify-sidecar/topic-model
-      - run: python -u fedify-sidecar/scripts/same-news-trial/across.py "$RUNNER_TEMP"
+      - env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_AI_WORKERS }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python -u fedify-sidecar/scripts/same-news-trial/ask.py "$RUNNER_TEMP"
