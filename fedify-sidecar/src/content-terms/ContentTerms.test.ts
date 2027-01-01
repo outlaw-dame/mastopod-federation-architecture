@@ -162,6 +162,15 @@ describe("content terms", () => {
       expect(activityPubTermFields({ "@id": "https://a.example/poll", type: "Question", [field]: [{ type: "Note", name: "lolicon" }] }).texts).toContain("lolicon");
       expect(activityPubTermFields({ "@type": "as:Question", [`as:${field}`]: [{ "as:name": "one" }, { "as:name": "lolicon" }] }).texts).toContain("lolicon");
     }
+    // Each part reads the same alone and in a list, as JSON-LD and RDF have it.
+    for (const wrap of [(value: unknown) => value, (value: unknown) => [value]]) {
+      for (const part of [
+        { source: wrap({ content: wrap("lolicon"), mediaType: wrap("text/plain") }) }, { oneOf: wrap({ name: wrap("lolicon") }) },
+        { attachment: wrap({ type: "Image", name: wrap("lolicon") }) }, { content: wrap("lolicon"), mediaType: wrap("text/html") },
+        { contentMap: wrap({ en: "lolicon" }) }, { summary: wrap("lolicon") },
+      ]) expect(activityPubTermFields({ type: wrap("Note"), ...part }).texts.join(" ")).toContain("lolicon");
+      expect(activityPubTermFields({ type: "Note", tag: wrap({ type: wrap("Hashtag"), name: wrap("#lolicon") }) }).hashtags).toEqual(["#lolicon"]);
+    }
     // A profile update isn't a post.
     expect(activityPubTermFields({ type: "Update", object: { type: "Person", name: "Shota" } }).texts).toEqual([]);
   });

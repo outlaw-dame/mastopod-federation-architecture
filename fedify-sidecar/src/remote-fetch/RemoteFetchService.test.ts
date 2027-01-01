@@ -395,6 +395,8 @@ describe("RemoteFetchService hardening", () => {
     expect(await read("/ttl/w2", '<#it> a as:Note ; as:content "hi", "forbiddenword"@en .')).toBe(false);
     expect(await read("/ttl/w3", '<#it> a as:Note ; as:content "hi" ; as:tag [ a as:Hashtag ; as:name "#ForbiddenWord" ] .')).toBe(false);
     expect(await read("/ttl/w4", '<#it> a as:Note ; as:content "hi" ; as:attachment [ a as:Image ; as:name "forbiddenword" ] .')).toBe(false);
+    expect(await read("/ttl/w7", '<#it> a as:Note ; as:content "hi" ; as:source [ as:content "forbiddenword" ; as:mediaType "text/plain" ] .')).toBe(false);
+    expect(await read("/ttl/w8", '<#it> a as:Question ; as:content "hi" ; as:oneOf [ a as:Note ; as:name "forbiddenword" ] .')).toBe(false);
     expect(await read("/ttl/w5", '<#me> a as:Note ; as:content "hi" . <#p> a as:Person ; as:summary "forbiddenword" .')).toBe(true);
     expect(await read("/ttl/w6", '<#it> a as:Note ; as:content "see" ; as:url <https://example.com/forbiddenword> .')).toBe(true);
   });

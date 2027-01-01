@@ -257,12 +257,15 @@ export class ContentTermFilter {
 // Text the filter reads from a post
 // ---------------------------------------------------------------------------
 
+/** A value's texts: one, a list of them, or one for each language. */
 function strings(value: unknown): string[] {
-  if (typeof value === "string") return [value];
-  if (value && typeof value === "object") {
-    return Object.values(value as Record<string, unknown>).filter((item): item is string => typeof item === "string");
-  }
-  return [];
+  return [value].flat().flatMap((item) => (item && typeof item === "object" ? Object.values(item).flat() : [item]))
+    .filter((item): item is string => typeof item === "string");
+}
+
+/** The objects in a value. JSON-LD and RDF write one alone or in a list, and mean the same. */
+function records(value: unknown, most = 64): Record<string, unknown>[] {
+  return [value].flat().slice(0, most).filter((item): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item));
 }
 
 /** Alt and title attributes in HTML (inline images, abbreviations), which readers also see. */
@@ -309,7 +312,7 @@ function fieldsOfPost(object: Record<string, unknown>): { texts: string[]; hasht
   const texts: string[] = [];
   // Content that isn't HTML (text/plain, text/markdown) is shown as written, so it is read as written.
   const isHtml = (mediaType: unknown) => {
-    const type = typeof mediaType === "string" ? mediaType.toLowerCase() : "text/html";
+    const type = strings(mediaType)[0]?.toLowerCase() ?? "text/html";
     return type.startsWith("text/html") || type.includes("xhtml");
   };
   const read = (value: string, html: boolean) => {
@@ -321,34 +324,21 @@ function fieldsOfPost(object: Record<string, unknown>): { texts: string[]; hasht
     for (const value of strings(object[field])) read(value, html);
   }
   // The author's source (Markdown or plain text), which some readers show when there is no content.
-  const source = object["source"];
-  if (source && typeof source === "object" && !Array.isArray(source)) {
-    const record = source as Record<string, unknown>;
-    if (typeof record["content"] === "string") read(record["content"], isHtml(record["mediaType"] ?? "text/plain"));
+  for (const source of records(object["source"])) {
+    for (const value of strings(source["content"])) read(value, isHtml(source["mediaType"] ?? "text/plain"));
   }
   // Poll options are read as part of the post.
   for (const field of ["oneOf", "anyOf"]) {
-    // A single option may come without its list.
-    const options = [object[field]].flat() as unknown[];
-    for (const option of options.slice(0, 64)) {
-      if (!option || typeof option !== "object" || Array.isArray(option)) continue;
-      for (const key of ["name", "nameMap"]) texts.push(...strings((option as Record<string, unknown>)[key]).map(htmlToText));
+    for (const option of records(object[field])) {
+      for (const key of ["name", "nameMap"]) texts.push(...strings(option[key]).map(htmlToText));
     }
   }
-  const attachments = Array.isArray(object["attachment"]) ? object["attachment"] : [object["attachment"]];
-  for (const attachment of attachments.slice(0, 32)) {
-    if (!attachment || typeof attachment !== "object" || Array.isArray(attachment)) continue;
-    const record = attachment as Record<string, unknown>;
-    for (const field of ["name", "summary", "nameMap"]) texts.push(...strings(record[field]));
+  for (const attachment of records(object["attachment"], 32)) {
+    for (const field of ["name", "summary", "nameMap"]) texts.push(...strings(attachment[field]));
   }
   const hashtags: string[] = [];
-  const tags = Array.isArray(object["tag"]) ? object["tag"] : [object["tag"]];
-  for (const tag of tags.slice(0, MAX_TAGS)) {
-    if (!tag || typeof tag !== "object" || Array.isArray(tag)) continue;
-    const record = tag as Record<string, unknown>;
-    if (activityTypes(record).includes("Hashtag") && typeof record["name"] === "string") {
-      hashtags.push(record["name"]);
-    }
+  for (const tag of records(object["tag"], MAX_TAGS)) {
+    if (activityTypes(tag).includes("Hashtag")) hashtags.push(...strings(tag["name"]));
   }
   return { texts, hashtags };
 }
