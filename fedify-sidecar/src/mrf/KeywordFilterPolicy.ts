@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { MRFAdminStore } from "../admin/mrf/store.js";
 import type { MRFMode } from "../admin/mrf/types.js";
+import { unmask } from "../content-terms/Disguise.js";
 import {
   keywordFilterRegistration,
   withoutRetiredKeywordSettings,
@@ -65,13 +66,22 @@ function tagsFor(text: string, supplied: readonly string[] = []): string[] {
   return [...tags];
 }
 
-function literalMatch(rule: KeywordRule, text: string, tags: string[]): MatchResult | null {
+/** The texts a rule that ignores case is looked for in when the post disguises its words (see Disguise.ts). */
+const undisguised = (text: string) =>
+  unmask(text, (character) => character.normalize("NFKC").toLowerCase()).map((version) => version.text);
+
+/** `others`: the text with its disguises undone; a case-sensitive rule asks for exact letters, so it reads only the text itself. */
+function literalMatch(rule: KeywordRule, text: string, tags: string[], others: readonly string[]): MatchResult | null {
   if (rule.pattern.startsWith("#")) {
     const pattern = rule.pattern.slice(1).normalize("NFKC");
     const found = tags.some(tag => rule.caseSensitive ? tag === pattern : tag.toLowerCase() === pattern.toLowerCase());
     return found ? { pattern: rule.pattern, field: "hashtag" } : null;
   }
-  try { return buildRuleRegex(rule).test(text) ? { pattern: rule.pattern, field: "text" } : null; }
+  try {
+    const wanted = buildRuleRegex(rule);
+    const found = wanted.test(text) || (!rule.caseSensitive && others.some((other) => wanted.test(other)));
+    return found ? { pattern: rule.pattern, field: "text" } : null;
+  }
   catch { return null; }
 }
 
@@ -86,7 +96,9 @@ export async function evaluateKeywordFilter(
 ): Promise<KeywordFilterDecision | null> {
   if (!mrfStore) return null;
   const text = (input.text ?? "").slice(0, MAX_TEXT).normalize("NFC");
-  const tags = tagsFor(text, input.hashtags);
+  const others = undisguised(text);
+  const tags = [...new Set([...tagsFor(text, input.hashtags), ...others.flatMap((other) => tagsFor(other)),
+    ...tagsFor("", (input.hashtags ?? []).flatMap(undisguised))])];
   if (!text && !tags.length) return null;
 
   const moduleConfig = await mrfStore.getModuleConfig("keyword-filter");
@@ -104,7 +116,7 @@ export async function evaluateKeywordFilter(
   const rules = config.rules.filter(rule => !rule.protocol || rule.protocol === (input.protocol ?? "ap"));
   let match: MatchResult | null = null;
   for (const rule of rules) {
-    match = literalMatch(rule, text, tags);
+    match = literalMatch(rule, text, tags, others);
     if (match) break;
   }
   if (!match) return null;

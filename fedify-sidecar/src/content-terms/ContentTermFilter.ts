@@ -4,8 +4,9 @@
  * Each term matches as words in the text (separators between its words may be spaces, hyphens, dots,
  * underscores or nothing, so "gay sex", "gay-sex" and "gaysex" all match) and as a hashtag of the same
  * letters (#GaySex, #gay_sex). Text is folded first: compatibility forms (fullwidth, ligatures), accents
- * and common digit or symbol stand-ins (c0ck, $cat) are folded to plain letters. Whole-word matching keeps
- * "cum" out of "document" and "cock" out of "Hancock".
+ * and common digit or symbol stand-ins (c0ck, $cat) are folded to plain letters, and disguises (characters nobody
+ * sees, look-alike letters, letters set apart) are undone (Disguise.ts). Whole-word matching keeps "cum" out of
+ * "document" and "cock" out of "Hancock".
  *
  * The terms are this instance's own policy, set by its operator (CONTENT_TERMS, CONTENT_TERMS_ALWAYS_REJECT);
  * none ship with the code, so another operator's instance screens nothing until they set their own.
@@ -15,6 +16,7 @@
  */
 
 import { htmlToText } from "../utils/htmlToText.js";
+import { unmask } from "./Disguise.js";
 
 export { htmlToText };
 
@@ -90,6 +92,25 @@ function spellings(folded: string): string[] {
   return [...new Set([folded, foldStandIns(folded), unmarked, foldStandIns(unmarked)])];
 }
 
+/** The spellings of a text with its disguises undone, each with where its characters stood; none for most texts. */
+function unmaskedSpellings(text: string): Array<{ text: string; at: number[] }> {
+  return unmask(text, foldText).flatMap(({ text: undone, at }) => {
+    const shown = { text: "", at: [] as number[] };
+    let from = 0;
+    const keep = (end: number) => {
+      shown.text += undone.slice(from, end);
+      for (let unit = from; unit < end; unit += 1) shown.at.push(at[unit]!);
+    };
+    for (const marks of undone.matchAll(MARKS)) {
+      keep(marks.index);
+      from = marks.index + marks[0].length;
+    }
+    keep(undone.length);
+    // Stand-ins are letter for letter, so positions stay.
+    return [{ text: undone, at }, { text: foldStandIns(undone), at }, shown, { text: foldStandIns(shown.text), at: shown.at }];
+  });
+}
+
 /** Where in a text a term first stands, in any of those spellings; -1 when it doesn't. */
 export function positionOf(text: string, pattern: RegExp): number {
   const folded = foldText(text);
@@ -113,12 +134,22 @@ export function positionOf(text: string, pattern: RegExp): number {
       at += character.length;
     }
   }
+  for (const spelling of unmaskedSpellings(text)) {
+    const found = spelling.text.search(pattern);
+    if (found >= 0) return spelling.at[found] ?? -1;
+  }
   return -1;
 }
 
 /** The letters of a hashtag, for comparison: "#Gay_Sex" -> "gaysex". */
 export function hashtagKey(tag: string): string {
   return foldText(tag.replace(/^#+/u, "")).replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+/** Every key a hashtag may stand for: as written, and with its disguises undone. */
+function hashtagKeys(tag: string): string[] {
+  const bare = tag.replace(/^#+/u, "");
+  return [hashtagKey(tag), ...unmask(bare, foldText).map(({ text }) => text.replace(/[^\p{L}\p{N}]+/gu, ""))];
 }
 
 const ESCAPE = /[.*+?^${}()|[\]\\]/g;
@@ -207,12 +238,12 @@ export class ContentTermFilter {
     if (terms.length === 0) return;
     const tagKeys = new Set<string>();
     for (const tag of (input.hashtags ?? []).slice(0, MAX_TAGS)) {
-      if (typeof tag === "string" && tag.length <= 200) tagKeys.add(hashtagKey(tag));
+      if (typeof tag === "string" && tag.length <= 200) for (const key of hashtagKeys(tag)) tagKeys.add(key);
     }
     const joined = input.texts.filter((text): text is string => typeof text === "string" && text.length > 0)
       .join("\n").slice(0, MAX_TEXT);
     const folded = joined ? foldText(joined) : "";
-    const variants = folded ? spellings(folded) : [];
+    const variants = folded ? [...new Set([...spellings(folded), ...unmaskedSpellings(joined).map((spelling) => spelling.text)])] : [];
     for (const term of terms) {
       let field: "text" | "hashtag" | null = null;
       if (tagKeys.has(term.key)) field = "hashtag";

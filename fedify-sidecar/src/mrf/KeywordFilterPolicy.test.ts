@@ -256,3 +256,18 @@ describe("structured hashtags", () => {
     expect(await evaluateKeywordFilter(store, { ...BASE_INPUT, text: "小猫咪" })).toBeNull();
   });
 });
+
+describe("evaluateKeywordFilter — disguised words", () => {
+  it("matches a phrase or hashtag written with hidden characters, look-alike letters or letters set apart", async () => {
+    const mrf = await makeStore({ rules: [rule({ pattern: "casino", wholeWord: true }), rule({ pattern: "#casino" })] });
+    for (const text of ["best cas\u200bino", "best c\u0430sin\u043e", "best c a s i n o", "best \u1d04\u1d00\ua731\u026a\u0274\u1d0f"]) {
+      expect((await evaluateKeywordFilter(mrf, { ...BASE_INPUT, text }))?.matchedPattern, text).toBe("casino");
+    }
+    expect((await evaluateKeywordFilter(mrf, { ...BASE_INPUT, text: null, hashtags: ["c\u0430sino"] }))?.matchedField).toBe("hashtag");
+  });
+
+  it("reads a case-sensitive rule exactly as written", async () => {
+    const mrf = await makeStore({ rules: [rule({ pattern: "casino", caseSensitive: true })] });
+    expect(await evaluateKeywordFilter(mrf, { ...BASE_INPUT, text: "cas\u200bino" })).toBeNull();
+  });
+});
