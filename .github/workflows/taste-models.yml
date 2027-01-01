@@ -1,0 +1,25 @@
+name: Taste models trial 2
+
+# Logs totals only, never a collected post. Nothing is kept after the run. Only on its own branch; not for merging.
+on:
+  push:
+    branches: [claude/taste-models-gpu]
+    paths: ['fedify-sidecar/scripts/taste-trial/**', '.github/workflows/taste-models.yml']
+
+permissions:
+  contents: read
+
+concurrency: { group: taste-models, cancel-in-progress: true }
+
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      RUN: docker run --rm -v ${{ github.workspace }}/fedify-sidecar/scripts/taste-trial:/s:ro -e TASTE_CPU=1 -e TASTE_STUDENTS=gemmaE2 -e PYTHONUNBUFFERED=1 -e PYTHONWARNINGS=ignore
+      IMAGE: ghcr.io/ggml-org/llama.cpp:full
+    steps:
+      - uses: actions/checkout@v4
+      # A quick look at every step first, so a mistake shows before the long wait.
+      - run: $RUN -e TASTE_QUICK=1 --entrypoint python3 $IMAGE /s/models.py
+      - run: $RUN -e TASTE_MINUTES=310 --entrypoint python3 $IMAGE /s/models.py

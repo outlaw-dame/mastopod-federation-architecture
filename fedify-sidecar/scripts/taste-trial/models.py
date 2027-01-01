@@ -5,6 +5,7 @@ Left out: adult and labelled posts, and posts by, answering or quoting accounts 
 import warnings; warnings.filterwarnings("ignore")
 import asyncio, concurrent.futures as cf, hashlib, html, json, math, os, random, re, subprocess, sys, time, urllib.parse, urllib.request
 QUICK = os.environ.get("TASTE_QUICK") == "1"
+CPU = os.environ.get("TASTE_CPU") == "1"  # a free machine without a graphics card: smaller judges, fewer posts and pairs
 START = time.time(); BUDGET = float(os.environ.get("TASTE_MINUTES", "100")) * 60
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--break-system-packages", "numpy", "scikit-learn", "websockets"], check=True)
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--break-system-packages", "torch", "--index-url", "https://download.pytorch.org/whl/cpu"], check=True)
@@ -22,8 +23,9 @@ FILES = dict(
   gemma26=("ggml-org/gemma-4-26B-A4B-it-GGUF", "gemma-4-26B-A4B-it-Q4_0.gguf"), qwen27=("unsloth/Qwen3.5-27B-GGUF", "Qwen3.5-27B-Q4_K_M.gguf"),
   qwen08=("ggml-org/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q4_0.gguf"), qwen2=("unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q4_K_M.gguf"),
   qwen4=("ggml-org/Qwen3.5-4B-GGUF", "Qwen3.5-4B-Q4_K_M.gguf"), gemmaE2=("ggml-org/gemma-4-E2B-it-GGUF", "gemma-4-E2B-it-Q4_0.gguf"),
+  gemmaE4=("ggml-org/gemma-4-E4B-it-GGUF", "gemma-4-E4B-it-Q4_0.gguf"),
   rerank=("ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF", None), embed=("ggml-org/embeddinggemma-2-GGUF", None))
-JUDGES = ["qwen08", "qwen2"] if QUICK else ["gemma26", "qwen27"]
+JUDGES = ["qwen08", "qwen2"] if QUICK else ["gemmaE4", "qwen4"] if CPU else ["gemma26", "qwen27"]
 STUDENTS = os.environ.get("TASTE_STUDENTS", "qwen08" if QUICK else "qwen08 qwen2 qwen4 gemmaE2").split()
 def download(name):
     repo, file = FILES[name]
@@ -113,7 +115,7 @@ def collect():
     with cf.ThreadPoolExecutor(6) as ex:
         ap = [ex.submit(fediverse, s) for s in (SERVERS[:1] if QUICK else SERVERS)]; rows = atproto(0); [rows.extend(f.result()) for f in ap]
     seen, out = set(), []
-    random.Random(5).shuffle(rows); room = {"at": 24 if QUICK else 800, "ap": 12 if QUICK else 400}
+    random.Random(5).shuffle(rows); room = {"at": 24 if QUICK else 600 if CPU else 800, "ap": 12 if QUICK else 300 if CPU else 400}
     for r in rows:
         everything = " ".join([r["text"], *r["ctx"].values()]); same = re.sub(r"[\W\d_]+", "", r["text"].lower())
         if r["author"] in seen or (len(same) > 20 and same in seen) or ADULT.search(everything) or NO_AI.search(everything) or letters(r["text"]) < (3 if r["ctx"] else 40) or room[r["net"]] <= 0: continue
@@ -123,12 +125,12 @@ posts = collect(); n = len(posts); clock("collected")
 has = np.array([bool(p["ctx"]) for p in posts]); short = np.array([letters(p["text"]) < 40 for p in posts]); net = np.array([p["net"] for p in posts])
 fold = np.array([int(hashlib.sha256(p["author"].encode()).hexdigest(), 16) % 5 for p in posts])
 say("servers", {" ".join(k): v for k, v in ANSWERS.items()}); say("posts", n, {k: int((net == k).sum()) for k in ("at", "ap")}, "with context", int(has.sum()), {k: sum(k in p["ctx"] for p in posts) for k in ("answers", "quotes", "link", "pictures")}, "short", int(short.sum()))
-if n < (12 if QUICK else 900): sys.exit("too few posts")
+if n < (12 if QUICK else 700): sys.exit("too few posts")
 NAMES = dict(answers="It answers this post", quotes="It quotes this post", link="It links to", pictures="Its pictures show")
 def shown(p, ctx): return "Post: " + p["text"][:600] + ("".join(f"\n{NAMES[k]}: {t}" for k, t in p["ctx"].items()) if ctx else "")
 
 # ---- language models
-def server(name, *extra, gpu=True):
+def server(name, *extra, gpu=not CPU):
     subprocess.run(["pkill", "-f", "llama-server"]); time.sleep(2)
     log = open(f"/tmp/{name}.log", "w")
     args = ["/app/llama-server", "-m", PATHS[name].result(), "--host", "127.0.0.1", "--port", "8080", *(["-ngl", "999"] if gpu else ["--device", "none"]), *extra]
@@ -154,7 +156,7 @@ def read_one(i, q, ctx):
     except Exception: return None
 def read_all(name, alone=True, minutes=20):
     """Every post with its context, and those that have any also without it. What isn't read in time stays unread."""
-    server(name, "-np", "16", "-c", "32768", "--jinja"); out = {}; t = time.time()
+    server(name, *(("-np", "1", "-c", "4096", "-t", "4") if CPU else ("-np", "16", "-c", "32768")), "--jinja"); out = {}; t = time.time()
     for q in QUESTIONS:
         for ctx in (True, False): out[q, ctx] = np.full((n, SIZES[q]), np.nan)
     work = [(i, q, ctx) for i in range(n) for ctx in (True, False) if ctx or (alone and has[i]) for q in QUESTIONS]; done = [0, 0]
@@ -163,12 +165,12 @@ def read_all(name, alone=True, minutes=20):
         p = read_one(*job); done[0] += 1; done[1] += p is None
         if p is not None: out[job[1], job[2]][job[0]] = p
         if done[0] % 1000 == 0: clock(f"   {name} {done[0]} of {len(work)}")
-    with cf.ThreadPoolExecutor(16) as ex: list(ex.map(one, work))
+    with cf.ThreadPoolExecutor(2 if CPU else 16) as ex: list(ex.map(one, work))
     for q in QUESTIONS: out[q, False][~has] = out[q, True][~has]
     say(f"{name}: {(time.time()-t)/max(1,done[0])*1000:.0f} ms an answer on the graphics card, {done[0]} of {len(work)} read, {done[1]} failed"); clock(name)
     if done[1] > done[0] / 4 or done[0] < len(work) / 2: sys.exit(f"{name} mostly did not answer")
     return out
-J = [read_all(JUDGES[0]), read_all(JUDGES[1], alone=False, minutes=35)]
+J = [read_all(JUDGES[0], alone=not CPU, minutes=100 if CPU else 20), read_all(JUDGES[1], alone=False, minutes=120 if CPU else 35)]
 pick = lambda x: np.where(np.isnan(x[:, 0]), -1, np.nan_to_num(x).argmax(1))
 TRUE = {}
 for q in QUESTIONS:
@@ -176,7 +178,7 @@ for q in QUESTIONS:
     a0 = pick(J[0][q, False]); w = has & (TRUE[q] >= 0)
     say(f"{q}: judges agree on {100*(a==b)[ok].mean():.0f}%; shares", np.round(np.bincount(TRUE[q][TRUE[q] >= 0], minlength=SIZES[q]) / max(1, (TRUE[q] >= 0).sum()), 2).tolist())
     for label, m in (("with context", w), ("short ones with context", w & short), *((k, w & np.array([k in p["ctx"] for p in posts])) for k in ("answers", "quotes", "link", "pictures"))):
-        if m.sum() > 5: say(f"  {q}, {label}: without it the first judge's answer would be different for {100*(a0 != a)[m].mean():.0f}% of {m.sum()}")
+        if m.sum() > 5 and not CPU: say(f"  {q}, {label}: without it the first judge's answer would be different for {100*(a0 != a)[m].mean():.0f}% of {m.sum()}")
 
 # ---- the numbers Paper makes, with and without context
 def embed_all(name):
@@ -210,8 +212,8 @@ READ = {"numbers, post alone": {q: classifier(X, q) for q in QUESTIONS}, "number
 READ["emotion model"] = {"tone": classifier(z(EMO), "tone", 1)}
 READ["numbers + emotion"] = {"tone": classifier(np.hstack([XC, z(EMO) / 10]), "tone")}
 for s in STUDENTS:
-    got = J[0] if s == JUDGES[0] else read_all(s)
-    for ctx in (False, True): READ[f"{s}, {'with context' if ctx else 'post alone'}"] = {q: np.nan_to_num(got[q, ctx], nan=1 / SIZES[q]) for q in QUESTIONS}
+    got = J[0] if s == JUDGES[0] else read_all(s, alone=not CPU, minutes=60 if CPU else 20)
+    for ctx in (True,) if CPU else (False, True): READ[f"{s}, {'with context' if ctx else 'post alone'}"] = {q: np.nan_to_num(got[q, ctx], nan=1 / SIZES[q]) for q in QUESTIONS}
 print("\n== Right answers, where both large judges agree")
 for q in QUESTIONS:
     ok = TRUE[q] >= 0
@@ -271,7 +273,7 @@ for reader, (more, less) in READERS.items():
             m, l = rng.choice(pm, k, False), rng.choice(pl, k, False); t = np.r_[tm, tl]; y = np.r_[np.ones(len(tm)), np.zeros(len(tl))]
             for way, run in WAYS.items(): table.setdefault((reader, k, way), []).append(roc_auc_score(y, run(m, l, t)))
             # Comparing pairs is slow, so it gets fewer draws and posts, next to the same ones without it.
-            if k in (3, 5) and draw < 5 and time.time() - START < BUDGET:
+            if k in ((5,) if CPU else (3, 5)) and draw < (2 if CPU else 5) and time.time() - START < BUDGET:
                 t = np.r_[rng.permutation(tm)[:25], rng.permutation(tl)[:25]]; y = np.r_[np.ones(min(25, len(tm))), np.zeros(min(25, len(tl)))]
                 with cf.ThreadPoolExecutor(8) as ex: list(ex.map(lambda ab: compare(*ab), [(a, b) for a in np.r_[m, l].tolist() for b in t.tolist()]))
                 R = lambda marked: np.array([[known[a, b] for a in marked.tolist()] for b in t.tolist()]); score = np.sort(R(m), 1)[:, -3:].mean(1) - np.sort(R(l), 1)[:, -3:].mean(1)
