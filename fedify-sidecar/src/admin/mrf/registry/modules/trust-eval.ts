@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { ModuleRegistration } from "../types.js";
-import { clampNumber, dedupeStrings, rejectUnknownKeys } from "../common.js";
+import { NOT_EVALUATED_WARNING, clampNumber, dedupeStrings, rejectUnknownKeys } from "../common.js";
 
 export interface TrustEvalConfig {
   thresholdLabel: number;
@@ -144,6 +144,7 @@ export const trustEvalRegistration: ModuleRegistration<TrustEvalConfig> = {
       supportsEnforce: true,
       supportsStopOnMatch: true,
       warnings: [
+        NOT_EVALUATED_WARNING,
         "Enabling reject actions in enforce mode can suppress inbound federation activity.",
         "Use simulator and dry-run traces before enabling reject behavior.",
       ],

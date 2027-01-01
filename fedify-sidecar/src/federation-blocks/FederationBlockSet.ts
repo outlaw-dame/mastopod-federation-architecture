@@ -41,6 +41,8 @@ export interface CompiledBlockSnapshot {
    * lists only from such a snapshot, so the review and the entries it held take effect together.
    */
   reviewed?: boolean;
+  /** What lists that only report would block: counted, never enforced, and left out of `entries`. */
+  watched?: CompiledBlockEntry[];
 }
 
 export function hostOf(value: string): string | null {
@@ -68,12 +70,14 @@ export class FederationBlockSet {
   readonly compiledAt: string;
   private readonly entries: Map<string, CompiledBlockEntry>;
   private readonly allow: Set<string>;
+  private readonly watchedEntries: Map<string, CompiledBlockEntry>;
 
   constructor(snapshot: CompiledBlockSnapshot) {
     this.version = snapshot.version;
     this.compiledAt = snapshot.compiledAt;
     this.entries = new Map(snapshot.entries.map((entry) => [entry.domain, entry]));
     this.allow = new Set(snapshot.allow.map((host) => host.toLowerCase()));
+    this.watchedEntries = new Map((snapshot.watched ?? []).map((entry) => [entry.domain, entry]));
   }
 
   static empty(): FederationBlockSet {
@@ -96,14 +100,23 @@ export class FederationBlockSet {
    * admin made by hand count.
    */
   match(hostOrUrl: string, options: { manualOnly?: boolean } = {}): BlockMatch | null {
-    if (this.entries.size === 0) return null;
+    return this.matchIn(this.entries, hostOrUrl, options);
+  }
+
+  /** What a list that only reports would do to this host. */
+  matchWatched(hostOrUrl: string): BlockMatch | null {
+    return this.matchIn(this.watchedEntries, hostOrUrl, {});
+  }
+
+  private matchIn(entries: Map<string, CompiledBlockEntry>, hostOrUrl: string, options: { manualOnly?: boolean }): BlockMatch | null {
+    if (entries.size === 0) return null;
     const host = hostOrUrl.includes("/") || hostOrUrl.includes(":") ? hostOf(hostOrUrl) : hostOrUrl.toLowerCase().replace(/\.$/, "");
     if (!host) return null;
     const suffixes = suffixesOf(host);
     if (suffixes.some((suffix) => this.allow.has(suffix))) return null;
     let result: BlockMatch | null = null;
     for (const suffix of suffixes) {
-      const entry = this.entries.get(suffix);
+      const entry = entries.get(suffix);
       if (!entry) continue;
       if (entry.exactOnly && suffix !== host) continue;
       if (options.manualOnly && !entry.sources.includes("manual")) continue;
@@ -132,7 +145,17 @@ export class FederationBlockSet {
     return [...this.entries.values()].sort((left, right) => left.domain.localeCompare(right.domain));
   }
 
+  /** What lists that only report would block. */
+  watched(): CompiledBlockEntry[] {
+    return [...this.watchedEntries.values()].sort((left, right) => left.domain.localeCompare(right.domain));
+  }
+
+  /** Hosts no list blocks, subdomains included. */
+  allowed(): string[] {
+    return [...this.allow].sort();
+  }
+
   toSnapshot(): CompiledBlockSnapshot {
-    return { version: this.version, compiledAt: this.compiledAt, entries: this.list(), allow: [...this.allow].sort() };
+    return { version: this.version, compiledAt: this.compiledAt, entries: this.list(), allow: this.allowed(), watched: this.watched() };
   }
 }

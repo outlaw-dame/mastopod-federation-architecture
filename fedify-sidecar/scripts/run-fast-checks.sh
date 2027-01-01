@@ -26,6 +26,10 @@ npm exec -- vitest run \
   src/queue/tests/RedisStreamsQueue.test.ts \
   src/federation-blocks/FederationBlocks.test.ts \
   src/content-terms/ContentTerms.test.ts \
+  src/admin/moderation/ModerationCoverage.test.ts \
+  src/admin/moderation/server-domain-blocks.test.ts \
+  src/mrf/KeywordFilterPolicy.test.ts \
+  src/discovery/AccountProfiles.test.ts \
   src/queue/consumer-poll-progress.test.ts \
   src/metrics/queue-scrape-snapshot.test.ts \
   src/queue/tests/RedisStreamPayloadCodec.test.ts \
@@ -101,7 +105,6 @@ npm exec -- vitest run \
   src/protocol-bridge/tests/ProtocolBridgeContentSafety.test.ts \
   src/mrf/ActivityPubSubjectPolicy.test.ts \
   src/admin/mrf/community-safety-profile.test.ts \
-  src/mrf/KeywordFilterPolicy.test.ts \
   src/mrf/MRFActivityEnvelope.test.ts \
   src/mrf/SpamEvaluator.test.ts \
   src/at-adapter/blocks/tests/AtPreferencesAndMutes.test.ts \
@@ -189,7 +192,6 @@ npm exec -- vitest run \
   src/utils/tests/searchConsent.test.ts \
   src/discovery/discovery.test.ts \
   src/discovery/AccountAddress.test.ts \
-  src/discovery/AccountProfiles.test.ts \
   src/discovery/PeopleSearch.test.ts \
   src/discovery/FollowedTags.test.ts \
   src/discovery/CountsRefresh.test.ts \

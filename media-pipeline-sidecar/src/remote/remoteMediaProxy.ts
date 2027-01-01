@@ -1,3 +1,4 @@
+import { mediaFederationBlocks } from './federationBlocks';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { config } from '../config/config';
@@ -41,7 +42,10 @@ let cache: RemoteMediaCache | null = null;
 export async function remoteMediaCache(): Promise<RemoteMediaCache> {
   if (!cache) {
     await initRedis();
-    cache = new RemoteMediaCache(redis as unknown as RemoteCacheStore, { retentionDays: config.remoteMediaRetentionDays });
+    cache = new RemoteMediaCache(redis as unknown as RemoteCacheStore, {
+      retentionDays: config.remoteMediaRetentionDays,
+      rejectsHost: (hostname) => mediaFederationBlocks().rejectsMediaFrom(hostname)
+    });
   }
   return cache;
 }

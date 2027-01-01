@@ -35,6 +35,8 @@
  */
 import { excludeHashtagOnly } from "../search/queries/HashtagOnlyPosts.js";
 import { asArray, DID_PATTERN, record, type AccountConsentChecker, type ApReader, type AppViewGet, type DiscoveryCache } from "./AccountConsent.js";
+import { isExcludedFromDiscovery } from "../federation-blocks/active.js";
+import { bridgedRecordHost } from "../federation-blocks/bridged.js";
 import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
 import { categoryOf, categoryOfText, type Category } from "./Categories.js";
 import type { BridgedReactions } from "./BridgedReactions.js";
@@ -488,6 +490,10 @@ export class PopularPosts {
       const did = author?.["did"];
       if (!view || !post || typeof uri !== "string" || !asked.has(uri) || typeof did !== "string" || !DID_PATTERN.test(did)) return [];
       if (!uri.startsWith(`at://${did}/`)) return [];
+      if (isExcludedFromDiscovery(bridgedRecordHost(post))) {
+        refused.add(uri);
+        return [];
+      }
       if (hiddenByLabel(view) || hiddenByLabel(author) || hiddenByLabel({ labels: record(post["labels"])?.["values"] })) {
         refused.add(uri);
         return [];

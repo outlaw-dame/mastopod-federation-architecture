@@ -5,6 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { MediaFederationBlocks } from '../src/remote/federationBlocks.ts';
+import { RemoteMediaCache } from '../src/remote/remoteMediaCache.ts';
 
 const snapshot = JSON.stringify({
   version: 3,
@@ -108,3 +109,24 @@ test('enforces lists only from a reviewed snapshot, with a 10-minute failsafe', 
   assert.equal(await blocks.rejectsMediaFrom('bad.social'), true);
 });
 
+
+test('keeps what it read when the lists are gone from Redis', async () => {
+  let now = Date.parse('2026-12-21T00:00:00Z');
+  let values: Record<string, string> = { mode: 'enforce', version: '3', 'enforce-after': '2026-01-01T00:00:00Z', snapshot };
+  const blocks = new MediaFederationBlocks(async (key) => values[key.replace('federation:blocks:v1:', '')] ?? null, () => now);
+  assert.equal(await blocks.rejectsMediaFrom('bad.social'), true);
+  values = {};
+  now += 60_000;
+  assert.equal(await blocks.rejectsMediaFrom('bad.social'), true);
+  values = { mode: 'off', version: '3' };
+  now += 60_000;
+  assert.equal(await blocks.rejectsMediaFrom('bad.social'), false);
+});
+
+test('does not show a saved file from a server blocked since, nor one posted by an account there', async () => {
+  const store = { get: async () => null, sMembers: async () => [] };
+  const cache = new RemoteMediaCache(store as never, { retentionDays: 45, rejectsHost: async (host) => host.endsWith('bad.social') });
+  assert.equal(await cache.isBlocked('https://files.bad.social/a.jpg'), true);
+  assert.equal(await cache.isBlocked('https://cdn.example/a.jpg', null, 'https://bad.social/users/a'), true);
+  assert.equal(await cache.isBlocked('https://cdn.example/a.jpg', null, 'did:plc:abc'), false);
+});

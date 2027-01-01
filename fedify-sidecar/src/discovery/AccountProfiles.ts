@@ -25,6 +25,7 @@ import {
   type AppViewGet,
   type DiscoveryCache,
 } from "./AccountConsent.js";
+import { bridgedHandleHost } from "../federation-blocks/bridged.js";
 
 export interface AccountProfile {
   protocol: "ap" | "at";
@@ -36,6 +37,8 @@ export interface AccountProfile {
   summary: string | null;
   /** A group or community: an actor of type Group. */
   group?: true;
+  /** On a server this one limits: shown to whoever asks for the account itself, never suggested. */
+  limited?: true;
 }
 
 export type ProfileAnswer =
@@ -45,7 +48,10 @@ export type ProfileAnswer =
 
 /** This server's moderation as it stands now (domain blocks, subject rules), applied to every answer. */
 export interface ProfileScreen {
+  /** Left out of discovery: blocked, or limited (found only by those who already know the account). */
   isDomainBlocked(host: string): Promise<boolean>;
+  /** Blocked outright. Without it, limited servers count as blocked everywhere. */
+  isDomainSuspended?(host: string): Promise<boolean>;
   isSubjectRefused?(input: { url: string; actorUri: string; originHost: string }): Promise<boolean>;
 }
 
@@ -115,14 +121,15 @@ export class AccountProfiles {
     await Promise.all(wanted.map(async (id) => {
       const answer = answers.get(id);
       if (answer && !answer.ok && answer.reason === "invalid") return;
-      if (await this.refused(id)) answers.set(id, { ok: false, id, reason: "refused" });
+      const handle = answer?.ok ? answer.profile.handle : null;
+      // Someone asked for this very account, so a limited server's may be shown, as on Mastodon.
+      if (await screenRefuses(this.deps.screen, id, this.deps.logger, { handle, askedFor: true })) {
+        answers.set(id, { ok: false, id, reason: "refused" });
+      } else if (answer?.ok && (await screenRefuses(this.deps.screen, id, this.deps.logger, { handle }))) {
+        answers.set(id, { ok: true, profile: { ...answer.profile, limited: true } });
+      }
     }));
     return ids.map((id) => answers.get(id) ?? { ok: false, id, reason: "invalid" });
-  }
-
-  /** Whether this server's moderation refuses the account now (a check that cannot run refuses it too). */
-  private async refused(id: string): Promise<boolean> {
-    return screenRefuses(this.deps.screen, id, this.deps.logger);
   }
 
 
@@ -213,13 +220,18 @@ function sameActor(a: string, b: string): boolean {
 /**
  * Whether this server's moderation refuses an account now: its domain is blocked, or a subject rule rejects or
  * filters it. A check that cannot run refuses it too; an id whose host cannot be read is refused on its own.
+ * `handle`: an ATProto account's, which names the fediverse server of a bridged copy. `askedFor`: someone named this
+ * account themselves, so one on a limited server passes.
  */
 export async function screenRefuses(
   screen: ProfileScreen | undefined,
   id: string,
   logger?: { warn(message: string, meta?: Record<string, unknown>): void },
+  about: { handle?: string | null; askedFor?: boolean } = {},
 ): Promise<boolean> {
   if (!screen) return false;
+  const domainRefused = (name: string) => about.askedFor && screen.isDomainSuspended
+    ? screen.isDomainSuspended(name) : screen.isDomainBlocked(name);
   let host: string | null = null;
   try {
     if (id.startsWith("did:web:")) host = decodeURIComponent(id.slice("did:web:".length)).split(":")[0] ?? null;
@@ -228,7 +240,9 @@ export async function screenRefuses(
     return true;
   }
   try {
-    if (host && (await screen.isDomainBlocked(host.toLowerCase()))) return true;
+    if (host && (await domainRefused(host.toLowerCase()))) return true;
+    const copiedFrom = id.startsWith("did:") ? bridgedHandleHost(about.handle) : null;
+    if (copiedFrom && (await domainRefused(copiedFrom))) return true;
     if (host && !id.startsWith("did:") && screen.isSubjectRefused) {
       return await screen.isSubjectRefused({ url: id, actorUri: id, originHost: host.toLowerCase() });
     }

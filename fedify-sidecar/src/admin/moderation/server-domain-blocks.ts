@@ -7,7 +7,8 @@
  * against them and takes accounts on a newly blocked domain out of every pack.
  *
  * Servers suspended by an enforced block list (IFTAS and the like) are included. The answer is a sorted list of
- * hostnames; each covers its subdomains too, as the inbound check does. When the policy store cannot be read the
+ * hostnames; each covers its subdomains too, as the inbound check does. `servers` says the same exactly, for callers
+ * that check a host themselves: what is rejected by a rule, suspended or limited by a list, and never blocked by one. When the policy store cannot be read the
  * answer is 503, so the caller never takes an unreadable list for an empty one.
  */
 import type { FastifyInstance } from "fastify";
@@ -33,9 +34,16 @@ export async function serverDomainBlocks(store: MRFAdminStore | null): Promise<s
     if (blockSet.hasAllowedSubdomain(entry.domain)) continue;
     domains.add(entry.domain);
   }
-  if (!store) return [...domains].sort();
+  for (const domain of await rejectedByRules(store)) domains.add(domain);
+  return [...domains].sort();
+}
+
+/** The domains this server's own rules reject, while that module is on and enforcing. */
+async function rejectedByRules(store: MRFAdminStore | null): Promise<string[]> {
+  const domains = new Set<string>();
+  if (!store) return [];
   const moduleConfig = await store.getModuleConfig(MODULE_ID);
-  if (!moduleConfig || !moduleConfig.enabled || moduleConfig.mode !== "enforce") return [...domains].sort();
+  if (!moduleConfig || !moduleConfig.enabled || moduleConfig.mode !== "enforce") return [];
   const parsed = activityPubSubjectPolicyRegistration.validateAndNormalizeConfig(moduleConfig.config, {
     existingConfig: activityPubSubjectPolicyRegistration.getDefaultConfig(),
     partial: true,
@@ -46,6 +54,24 @@ export async function serverDomainBlocks(store: MRFAdminStore | null): Promise<s
     if (rule.action === "reject" && rule.domain) domains.add(rule.domain);
   }
   return [...domains].sort();
+}
+
+export interface ServerBlocks {
+  /** Rejected by this server's own rules, subdomains included; the allow list doesn't change that. */
+  rejected: string[];
+  /** From the enforced block lists. `exact`: that host alone, not its subdomains (shared hosting). */
+  suspended: Array<{ domain: string; exact?: true }>;
+  limited: Array<{ domain: string; exact?: true }>;
+  /** Never blocked by a list, subdomains included. */
+  allowed: string[];
+}
+
+export async function serverBlocks(store: MRFAdminStore | null): Promise<ServerBlocks> {
+  const blockSet = activeFederationBlockSet();
+  const inForce = blockSet.list().filter((entry) => isEnforcedEntry(entry));
+  const of = (severity: "suspend" | "silence") => inForce.filter((entry) => entry.severity === severity)
+    .map(({ domain, exactOnly }) => ({ domain, ...(exactOnly ? { exact: true as const } : {}) }));
+  return { rejected: await rejectedByRules(store), suspended: of("suspend"), limited: of("silence"), allowed: blockSet.allowed() };
 }
 
 export function registerServerDomainBlockRoute(
@@ -61,8 +87,9 @@ export function registerServerDomainBlockRoute(
       return reply.code(401).send({ error: "unauthorized" });
     }
     try {
-      const domains = await serverDomainBlocks(deps.getStore());
-      return reply.header("cache-control", "no-store").send({ domains });
+      const store = deps.getStore();
+      const [domains, servers] = await Promise.all([serverDomainBlocks(store), serverBlocks(store)]);
+      return reply.header("cache-control", "no-store").send({ domains, servers });
     } catch (error) {
       deps.logger?.error("Server-wide domain blocks could not be read", {
         error: error instanceof Error ? error.message : String(error),

@@ -245,7 +245,8 @@ describe("Inbound worker — relay Announce hydration", () => {
     expect(redpanda.publishToStream2).not.toHaveBeenCalled();
     expect(queue.ack).toHaveBeenCalled();
     expect(queue.moveToDlq).not.toHaveBeenCalled();
-    expect(await hydrationCount("rejected", "policy")).toBe(before + 1);
+    // Refused by its address alone: the blocked server isn't even asked for it.
+    expect(await hydrationCount("rejected", "policy")).toBe(before);
   });
 
   it("drops the object when the spam evaluator rejects its author", async () => {

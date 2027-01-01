@@ -4,8 +4,9 @@
  * Each term matches as words in the text (separators between its words may be spaces, hyphens, dots,
  * underscores or nothing, so "gay sex", "gay-sex" and "gaysex" all match) and as a hashtag of the same
  * letters (#GaySex, #gay_sex). Text is folded first: compatibility forms (fullwidth, ligatures), accents
- * and common digit or symbol stand-ins (c0ck, $cat) are folded to plain letters. Whole-word matching keeps
- * "cum" out of "document" and "cock" out of "Hancock".
+ * and common digit or symbol stand-ins (c0ck, $cat) are folded to plain letters, and disguises (characters nobody
+ * sees, look-alike letters, letters set apart) are undone (Disguise.ts). Whole-word matching keeps "cum" out of
+ * "document" and "cock" out of "Hancock".
  *
  * The terms are this instance's own policy, set by its operator (CONTENT_TERMS, CONTENT_TERMS_ALWAYS_REJECT);
  * none ship with the code, so another operator's instance screens nothing until they set their own.
@@ -15,6 +16,8 @@
  */
 
 import { htmlToText } from "../utils/htmlToText.js";
+import { activityTypes, shortNames } from "../utils/activityTypes.js";
+import { hasLettersEnough, unmask } from "./Disguise.js";
 
 export { htmlToText };
 
@@ -75,10 +78,10 @@ export function foldText(value: string): string {
   return value.normalize("NFKD").replace(/\p{M}+/gu, "").toLowerCase();
 }
 
-/** Stand-in characters inside words become letters ("c0ck" -> "cock"); a plain number stays as it is. */
+/** Stand-in characters inside words become letters ("c0ck" -> "cock"); a number or a name like "A55" stays as it is. */
 function foldStandIns(folded: string): string {
   return folded.replace(/[\p{L}\p{N}@$]+/gu, (word) =>
-    /\p{L}/u.test(word) ? word.replace(/[013457@$]/g, (ch) => STAND_INS[ch] ?? ch) : word);
+    hasLettersEnough(word) ? word.replace(/[013457@$]/g, (ch) => STAND_INS[ch] ?? ch) : word);
 }
 
 /** Markdown emphasis, which disappears when a post is shown ("blocked**word**" renders as one word). */
@@ -88,6 +91,25 @@ const MARKS = /[*_~`|]+/gu;
 function spellings(folded: string): string[] {
   const unmarked = folded.replace(MARKS, "");
   return [...new Set([folded, foldStandIns(folded), unmarked, foldStandIns(unmarked)])];
+}
+
+/** The spellings of a text with its disguises undone, each with where its characters stood; none for most texts. */
+function unmaskedSpellings(text: string): Array<{ text: string; at: number[] }> {
+  return unmask(text, foldText).flatMap(({ text: undone, at }) => {
+    const shown = { text: "", at: [] as number[] };
+    let from = 0;
+    const keep = (end: number) => {
+      shown.text += undone.slice(from, end);
+      for (let unit = from; unit < end; unit += 1) shown.at.push(at[unit]!);
+    };
+    for (const marks of undone.matchAll(MARKS)) {
+      keep(marks.index);
+      from = marks.index + marks[0].length;
+    }
+    keep(undone.length);
+    // Stand-ins are letter for letter, so positions stay.
+    return [{ text: undone, at }, { text: foldStandIns(undone), at }, shown, { text: foldStandIns(shown.text), at: shown.at }];
+  });
 }
 
 /** Where in a text a term first stands, in any of those spellings; -1 when it doesn't. */
@@ -113,12 +135,22 @@ export function positionOf(text: string, pattern: RegExp): number {
       at += character.length;
     }
   }
+  for (const spelling of unmaskedSpellings(text)) {
+    const found = spelling.text.search(pattern);
+    if (found >= 0) return spelling.at[found] ?? -1;
+  }
   return -1;
 }
 
 /** The letters of a hashtag, for comparison: "#Gay_Sex" -> "gaysex". */
 export function hashtagKey(tag: string): string {
   return foldText(tag.replace(/^#+/u, "")).replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+/** Every key a hashtag may stand for: as written, and with its disguises undone as its post has them. */
+function hashtagKeys(tag: string, post: string): string[] {
+  const bare = tag.replace(/^#+/u, "");
+  return [hashtagKey(tag), ...unmask(bare, foldText, post).map(({ text }) => text.replace(/[^\p{L}\p{N}]+/gu, ""))];
 }
 
 const ESCAPE = /[.*+?^${}()|[\]\\]/g;
@@ -205,14 +237,13 @@ export class ContentTermFilter {
   private *matches(input: ContentTermInput, wanted: (term: ContentTerm) => boolean): Generator<ContentTermMatch> {
     const terms = this.config.mode === "off" ? [] : this.terms.filter(wanted);
     if (terms.length === 0) return;
-    const tagKeys = new Set<string>();
-    for (const tag of (input.hashtags ?? []).slice(0, MAX_TAGS)) {
-      if (typeof tag === "string" && tag.length <= 200) tagKeys.add(hashtagKey(tag));
-    }
     const joined = input.texts.filter((text): text is string => typeof text === "string" && text.length > 0)
       .join("\n").slice(0, MAX_TEXT);
+    const tags = (input.hashtags ?? []).slice(0, MAX_TAGS).filter((tag) => typeof tag === "string" && tag.length <= 200);
+    const post = [joined, ...tags].join("\n");
+    const tagKeys = new Set(tags.flatMap((tag) => hashtagKeys(tag, post)));
     const folded = joined ? foldText(joined) : "";
-    const variants = folded ? spellings(folded) : [];
+    const variants = folded ? [...new Set([...spellings(folded), ...unmaskedSpellings(joined).map((spelling) => spelling.text)])] : [];
     for (const term of terms) {
       let field: "text" | "hashtag" | null = null;
       if (tagKeys.has(term.key)) field = "hashtag";
@@ -226,12 +257,15 @@ export class ContentTermFilter {
 // Text the filter reads from a post
 // ---------------------------------------------------------------------------
 
+/** A value's texts: one, a list of them, or one for each language. */
 function strings(value: unknown): string[] {
-  if (typeof value === "string") return [value];
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return Object.values(value as Record<string, unknown>).filter((item): item is string => typeof item === "string");
-  }
-  return [];
+  return [value].flat().flatMap((item) => (item && typeof item === "object" ? Object.values(item).flat() : [item]))
+    .filter((item): item is string => typeof item === "string");
+}
+
+/** The objects in a value. JSON-LD and RDF write one alone or in a list, and mean the same. */
+function records(value: unknown, most = 64): Record<string, unknown>[] {
+  return [value].flat().slice(0, most).filter((item): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item));
 }
 
 /** Alt and title attributes in HTML (inline images, abbreviations), which readers also see. */
@@ -246,21 +280,39 @@ export function htmlAttributeText(html: string): string[] {
 
 const NOT_SCREENED = new Set(["Flag", "Delete", "Undo", "Tombstone", "Block", "Reject"]);
 const POST_TYPES = new Set(["Note", "Article", "Page", "Question", "Event", "Image", "Video", "Audio"]);
+const MAX_LEVELS = 3;
+const MAX_POSTS = 20;
+
+/**
+ * The posts an activity brings, or the post itself. A community passes on the activity that brought the post (Announce
+ * of a Create), so a post can be two levels in. What is inside a post is not looked into.
+ */
+function postsIn(value: unknown, level = 0, found: Record<string, unknown>[] = []): Record<string, unknown>[] {
+  for (const item of [value].flat().slice(0, MAX_POSTS)) {
+    if (!item || typeof item !== "object" || found.length >= MAX_POSTS) continue;
+    const object = shortNames(item as Record<string, unknown>);
+    const types = activityTypes(object);
+    const only = (known: ReadonlySet<string>) => types.length > 0 && types.every((type) => known.has(type));
+    // Reports quote what they report, and removals carry no post: neither is screened.
+    if (only(NOT_SCREENED)) continue;
+    // Only posts are screened: a profile update (Person, Service, Group) or a collection is not a post.
+    if (types.some((type) => POST_TYPES.has(type))) found.push(object);
+    if (level < MAX_LEVELS && !only(POST_TYPES)) postsIn(object["object"], level + 1, found);
+  }
+  return found;
+}
 
 /** Text, content warning, title, alt text and hashtags of an ActivityPub post (the object of the activity, or the object itself). */
 export function activityPubTermFields(activity: Record<string, unknown>): { texts: string[]; hashtags: string[] } {
-  // Reports quote what they report, and removals carry no post: neither is screened.
-  if (NOT_SCREENED.has(String(activity["type"] ?? ""))) return { texts: [], hashtags: [] };
-  const inner = activity["object"];
-  const object = inner && typeof inner === "object" && !Array.isArray(inner)
-    ? inner as Record<string, unknown>
-    : activity;
-  // Only posts are screened: a profile update (Person, Service, Group) or a collection is not a post.
-  if (!POST_TYPES.has(String(object["type"] ?? ""))) return { texts: [], hashtags: [] };
+  const fields = postsIn(activity).map(fieldsOfPost);
+  return { texts: fields.flatMap(({ texts }) => texts), hashtags: fields.flatMap(({ hashtags }) => hashtags) };
+}
+
+function fieldsOfPost(object: Record<string, unknown>): { texts: string[]; hashtags: string[] } {
   const texts: string[] = [];
   // Content that isn't HTML (text/plain, text/markdown) is shown as written, so it is read as written.
   const isHtml = (mediaType: unknown) => {
-    const type = typeof mediaType === "string" ? mediaType.toLowerCase() : "text/html";
+    const type = strings(mediaType)[0]?.toLowerCase() ?? "text/html";
     return type.startsWith("text/html") || type.includes("xhtml");
   };
   const read = (value: string, html: boolean) => {
@@ -272,34 +324,21 @@ export function activityPubTermFields(activity: Record<string, unknown>): { text
     for (const value of strings(object[field])) read(value, html);
   }
   // The author's source (Markdown or plain text), which some readers show when there is no content.
-  const source = object["source"];
-  if (source && typeof source === "object" && !Array.isArray(source)) {
-    const record = source as Record<string, unknown>;
-    if (typeof record["content"] === "string") read(record["content"], isHtml(record["mediaType"] ?? "text/plain"));
+  for (const source of records(object["source"])) {
+    for (const value of strings(source["content"])) read(value, isHtml(source["mediaType"] ?? "text/plain"));
   }
   // Poll options are read as part of the post.
   for (const field of ["oneOf", "anyOf"]) {
-    const options = Array.isArray(object[field]) ? object[field] as unknown[] : [];
-    for (const option of options.slice(0, 64)) {
-      if (!option || typeof option !== "object" || Array.isArray(option)) continue;
-      for (const key of ["name", "nameMap"]) texts.push(...strings((option as Record<string, unknown>)[key]).map(htmlToText));
+    for (const option of records(object[field])) {
+      for (const key of ["name", "nameMap"]) texts.push(...strings(option[key]).map(htmlToText));
     }
   }
-  const attachments = Array.isArray(object["attachment"]) ? object["attachment"] : [object["attachment"]];
-  for (const attachment of attachments.slice(0, 32)) {
-    if (!attachment || typeof attachment !== "object" || Array.isArray(attachment)) continue;
-    const record = attachment as Record<string, unknown>;
-    for (const field of ["name", "summary", "nameMap"]) texts.push(...strings(record[field]));
+  for (const attachment of records(object["attachment"], 32)) {
+    for (const field of ["name", "summary", "nameMap"]) texts.push(...strings(attachment[field]));
   }
   const hashtags: string[] = [];
-  const tags = Array.isArray(object["tag"]) ? object["tag"] : [object["tag"]];
-  for (const tag of tags.slice(0, MAX_TAGS)) {
-    if (!tag || typeof tag !== "object" || Array.isArray(tag)) continue;
-    const record = tag as Record<string, unknown>;
-    const type = String(record["type"] ?? "");
-    if ((type === "Hashtag" || type.endsWith("#Hashtag") || type === "as:Hashtag") && typeof record["name"] === "string") {
-      hashtags.push(record["name"]);
-    }
+  for (const tag of records(object["tag"], MAX_TAGS)) {
+    if (activityTypes(tag).includes("Hashtag")) hashtags.push(...strings(tag["name"]));
   }
   return { texts, hashtags };
 }
