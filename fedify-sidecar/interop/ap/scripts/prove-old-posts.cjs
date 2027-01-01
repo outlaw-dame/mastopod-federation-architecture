@@ -4,8 +4,10 @@
 // each account names the other, the owner starts it, and the posts arrive under their own dates, with their pictures,
 // without anyone being told. Run by prove-interactions.cjs after the interactions, where AP_INTEROP_OLD_POSTS is 1.
 
+const { execFile } = require('child_process');
 const crypto = require('crypto');
 const http = require('http');
+const path = require('path');
 const zlib = require('zlib');
 const { AS_PUBLIC, idOf, asArray } = require('./pod-exchange.cjs');
 
@@ -183,6 +185,19 @@ async function runOldPosts({ step, needs, state, pod, remote, marker, until, pod
     const said = original.likes && typeof original.likes === 'object' ? original.likes.totalItems ?? null : null;
     if (json.likes !== said) throw new Error(`${json.likes} likes instead of ${said}`);
     return { likes: json.likes, shares: json.shares };
+  });
+
+  await step('old-posts-open-with-their-thread', async () => {
+    const sidecar = path.resolve(__dirname, '../../..');
+    const said = await new Promise((resolve, reject) => {
+      execFile(process.execPath, ['--import', 'tsx', path.join(__dirname, 'open-brought-post.ts'), copies.reply], { cwd: sidecar, timeout: 120_000 },
+        (error, stdout, stderr) => (error ? reject(new Error(`${error.message} ${stderr}`.slice(0, 1000))) : resolve(JSON.parse(stdout.trim().split('\n').at(-1)))));
+    });
+    // The opened post first, then the one it answers; what others answered is read from the old post.
+    if (!said.complete || said.original !== state.old.reply || said.brought.join(' ') !== `${copies.reply} ${copies.first}`) {
+      throw Object.assign(new Error('the thread was not read'), { last: { said, copies } });
+    }
+    return said;
   });
 
   await step('old-posts-come-once', async () => {

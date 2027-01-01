@@ -44,8 +44,8 @@ export class OwnPosts {
     redis: OwnPostsRedis;
     /** Whether an address is on a Pod here. */
     isOurs: (uri: string) => boolean;
-    /** Sends a public post with its counts to the app; `onlyIfKnown`: just the counts, of a post it has. False when it didn't arrive. */
-    pass: (post: Record<string, unknown>, counts: PodCounts, options: { onlyIfKnown: boolean }) => Promise<boolean>;
+    /** Sends a public post with its counts to the app; `onlyIfKnown`: just the counts, of a post it has; `original`: where it was before its author moved here. False when it didn't arrive. */
+    pass: (post: Record<string, unknown>, counts: PodCounts, options: { onlyIfKnown: boolean; original?: string }) => Promise<boolean>;
     logger?: { info?(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
   }) {}
 
@@ -115,7 +115,7 @@ export class OwnPosts {
   private async read(uri: string, onlyIfKnown: boolean): Promise<boolean> {
     try {
       const found = await readPodCounts(this.deps.ap, uri, this.deps.originals);
-      const passed = found ? await this.deps.pass(found.post, found.counts, { onlyIfKnown }) : false;
+      const passed = found ? await this.deps.pass(found.post, found.counts, { onlyIfKnown, ...(found.original ? { original: found.original } : {}) }) : false;
       if (found) this.deps.logger?.info?.("own posts: counts read", { ...found.counts, passed });
       return passed;
     } catch (error) {

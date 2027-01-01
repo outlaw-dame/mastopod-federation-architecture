@@ -37,7 +37,12 @@ export interface PodCounts extends OriginEngagementCounts {
   outsideReplyCount?: number;
 }
 
-export interface CountedPost { post: Record<string, unknown>; counts: PodCounts }
+export interface CountedPost {
+  post: Record<string, unknown>;
+  counts: PodCounts;
+  /** Where a post of ours was before its author moved here (OldPostOriginals). */
+  original?: string;
+}
 
 /** One of our posts, as its Pod has it now. */
 export async function readPodCounts(ap: ApReader, uri: string, originals?: Pick<OldPostOriginals, "withOriginal">): Promise<CountedPost | null> {
@@ -48,7 +53,7 @@ export async function readPodCounts(ap: ApReader, uri: string, originals?: Pick<
     likeCount: likes.total, repostCount: shares.total, replyCount: replies.total,
     outsideLikeCount: likes.outside, outsideRepostCount: shares.outside, outsideReplyCount: replies.outside,
   };
-  return { post: found.post, counts: originals ? await originals.withOriginal(found.post, counts) : counts };
+  return { post: found.post, ...(originals ? await originals.withOriginal(found.post, counts) : { counts }) };
 }
 
 /** Any other post: only what its server says, since one that gives no number may still have likes. Null when it says nothing. */
@@ -127,8 +132,8 @@ export class CountsRefresh {
     statusGet?: ListGet;
     /** For a post Bridgy copied to ATProto: where that copy is, and how many reactions it carried over. */
     bridged?: { copies: Pick<BridgedCopyStore, "getCopy">; reactions: Pick<BridgedReactions, "read"> } | null;
-    /** Sends the counts of a public post to the app. */
-    pass: (post: Record<string, unknown>, counts: PodCounts) => Promise<boolean>;
+    /** Sends the counts of a public post to the app, and where it was before. */
+    pass: (post: Record<string, unknown>, counts: PodCounts, original?: string) => Promise<boolean>;
     /** Tells the app that a post was deleted, as its own server says (410 or a Tombstone; a 404 can mean other things). */
     gone?: (uri: string) => Promise<void>;
     logger?: { info(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
@@ -190,7 +195,7 @@ export class CountsRefresh {
       const key = `discovery:counts-read:v1:${createHash("sha256").update(uri).digest("base64url")}`;
       if ((await this.deps.redis.set(key, "1", "EX", CLAIM_SECONDS, "NX")) !== "OK") return false;
       const found = await (this.deps.isOurs(uri) ? readPodCounts(this.deps.ownAp, uri, this.deps.originals) : this.readOther(uri));
-      return found ? await this.deps.pass(found.post, found.counts) : false;
+      return found ? await this.deps.pass(found.post, found.counts, ...(found.original ? [found.original] : [])) : false;
     } catch (error) {
       this.deps.logger?.warn("post counts: could not be read", { error: error instanceof Error ? error.message : String(error) });
       return false;

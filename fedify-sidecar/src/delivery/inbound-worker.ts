@@ -2625,9 +2625,11 @@ export class InboundWorker {
   /**
    * A post of one of our Pods, read from it, with what it collected there: for Memory only, since our own posts reach
    * search as they are committed. `onlyIfKnown`: just the counts, for a post Memory has, which can then be from any
-   * server. True when Memory took it.
+   * server. `original`: where the post was before its author moved here, as the Pod confirmed; Memory shows that
+   * thread with this one. True when Memory took it.
    */
-  async passOwnPost(post: Record<string, unknown>, counts: PodCounts, options: { onlyIfKnown: boolean }): Promise<boolean> {
+  async passOwnPost(post: Record<string, unknown>, counts: PodCounts, options: { onlyIfKnown: boolean; original?: string }): Promise<boolean> {
+    const original = options.original ? { original: options.original } : {};
     const verdict = typeof post["id"] === "string" ? verifyOriginPost(post["id"], post) : null;
     if (options.onlyIfKnown) {
       // A Pod keeps no audience on a post that an app sent without its Create. It was read without any rights, and only
@@ -2635,12 +2637,12 @@ export class InboundWorker {
       const unaddressed = verdict?.ok === false && verdict.reason === "not-public" && post["to"] === undefined && post["cc"] === undefined;
       if (!verdict?.ok && !unaddressed) return false;
       const { id, type, attributedTo, updated } = post;
-      return this.forwardToMemory({ type: "Create", object: { id, type, attributedTo, ...(typeof updated === "string" ? { updated } : {}) } }, { requestId: `counts:${String(id)}`, source: "own-post", counts, onlyIfKnown: true });
+      return this.forwardToMemory({ type: "Create", object: { id, type, attributedTo, ...(typeof updated === "string" ? { updated } : {}) } }, { requestId: `counts:${String(id)}`, source: "own-post", counts, onlyIfKnown: true, ...original });
     }
     if (!verdict?.ok) return false;
     const requestId = `own:${verdict.post.objectId}`;
     if (await this.conversationBackfillSink(requestId).screen(verdict.post)) return false;
-    return this.forwardToMemory(originFetchedCreate(verdict.post), { requestId, source: "own-post", counts });
+    return this.forwardToMemory(originFetchedCreate(verdict.post), { requestId, source: "own-post", counts, ...original });
   }
 
   /**
@@ -2667,7 +2669,7 @@ export class InboundWorker {
    */
   private async forwardToMemory(
     activity: Record<string, unknown>,
-    options: { requestId: string; source: string; counts?: PodCounts | null; onlyIfKnown?: boolean; onAnswer?: (answer: Record<string, unknown>) => void },
+    options: { requestId: string; source: string; counts?: PodCounts | null; onlyIfKnown?: boolean; original?: string; onAnswer?: (answer: Record<string, unknown>) => void },
   ): Promise<boolean> {
     const url = this.config.apRemoteWebhookUrl;
     const secret = this.config.apRemoteWebhookSecret ?? "";
@@ -2686,6 +2688,7 @@ export class InboundWorker {
       }
       // Memory then takes the counts of a post it has, and leaves any other alone.
       if (options.onlyIfKnown) headers["x-counts-only"] = "1";
+      if (options.original) headers["x-original-post"] = options.original;
       const webhookResponse = await request(url, {
         method: "POST",
         headers,
