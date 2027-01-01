@@ -717,13 +717,13 @@ function normalizePreviewText(value: string | null | undefined): string | null {
  * Reading rules (GoToSocial's interaction controls):
  *   canReply, from everyone its automaticApproval lists:
  *     absent or empty               → "everyone" (default)
- *     Public                        → "everyone"
+ *     Public, in any spelling       → "everyone"
  *     a followers collection        → "followers"
  *     a following collection        → "following"
  *     others besides the author     → "mentioned"
  *     the author alone, or only a manualApproval → "nobody"
  *   canQuote:
- *     Public                        → "everyone" (default)
+ *     Public, in any spelling       → "everyone" (default)
  *     anything else, or empty       → "nobody"
  */
 export function parseApInteractionPolicy(
