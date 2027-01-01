@@ -4,7 +4,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MediaFederationBlocks } from '../src/remote/federationBlocks.ts';
+import { MediaFederationBlocks, readOnceConnected } from '../src/remote/federationBlocks.ts';
 import { RemoteMediaCache } from '../src/remote/remoteMediaCache.ts';
 
 const snapshot = JSON.stringify({
@@ -129,4 +129,50 @@ test('does not show a saved file from a server blocked since, nor one posted by 
   assert.equal(await cache.isBlocked('https://files.bad.social/a.jpg'), true);
   assert.equal(await cache.isBlocked('https://cdn.example/a.jpg', null, 'https://bad.social/users/a'), true);
   assert.equal(await cache.isBlocked('https://cdn.example/a.jpg', null, 'did:plc:abc'), false);
+});
+
+test('the first file after a start is checked: reads made while the client connects wait for it', async () => {
+  const values = reader({ mode: 'enforce', version: '3', 'enforce-after': '2026-01-01T00:00:00Z', snapshot });
+  let connects = 0;
+  const client = {
+    isOpen: false,
+    ready: false,
+    // As node-redis does: open at once, readable only later.
+    async connect() {
+      connects += 1;
+      this.isOpen = true;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      this.ready = true;
+    },
+    async get(key: string) {
+      if (!this.ready) throw new Error('The client is offline');
+      return values(key);
+    }
+  };
+  const blocks = new MediaFederationBlocks(readOnceConnected(client), () => Date.parse('2026-12-21T00:00:00Z'));
+  assert.equal(await blocks.rejectsMediaFrom('bad.social'), true);
+  assert.equal(connects, 1);
+});
+
+test('a first read that fails is tried again within a second or so, a later one at the usual pace', async () => {
+  let now = Date.parse('2026-12-21T00:00:00Z');
+  let down = true;
+  let reads = 0;
+  const values = reader({ mode: 'enforce', version: '3', 'enforce-after': '2026-01-01T00:00:00Z', snapshot });
+  const blocks = new MediaFederationBlocks(async (key) => {
+    reads += 1;
+    if (down) throw new Error('down');
+    return values(key);
+  }, () => now);
+  assert.equal(await blocks.rejectsMediaFrom('bad.social'), false);
+  down = false;
+  now += 1_500;
+  assert.equal(await blocks.rejectsMediaFrom('bad.social'), true);
+  down = true;
+  now += 31_000;
+  assert.equal(await blocks.rejectsMediaFrom('bad.social'), true);
+  const before = reads;
+  now += 1_500;
+  assert.equal(await blocks.rejectsMediaFrom('bad.social'), true);
+  assert.equal(reads, before);
 });

@@ -17,6 +17,8 @@ const PREFIX = 'federation:blocks:v1';
 const RELOAD_MS = 30_000;
 /** A media fetch never waits longer than this on the policy store; it goes on with what was last read. */
 const READ_WAIT_MS = 2_000;
+/** Until the lists have been read once, a failed read is tried again this soon. */
+const FIRST_READ_RETRY_MS = 1_000;
 const MISSING_SAID_EVERY_MS = 60 * 60_000;
 /** As in the sidecar: lists apply once the report window's review ran, or 10 minutes after the window. */
 const REVIEW_FAILSAFE_MS = 10 * 60_000;
@@ -52,7 +54,8 @@ export class MediaFederationBlocks {
   private mode = 'off';
   private enforceAfter = Number.POSITIVE_INFINITY;
   private windowReviewed = false;
-  private checkedAt = 0;
+  private checkedAt = Number.NEGATIVE_INFINITY;
+  private unreadable = false;
   private missingSaidAt = Number.NEGATIVE_INFINITY;
   private loading: Promise<void> | null = null;
 
@@ -95,11 +98,16 @@ export class MediaFederationBlocks {
     logger.info({ version: this.version, servers: this.entries.size, mode: this.mode }, 'federation-blocks-loaded');
   }
 
-  private async fresh(): Promise<void> {
-    if (this.now() - this.checkedAt < RELOAD_MS) return;
+  /** Reads the lists when they are due. A process calls it as it starts, so its first file is checked too. */
+  async fresh(): Promise<void> {
+    if (this.now() - this.checkedAt < (this.version < 0 && this.unreadable ? FIRST_READ_RETRY_MS : RELOAD_MS)) return;
     if (!this.loading) {
       this.loading = this.reload()
+        .then(() => {
+          this.unreadable = false;
+        })
         .catch((error) => {
+          this.unreadable = true;
           logger.warn({ error: error instanceof Error ? error.message : String(error) }, 'federation-blocks-unreadable');
         })
         .finally(() => {
@@ -139,6 +147,21 @@ export class MediaFederationBlocks {
   }
 }
 
+/** Reads through a client that connects on first use. Reads made while it connects wait for it. */
+export function readOnceConnected(client: { isOpen: boolean; connect(): Promise<unknown>; get(key: string): Promise<string | null> }): ReadKey {
+  let connecting: Promise<unknown> | null = null;
+  return async (key) => {
+    // A client counts as open from the moment it starts to connect, before it can be read.
+    if (!client.isOpen && !connecting) {
+      connecting = client.connect().finally(() => {
+        connecting = null;
+      });
+    }
+    if (connecting) await connecting;
+    return client.get(key);
+  };
+}
+
 let shared: MediaFederationBlocks | null = null;
 
 /** One reader per process, on its own Redis connection (opened on first use). */
@@ -156,15 +179,6 @@ export function mediaFederationBlocks(): MediaFederationBlocks {
   client.on('error', (err) => logger.warn({ err }, 'federation-blocks-redis-error'));
   // A reader of its own: it never keeps a process running that is otherwise done (a script, a test, a shutdown).
   client.unref();
-  let connecting: Promise<unknown> | null = null;
-  shared = new MediaFederationBlocks(async (key) => {
-    if (!client.isOpen) {
-      connecting ??= client.connect().finally(() => {
-        connecting = null;
-      });
-      await connecting;
-    }
-    return client.get(key);
-  });
+  shared = new MediaFederationBlocks(readOnceConnected(client));
   return shared;
 }

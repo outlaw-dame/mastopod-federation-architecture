@@ -1,4 +1,5 @@
 import { logger } from '../logger';
+import { mediaFederationBlocks } from '../remote/federationBlocks';
 import { WORKER_MODULES, selectWorkers } from './workerSelection';
 import { objectStoreSettingsShape } from '../storage/credentialShape';
 
@@ -14,6 +15,8 @@ logger.info({ workers }, 'media-workers-starting');
 // Lengths and character classes only, never the keys: an R2 key pair that R2
 // refuses with SignatureDoesNotMatch shows up here as the wrong shape.
 logger.info(objectStoreSettingsShape(), 'object-store-settings-shape');
+// Before the first file is fetched, and so that a missing list shows in the log at every start.
+await mediaFederationBlocks().fresh();
 for (const name of workers) {
   // Each module starts its worker loop when imported.
   await import(WORKER_MODULES[name]);
