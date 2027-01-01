@@ -36,7 +36,9 @@ export interface RemoteFetchSignature {
  *   6. must come from the origin it claims: an object whose `id` is on
  *      another origin is fetched again from that `id`, as Mastodon does. RDF
  *      text has no `id` to check, so it must come from the origin asked for;
- *   7. is refused when the object's author (the actor itself, or its
+ *   7. is refused when it is a post with words this server keeps out (left out, in
+ *      a collection page), as it would be if its server had sent it here;
+ *   8. is refused when the object's author (the actor itself, or its
  *      `attributedTo`/`actor`) is blocked or matched by a subject rule, so a
  *      suspended account's posts can't be read by URL either.
  *
@@ -146,6 +148,12 @@ export interface RemoteFetchDeps {
    * request either way.
    */
   screenAuthors?: boolean;
+  /**
+   * Whether a post this service read holds something this server keeps out (its listed words). Asked about a post
+   * that is the document itself, which then is refused, and about each post embedded in a collection page, which
+   * then is left out. Not asked with screenAuthors off: that caller screens every post itself.
+   */
+  refusesPost?(post: Record<string, unknown>): Promise<boolean>;
   cache?: RemoteFetchCache;
   instanceActorUri: string;
   userAgent: string;
@@ -549,6 +557,7 @@ export class RemoteFetchService {
         if (verdict === "too-many") return tooMany;
         if (verdict) return verdict;
       }
+      if (await this.holdsRefusedPost(node)) return { ok: false, status: 403, reason: "policy" };
     }
 
     // Collection pages, wherever they sit (the document itself, an embedded
@@ -564,7 +573,7 @@ export class RemoteFetchService {
         if (verdict === "too-many") throw TOO_MANY;
         if (verdict) return false;
       }
-      return true;
+      return !(await this.holdsRefusedPost(item));
     };
     const filterItems = async (value: unknown): Promise<unknown> => {
       if (Array.isArray(value)) {
@@ -603,6 +612,12 @@ export class RemoteFetchService {
       throw error;
     }
     return filtered ? { ...result, body } : result;
+  }
+
+  /** The post itself, or the post an activity embeds. A link or a profile holds none. */
+  private async holdsRefusedPost(node: unknown): Promise<boolean> {
+    if (!this.deps.refusesPost || !node || typeof node !== "object" || Array.isArray(node)) return false;
+    return this.deps.refusesPost(node as Record<string, unknown>);
   }
 
 }

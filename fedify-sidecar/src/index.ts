@@ -87,6 +87,8 @@ import { createDiscovery, discoveryAppView, outsideList } from "./discovery/crea
 import { PackIndex } from "./discovery/PackIndex.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
 import { registerConversationRefreshRoute, registerCountsRefreshRoute } from "./federation/conversation-backfill/routes.js";
+import { registerInboundScreenRoute } from "./delivery/inbound-screen-route.js";
+import { ListsInForce, registerListsInForceRoute } from "./admin/moderation/lists-in-force.js";
 import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
 import { FederationBlockService } from "./federation-blocks/FederationBlockService.js";
 import { resolveFederationBlocklistConfig } from "./federation-blocks/config.js";
@@ -930,6 +932,7 @@ let mrfAdminStore: MRFAdminStore | null = null;
 let domainReputationStore: RedisDomainReputationStore | null = null;
 let federationBlockService: FederationBlockService | null = null;
 let contentTermScreen: ContentTermScreen | null = null;
+let listsInForce: ListsInForce | null = null;
 let blobHolderSource: BlobHolderSource | null = null;
 /** Reads an ActivityPub author's profile for what they allow (AuthorChoice); set once this server can fetch. */
 let readAuthor: ApReader["fetch"] | null = null;
@@ -1530,6 +1533,7 @@ async function main() {
         maxBytes: opts.maxBytes,
         timeoutMs: opts.timeoutMs,
         ...(opts.screenAuthors === false ? { screenAuthors: false } : {}),
+        refusesPost: (post) => (contentTermScreen ??= startContentTermScreen()).refusesRead(post),
       });
     };
     let authorReads: RemoteFetchService | null = null;
@@ -2951,6 +2955,7 @@ async function main() {
         isDomainBlocked: (host) => isExcludedFromDiscovery(host)
           ? Promise.resolve(true)
           : queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+        isDomainSuspended: (host) => queue ? queue.isDomainBlocked(host) : Promise.resolve(isFederationSuspended(host)),
         isSubjectRefused: async ({ url, actorUri, originHost }) => {
           const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
             activityId: url,
@@ -3181,6 +3186,23 @@ async function main() {
     // Server-wide domain blocks, read by the Pod provider (starter packs drop accounts on blocked domains).
     if (config.sidecarToken) {
       registerServerDomainBlockRoute(app, { sidecarToken: config.sidecarToken, getStore: () => mrfAdminStore, logger });
+      listsInForce = new ListsInForce({
+        blocks: () => federationBlockService,
+        words: () => (contentTermScreen ??= startContentTermScreen()),
+        store: () => mrfAdminStore,
+        logger,
+      });
+      registerListsInForceRoute(app, { sidecarToken: config.sidecarToken, lists: listsInForce });
+      listsInForce.start();
+      // What another server delivers straight to a Pod gets the checks of the inbound worker.
+      if (inboundWorker) {
+        const worker = inboundWorker;
+        registerInboundScreenRoute(app, {
+          sidecarToken: config.sidecarToken,
+          screen: (activity, actorUri, requestId) => worker.screenDelivered(activity, actorUri, requestId),
+          logger,
+        });
+      }
       // Starter packs written to the curator's own ATProto repo (list, list items, starterpack), called by the Pod
       // provider. ENABLE_STARTER_PACK_ATPROTO_SYNC=false answers every pack "skipped".
       registerStarterPackAtSyncRoute(app, {
@@ -6327,6 +6349,7 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
     }
 
     // After the workers that screen posts have stopped: write the last content-term counts.
+    listsInForce?.stop();
     if (contentTermScreen) {
       await contentTermScreen.stop();
       logger.info("Content term counts flushed");

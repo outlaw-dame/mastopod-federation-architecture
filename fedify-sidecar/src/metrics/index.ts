@@ -288,9 +288,16 @@ export const federationBlockDecisions = new Counter({
   registers: [registry],
 });
 
+export const moderationListsInForce = new Gauge({
+  name: "fedify_moderation_lists_in_force",
+  help: "1 while this server's block lists (server-blocks) or listed words (words) are loaded and enforced, 0 when they are not",
+  labelNames: ["list"] as const,
+  registers: [registry],
+});
+
 export const contentTermDecisions = new Counter({
   name: "fedify_content_term_decisions_total",
-  help: "Posts matched by a content term, by tier, source (ap, at, local) and outcome (rejected, would-reject, other-use, unjudged)",
+  help: "Posts matched by a content term, by tier, source (ap, at, local, read) and outcome (rejected, would-reject, other-use, unjudged)",
   labelNames: ["tier", "protocol", "outcome"] as const,
   registers: [registry],
 });
@@ -780,6 +787,7 @@ export const metrics = {
   inboundLatency,
   inboundActivityPubActivities,
   federationBlockDecisions,
+  moderationListsInForce,
   contentTermDecisions,
   contentHarmPosts,
   apRelayHydration,

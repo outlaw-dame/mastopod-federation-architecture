@@ -24,6 +24,7 @@ import {
   resolveContentTermConfig,
   type ContentTermInput,
   type ContentTermMatch,
+  type ContentTermTier,
 } from "./ContentTermFilter.js";
 import { hasPublicSearchOptOut, isPublicPost } from "../utils/searchConsent.js";
 import type { AuthorChoice } from "./AuthorChoice.js";
@@ -33,13 +34,20 @@ import { RedisCounts } from "./RedisCounts.js";
 import { contextOf, TermSense } from "./TermSense.js";
 
 export const CONTENT_TERM_HITS_KEY = "content-terms:v1:hits";
+/** How many words of each kind this server last had, so that a list that is suddenly empty is noticed. */
+export const CONTENT_TERM_SIZES_KEY = "content-terms:v1:sizes";
 const FLUSH_MS = 60_000;
 const REPORT_MS = 60 * 60_000;
 
 /** other-use: a by-use term in a post that isn't sexual. unjudged: the model couldn't be asked. */
 const OUTCOMES = ["rejected", "would-reject", "other-use", "unjudged"] as const;
 export type ContentTermOutcome = (typeof OUTCOMES)[number];
-type Source = "ap" | "at" | "local";
+/** read: a post this server fetched by its address (an opened link, a boost, a thread, an old post). */
+type Source = "ap" | "at" | "local" | "read";
+
+const TIER_NAMES: Record<ContentTermTier, string> = {
+  always: "words always kept out", "by-use": "words kept out by their use", general: "counted words",
+};
 
 export interface ContentTermDecision {
   moduleId: "content-terms";
@@ -82,7 +90,7 @@ export class ContentTermScreen {
 
   constructor(
     readonly filter: ContentTermFilter,
-    private readonly redis: Pick<Redis, "hincrby" | "hgetall"> | null = null,
+    private readonly redis: Pick<Redis, "hincrby" | "hgetall" | "hset"> | null = null,
     private readonly sense: Pick<TermSense, "isSexual"> | null = null,
     private readonly harm: HarmCheck | null = null,
   ) {
@@ -122,6 +130,49 @@ export class ContentTermScreen {
     this.reportTimer.unref?.();
   }
 
+  /** How many words keep a post out on their own, how many by their use, and how many are only counted. */
+  inForce(): { enforced: number; byUse: number; counted: number } {
+    const { filter } = this;
+    const of = (tier: ContentTermTier) => filter.config.mode === "off" ? 0 : filter.terms.filter((term) => term.tier === tier).length;
+    const general = of("general");
+    const enforced = filter.config.mode === "enforce";
+    return {
+      enforced: of("always") + (enforced ? general : 0),
+      byUse: filter.config.byUseMode === "enforce" ? of("by-use") : 0,
+      counted: enforced ? 0 : general,
+    };
+  }
+
+  /**
+   * What stands in the way of the listed words, in words. An operator without a list has no problem; one whose list
+   * was there before and is gone does, until they set it again or say CONTENT_TERMS_MODE=off.
+   */
+  async problems(): Promise<string[]> {
+    if (this.filter.config.mode === "off") return [];
+    const found = new Set<string>();
+    const now: Record<ContentTermTier, number> = { always: 0, "by-use": 0, general: 0 };
+    for (const { tier } of this.filter.terms) now[tier] += 1;
+    const tiers = Object.keys(now) as ContentTermTier[];
+    if (this.redis) {
+      const before = await this.redis.hgetall(CONTENT_TERM_SIZES_KEY);
+      const had = (tier: ContentTermTier) => Number(before[tier]) || 0;
+      // Words moved from one kind to another leave the total as it was.
+      const fewer = this.filter.terms.length < tiers.reduce((sum, tier) => sum + had(tier), 0);
+      for (const tier of tiers) {
+        if (fewer && now[tier] === 0 && had(tier) > 0) found.add(`the list of ${TIER_NAMES[tier]} is empty and held ${had(tier)} before`);
+      }
+      if (found.size === 0) await this.redis.hset(CONTENT_TERM_SIZES_KEY, ...tiers.flatMap((tier) => [tier, String(now[tier])]));
+    }
+    // One listed word is looked up the way a post is read, plain and disguised.
+    const sample = this.filter.terms.find((term) => this.filter.isEnforced(term.tier));
+    if (sample) {
+      for (const text of [sample.key, `${sample.key.slice(0, 1)}\u200b${sample.key.slice(1)}`]) {
+        if (!this.filter.match({ texts: [text] })?.enforced) found.add("a listed word is not kept out");
+      }
+    }
+    return [...found];
+  }
+
   /** Stops the timers and writes what hasn't been written yet (a restart loses no counts). */
   async stop(): Promise<void> {
     if (this.flushTimer) clearInterval(this.flushTimer);
@@ -159,6 +210,12 @@ export class ContentTermScreen {
     return this.screen(activityPubTermFields(activity), "local", activityId, false, actorUri ? publicPostBy(activity, actorUri) : null);
   }
 
+  /** Whether a fediverse post read by its address is kept out. */
+  async refusesRead(post: Record<string, unknown>): Promise<boolean> {
+    const id = typeof post["id"] === "string" ? post["id"] : "";
+    return (await this.screen(activityPubTermFields(post), "read", id, false))?.appliedAction === "reject";
+  }
+
   /** A post from someone's public ATProto repo. */
   screenAtproto(record: Record<string, unknown> | null, text: string | null, hashtags: readonly string[], activityId: string, did: string | null = null):
     Promise<ContentTermDecision | null> {
@@ -171,7 +228,7 @@ export class ContentTermScreen {
     fields: ContentTermInput, source: Source, activityId: string, adult: boolean, publicPost: Pick<HarmPost, "author" | "actor"> | null = null,
   ): Promise<ContentTermDecision | null> {
     const decision = await this.screenTerms(fields, source, activityId, adult);
-    if (publicPost && decision?.appliedAction !== "reject") this.harm?.note({ ...fields, ...publicPost, source });
+    if (publicPost && source !== "read" && decision?.appliedAction !== "reject") this.harm?.note({ ...fields, ...publicPost, source });
     return decision;
   }
 

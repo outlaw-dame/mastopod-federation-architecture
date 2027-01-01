@@ -61,6 +61,8 @@ export type FetchAdmission = 'ok' | 'host-rate' | 'global-rate' | 'recently-fail
 export type RemoteAssetRemover = (sha256: string) => Promise<void>;
 
 export interface RemoteMediaCacheOptions {
+  /** Whether the provider blocks this server (remote/federationBlocks.ts). */
+  rejectsHost?: (hostname: string) => Promise<boolean>;
   retentionDays: number;
   keyPrefix?: string;
   now?: () => number;
@@ -108,12 +110,20 @@ export function remoteAccountId(account: string): string {
   return createHash('sha256').update(normalizeRemoteAccount(account)).digest('hex');
 }
 
+function hostOf(value: string): string | null {
+  try {
+    return new URL(value).hostname || null;
+  } catch {
+    return null;
+  }
+}
+
 export class RemoteMediaCache {
   private readonly prefix: string;
   private readonly retentionMs: number;
   private readonly now: () => number;
 
-  constructor(private readonly store: RemoteCacheStore, options: RemoteMediaCacheOptions) {
+  constructor(private readonly store: RemoteCacheStore, private readonly options: RemoteMediaCacheOptions) {
     this.prefix = options.keyPrefix ?? 'media:remote';
     this.retentionMs = Math.max(1, options.retentionDays) * DAY_MS;
     this.now = options.now ?? Date.now;
@@ -297,8 +307,15 @@ export class RemoteMediaCache {
     return (await this.store.get(this.key('blocked', 'sha', sha256))) !== null;
   }
 
-  /** Taken down by URL, by content hash (processed or original), or through a suspended account that posted it. */
+  /**
+   * Taken down by URL, by content hash (processed or original), or through a suspended account that posted it; or on
+   * a server the provider blocks, whose files saved before the block aren't shown either.
+   */
   async isBlocked(sourceUrl: string, sha256?: string | null, account?: string | null): Promise<boolean> {
+    for (const from of [sourceUrl, account]) {
+      const host = from && this.options.rejectsHost ? hostOf(from) : null;
+      if (host && (await this.options.rejectsHost!(host))) return true;
+    }
     const id = remoteSourceId(sourceUrl);
     if ((await this.store.get(this.key('blocked', 'url', id))) !== null) return true;
     if (sha256 && (await this.store.get(this.key('blocked', 'sha', sha256))) !== null) return true;

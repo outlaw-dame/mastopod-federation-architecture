@@ -14,6 +14,7 @@
  * The very first successful refresh starts a report window (30 min by default): matches are counted as
  * "would block" and listed in the admin report, then enforcement starts by itself.
  */
+import { createHash } from "node:crypto";
 import type { Redis } from "ioredis";
 import { logger } from "../utils/logger.js";
 import type { BlockListSource, FederationBlocklistConfig } from "./config.js";
@@ -25,7 +26,7 @@ import {
   type CompiledBlockSnapshot,
 } from "./FederationBlockSet.js";
 import { blockListHostname, parseMastodonBlockList, type ParsedBlockRow } from "./mastodonCsv.js";
-import { installFederationBlockSet, type BlockCheckPoint } from "./active.js";
+import { installFederationBlockSet, isFederationSuspended, type BlockCheckPoint } from "./active.js";
 
 export const FEDERATION_BLOCKS_PREFIX = "federation:blocks:v1";
 export const FEDERATION_PEERS_KEY = "federation:peers:v1";
@@ -48,6 +49,8 @@ const KEYS = {
   windowReviewed: `${FEDERATION_BLOCKS_PREFIX}:window-reviewed`,
   hits: `${FEDERATION_BLOCKS_PREFIX}:hits`,
   lock: `${FEDERATION_BLOCKS_PREFIX}:refresh-lock`,
+  /** Fingerprint of the settings the last refresh compiled with. */
+  configured: `${FEDERATION_BLOCKS_PREFIX}:configured`,
   lastRefresh: `${FEDERATION_BLOCKS_PREFIX}:last-refresh`,
 };
 
@@ -61,6 +64,8 @@ const LOCK_TTL_MS = 5 * 60_000;
 /** A list that loses more than this share of its rows in one refresh keeps its last good copy. */
 const MAX_SHRINK_RATIO = 0.5;
 const SHRINK_GUARD_MIN_ROWS = 20;
+/** A list not read for this long is reported: its publisher may have moved it. */
+const MAX_LIST_AGE_MS = 3 * 24 * 3_600_000;
 const BOOTSTRAP_OUTBOUND_SCAN = 20_000;
 /** The report window's end recompiles this long before enforcement, with the relationships seen during it. */
 const REVIEW_FAILSAFE_MS = 10 * 60_000;
@@ -229,7 +234,9 @@ export class FederationBlockService {
     this.install();
     await this.reloadIfChanged(true).catch((error) => this.logError("load", error));
     const lastRefresh = Number(await this.redis.get(KEYS.lastRefresh).catch(() => null));
-    if (!Number.isFinite(lastRefresh) || this.now() - lastRefresh >= this.config.refreshIntervalMs) {
+    // Lists, severities or the allow list set differently since the last refresh apply now, not at the next one.
+    const changed = (await this.redis.get(KEYS.configured).catch(() => null)) !== this.fingerprint();
+    if (!lastRefresh || changed || this.now() - lastRefresh >= this.config.refreshIntervalMs) {
       void this.refresh().catch((error) => this.logError("refresh", error));
     }
     const jitter = Math.floor(Math.random() * 60_000);
@@ -239,6 +246,12 @@ export class FederationBlockService {
       setInterval(() => void this.flushHits().catch(() => undefined), HIT_FLUSH_MS),
     );
     for (const timer of this.timers) timer.unref?.();
+  }
+
+  /** What the compiled set depends on besides the lists' own contents. */
+  private fingerprint(): string {
+    const { sources, allow, exactOnly, mode } = this.config;
+    return createHash("sha256").update(JSON.stringify([sources, allow, exactOnly, mode, this.ownHosts])).digest("hex");
   }
 
   stop(): void {
@@ -334,6 +347,7 @@ export class FederationBlockService {
       }
       const compiled = await this.compile(states);
       await this.redis.set(KEYS.lastRefresh, String(this.now()));
+      await this.redis.set(KEYS.configured, this.fingerprint());
       await this.reloadIfChanged(true);
       logger.info("Federation block lists refreshed", {
         version: compiled.version,
@@ -358,6 +372,13 @@ export class FederationBlockService {
       logger.warn("Federation block list kept its last good copy", { source: source.id, error });
       return { state, outcome: { id: source.id, ok: false, rows: previous.rows.length, error, kept: true } };
     };
+    if (source.domains) {
+      const rows = source.domains.map((domain) => blockListHostname(domain)).filter((domain): domain is string => domain !== null)
+        .map((domain) => ({ domain, severity: source.severity, rejectMedia: source.severity === "suspend" }) as ParsedBlockRow);
+      const state: StoredSourceState = { id: source.id, rows, fetchedAt: attemptAt, lastAttemptAt: attemptAt };
+      await this.redis.set(KEYS.source(source.id), JSON.stringify(state));
+      return { state, outcome: { id: source.id, ok: true, rows: rows.length } };
+    }
     try {
       const headers: Record<string, string> = { accept: "text/csv, text/plain;q=0.9, */*;q=0.1" };
       if (!force && previous.etag) headers["if-none-match"] = previous.etag;
@@ -451,15 +472,18 @@ export class FederationBlockService {
     const exactOnly = new Set(this.config.exactOnly);
     const severityOf = new Map(this.config.sources.map((source) => [source.id, source.severity]));
     const merged = new Map<string, CompiledBlockEntry>();
+    const watched = new Map<string, CompiledBlockEntry>();
+    const onlyReports = new Set(this.config.sources.filter((source) => source.mode === "report").map((source) => source.id));
     for (const state of states) {
+      const into = onlyReports.has(state.id) ? watched : merged;
       const severity = severityOf.get(state.id) ?? "suspend";
       for (const row of state.rows) {
         if (row.severity === "noop") continue;
-        const existing = merged.get(row.domain);
+        const existing = into.get(row.domain);
         const rowSeverity: BlockSeverity = severity === "suspend" ? "suspend" : "silence";
         const rejectMedia = rowSeverity === "suspend" || row.rejectMedia;
         if (!existing) {
-          merged.set(row.domain, {
+          into.set(row.domain, {
             domain: row.domain,
             severity: rowSeverity,
             rejectMedia,
@@ -488,7 +512,10 @@ export class FederationBlockService {
 
     const allow = await this.allowedHosts();
     const allowSet = new FederationBlockSet({ version: 0, compiledAt: "", entries: [], allow });
-    for (const domain of [...merged.keys()]) if (allowSet.isAllowed(domain)) merged.delete(domain);
+    for (const blocks of [merged, watched]) {
+      for (const domain of [...blocks.keys()]) if (allowSet.isAllowed(domain)) blocks.delete(domain);
+    }
+    for (const domain of [...watched.keys()]) if (merged.has(domain)) watched.delete(domain);
 
     // Held for review: a list block (not a manual one) that is new and would cut a relationship.
     const [known, approved, heldRaw, relationships] = await Promise.all([
@@ -541,7 +568,7 @@ export class FederationBlockService {
     }
     // Held entries whose block went away (the list dropped it, or it is now allowed) are released, and an
     // approval lapses once its domain leaves the lists, so a later return is reviewed again.
-    const listed = new Set(states.flatMap((state) => state.rows.map((row) => row.domain)));
+    const listed = new Set(states.flatMap((state) => (onlyReports.has(state.id) ? [] : state.rows.map((row) => row.domain))));
     for (const domain of [...held.keys()]) {
       if (!listed.has(domain) || allowSet.isAllowed(domain)) held.delete(domain);
     }
@@ -578,6 +605,7 @@ export class FederationBlockService {
       entries: [...merged.values()].sort((left, right) => left.domain.localeCompare(right.domain)),
       allow,
       reviewed: enforcementDue,
+      watched: [...watched.values()].sort((left, right) => left.domain.localeCompare(right.domain)),
     };
     await this.redis.set(FEDERATION_BLOCKS_SNAPSHOT_KEY, JSON.stringify(snapshot));
     // Kept for status only; readers go by the snapshot's own reviewed flag.
@@ -587,7 +615,44 @@ export class FederationBlockService {
       silence: snapshot.entries.filter((entry) => entry.severity === "silence").length,
       held: held.size,
     };
+    if (watched.size > 0) {
+      // The choice whether to enforce such a list rests on this: whom it would cut off.
+      const cut = [...new Set(relationships)].filter((host) => !allowSet.isAllowed(host) &&
+        [...watched.values()].some((entry) => coveredBy(host, entry.domain, entry.exactOnly)));
+      logger.info("Federation block lists that only report", {
+        sources: [...onlyReports].join(","), servers: watched.size, knownServers: relationships.length,
+        wouldCutOff: cut.length, which: cut.slice(0, 50).join(","),
+      });
+    }
     return { version, counts, newlyHeld };
+  }
+
+  /** What stands in the way of the lists, in words; none while they do their work. */
+  async problems(): Promise<string[]> {
+    if (this.config.mode !== "enforce") return [];
+    const found: string[] = [];
+    if (this.current.size === 0) found.push("no server is blocked: the block lists are empty or did not load");
+    else if (!this.isEnforcing()) {
+      const waiting = this.enforceAfterMs !== null && this.now() < this.enforceAfterMs + REVIEW_FAILSAFE_MS;
+      if (!waiting) found.push("server blocks are loaded but not enforced");
+    }
+    for (const source of this.config.sources) {
+      const state = parseJson<StoredSourceState>(await this.redis.get(KEYS.source(source.id)));
+      if (!state || state.rows.length === 0) found.push(`block list ${source.id} holds no servers${state?.lastError ? ` (${state.lastError})` : ""}`);
+      else if (!source.domains && this.now() - Date.parse(state.fetchedAt ?? "") > MAX_LIST_AGE_MS) {
+        found.push(`block list ${source.id} was last read on ${state.fetchedAt} (${state.lastError ?? "no answer since"})`);
+      }
+    }
+    // One listed server is looked up the way a delivery is.
+    const sample = this.current.list().find((entry) => entry.severity === "suspend");
+    if (sample && this.isEnforcing() && !isFederationSuspended(sample.domain)) found.push("a listed server is not refused");
+    return found;
+  }
+
+  counts(): { suspend: number; silence: number; enforcing: boolean } {
+    const entries = this.current.list();
+    const suspend = entries.filter((entry) => entry.severity === "suspend").length;
+    return { suspend, silence: entries.length - suspend, enforcing: this.isEnforcing() };
   }
 
   private noteHit(match: BlockMatch, point: BlockCheckPoint, enforced: boolean): void {
@@ -622,6 +687,7 @@ export class FederationBlockService {
           name: source.name,
           url: source.url,
           severity: source.severity,
+          mode: source.mode ?? "enforce",
           rows: state?.rows.length ?? 0,
           skipped: state?.skipped ?? 0,
           fetchedAt: state?.fetchedAt ?? null,

@@ -453,7 +453,9 @@ export class PeopleSearch {
   }
 
   private async screened(people: FoundPerson[]): Promise<FoundPerson[]> {
-    const refused = await Promise.all(people.map((person) => screenRefuses(this.deps.screen, identityOf(person), this.deps.logger)));
+    const refused = await Promise.all(people.map((person) => screenRefuses(this.deps.screen, identityOf(person), this.deps.logger,
+      // An account whose address was typed is not being suggested: a limited server's is shown then, a blocked one's never.
+      { handle: person.handle, askedFor: person.exact })));
     return people.filter((_, index) => !refused[index]);
   }
 

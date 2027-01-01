@@ -36,6 +36,8 @@ import type { AtResyncIntake } from './AtIngressResyncQueue.js';
 import type { AtResyncProcessor, AtResyncReplay, AtResyncResult } from './AtIngressResyncWorker.js';
 import type { AtCrossSourceCommitDedupe } from './AtCrossSourceCommitDedupe.js';
 import { metrics } from '../../metrics/index.js';
+import { isFederationLimited, isFederationSuspended } from '../../federation-blocks/active.js';
+import { bridgedRecordHost } from '../../federation-blocks/bridged.js';
 import { AtIngressEventClassifier } from './AtIngressEventClassifier.js';
 import { AtIngressAuditPublisher } from './AtIngressAuditPublisher.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
@@ -45,7 +47,7 @@ import type {
   AtIngressRelevanceDecision,
   AtIngressRelevancePolicy,
 } from './AtIngressRelevancePolicy.js';
-import { LONG_FORM_DOCUMENT_COLLECTIONS, STARTER_PACK_REASON, TOPIC_SAMPLE_REASON } from './AtIngressRelevancePolicy.js';
+import { FOLLOWED_TAG_REASON, LONG_FORM_DOCUMENT_COLLECTIONS, STARTER_PACK_REASON, TOPIC_SAMPLE_REASON } from './AtIngressRelevancePolicy.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -194,6 +196,11 @@ type FrameOutcome = 'handled' | 'failed' | 'deferred' | 'needs_resync';
 const FOLLOWED_REPO: AtIngressRelevanceDecision = {
   relevant: true, scope: 'author', reason: 'followed_or_local_external',
 };
+
+/** Why a post nobody here follows or was named in is taken: a sample for feeds, tags and Explore. */
+const PUBLIC_SAMPLE_REASONS: ReadonlySet<string> = new Set([
+  'standard_site_document', STARTER_PACK_REASON, FOLLOWED_TAG_REASON, TOPIC_SAMPLE_REASON,
+]);
 
 export class DefaultAtIngressVerifier implements AtIngressVerifier, AtResyncProcessor {
   constructor(
@@ -640,6 +647,14 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier, AtResyncProc
     {
       let publishedInteraction = false;
       for (const op of ops) {
+        // A bridged copy of a fediverse post: blocked with the server it came from, and out of public samples with a
+        // limited one. The bridge's own name is allowed, so nothing else would stop it.
+        const copiedFrom = op.record ? bridgedRecordHost(op.record) : null;
+        if (copiedFrom && (isFederationSuspended(copiedFrom) ||
+          (isFederationLimited(copiedFrom) && PUBLIC_SAMPLE_REASONS.has(decision.reason)))) {
+          continue;
+        }
+
         // Content terms on post edits (creates go through the full spam evaluation below).
         if (this.spamEvaluator && op.record && op.action === 'update' && op.collection === 'app.bsky.feed.post') {
           const edited = buildEnvelopeFromAT({ did, collection: op.collection, rkey: op.rkey, record: op.record });

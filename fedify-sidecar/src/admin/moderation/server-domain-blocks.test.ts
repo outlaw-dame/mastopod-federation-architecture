@@ -48,7 +48,7 @@ describe("server-wide domain blocks", () => {
     expect((await get("Bearer wrong-token-x")).statusCode).toBe(401);
     const ok = await get(`Bearer ${TOKEN}`);
     expect(ok.statusCode).toBe(200);
-    expect(ok.json()).toEqual({ domains: ["spam.example"] });
+    expect(ok.json()).toMatchObject({ domains: ["spam.example"], servers: { rejected: ["spam.example"] } });
 
     store = { getModuleConfig: async () => { throw new Error("redis down"); } } as unknown as MRFAdminStore;
     expect((await get(`Bearer ${TOKEN}`)).statusCode).toBe(503);

@@ -17,6 +17,7 @@ const PREFIX = 'federation:blocks:v1';
 const RELOAD_MS = 30_000;
 /** A media fetch never waits longer than this on the policy store; it goes on with what was last read. */
 const READ_WAIT_MS = 2_000;
+const MISSING_SAID_EVERY_MS = 60 * 60_000;
 /** As in the sidecar: lists apply once the report window's review ran, or 10 minutes after the window. */
 const REVIEW_FAILSAFE_MS = 10 * 60_000;
 
@@ -52,6 +53,7 @@ export class MediaFederationBlocks {
   private enforceAfter = Number.POSITIVE_INFINITY;
   private windowReviewed = false;
   private checkedAt = 0;
+  private missingSaidAt = Number.NEGATIVE_INFINITY;
   private loading: Promise<void> | null = null;
 
   constructor(
@@ -65,7 +67,16 @@ export class MediaFederationBlocks {
       this.read(`${PREFIX}:version`),
       this.read(`${PREFIX}:enforce-after`)
     ]);
-    this.mode = mode ?? 'off';
+    // The sidecar writes its mode at every start: without one this isn't the sidecar's Redis, or it was cleared.
+    // What was read before stays in force.
+    if (mode === null) {
+      if (this.now() - this.missingSaidAt >= MISSING_SAID_EVERY_MS) {
+        this.missingSaidAt = this.now();
+        logger.error({ kept: this.entries.size }, 'federation-blocks-missing: set FEDERATION_BLOCKS_REDIS_URL to the sidecar\'s Redis');
+      }
+      return;
+    }
+    this.mode = mode;
     const enforceAfter = rawEnforceAfter ? Date.parse(rawEnforceAfter) : NaN;
     this.enforceAfter = Number.isFinite(enforceAfter) ? enforceAfter : Number.POSITIVE_INFINITY;
     const version = Number(rawVersion ?? 0);
@@ -81,6 +92,7 @@ export class MediaFederationBlocks {
     // The version of the snapshot actually read: if the sidecar bumped the version key before writing the new
     // snapshot, the next poll sees the mismatch and reads again.
     this.version = Number(snapshot.version);
+    logger.info({ version: this.version, servers: this.entries.size, mode: this.mode }, 'federation-blocks-loaded');
   }
 
   private async fresh(): Promise<void> {

@@ -76,6 +76,24 @@ describe("RemoteFetchService", () => {
     expect(requests.at(-1)?.signature).toContain("https://pod.example/alice#main-key");
   });
 
+  it("refuses a post with words this server keeps out, and leaves one out of a collection page, kept answers too", async () => {
+    let listed = "never";
+    const refusesPost = async (post: Record<string, unknown>) => String(post["content"] ?? "").includes(listed);
+    const post = (n: number, content: string) => ({ id: `${base}/posts/${n}`, type: "Note", attributedTo: `${base}/users/bob`, content });
+    routes.set("/posts/1", json(post(1, "a listed word")));
+    routes.set("/outbox", json({ id: `${base}/outbox`, type: "OrderedCollectionPage", orderedItems: [
+      { type: "Create", id: `${base}/posts/1/activity`, actor: `${base}/users/bob`, content: "", object: post(1, "fine") },
+      post(1, "a listed word"), post(2, "fine"), `${base}/posts/3`,
+    ] }));
+    const { svc } = service({ refusesPost });
+    expect((await svc.fetch({ url: `${base}/posts/1` })).ok).toBe(true);
+    listed = "listed word";
+    expect(await svc.fetch({ url: `${base}/posts/1` })).toEqual({ ok: false, status: 403, reason: "policy" });
+    const page = await svc.fetch({ url: `${base}/outbox` });
+    expect(page.ok && (page.body as { orderedItems: unknown[] }).orderedItems).toHaveLength(3);
+    expect((await service({ refusesPost, screenAuthors: false }).svc.fetch({ url: `${base}/posts/1` })).ok).toBe(true);
+  });
+
   it("signs as the instance actor otherwise, and caches only those reads", async () => {
     let hits = 0;
     routes.set("/notes/1", (req, res) => {
