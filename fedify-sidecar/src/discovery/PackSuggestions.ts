@@ -130,7 +130,8 @@ export class PackSuggestions {
     for (const pack of await this.deps.index.candidates(wanted, PER_TERM, MAX_CANDIDATES)) {
       const matched = wanted.filter((tag) => (pack.terms[tag] ?? 0) > 0);
       if (!matched.length || (every && matched.length < wanted.length)) continue;
-      if (!adult && forAdults(pack)) continue;
+      // An ActivityPub pack is judged by what its own server says now (stillPublic), which may no longer be adult.
+      if (!adult && pack.protocol === "at" && forAdults(pack)) continue;
       ranked.push({
         pack,
         match: matched.reduce((sum, tag) => sum + (pack.terms[tag] ?? 0), 0),
@@ -266,6 +267,7 @@ export class PackSuggestions {
     entry.stated = record(answer.body)?.["discoverable"] === true;
     const now = change.pack;
     const adults = forAdults(now);
+    entry.pack = now;
     // Its server need not have told us of a change.
     if (now.sensitive !== pack.sensitive || now.name !== pack.name || now.description !== pack.description) await this.deps.index.upsert(now).catch(() => undefined);
     const found = `${change.pack.members ?? "-"}${entry.stated ? "d" : ""}${adults ? "s" : ""}`;

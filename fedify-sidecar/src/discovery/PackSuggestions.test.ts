@@ -87,7 +87,7 @@ describe("pack suggestions", () => {
       originAnswers: Object.fromEntries([marked, since].map((p) => [p.uri, { ok: true as const, body: origin(p, { name: `#ai ${p.name}`, sensitive: true }) }])),
     });
     expect(await service.suggest(["ai"], 10)).toEqual([]);
-    expect(fetched).toEqual([since.uri]);
+    expect(fetched.sort()).toEqual([marked.uri, since.uri]);
     expect((await service.suggest(["ai"], 10, true)).map((p) => p.uri).sort()).toEqual([marked.uri, since.uri]);
     // From the kept checks and the corrected index.
     expect(await service.suggest(["ai"], 9)).toEqual([]);
@@ -102,6 +102,14 @@ describe("pack suggestions", () => {
     expect(await service.suggest(["ai"], 10)).toEqual([]);
     expect(await service.suggest(["ai"], 9)).toEqual([]);
     expect((await service.suggest(["ai"], 10, true)).map((p) => p.name)).toEqual(["AI art, NSFW"]);
+    expect(fetched).toHaveLength(1);
+  });
+
+  it("gives a pack back to everyone once its own server no longer says it is for adults", async () => {
+    const cleaned = pack({ uri: "https://a.example/u/p", curator: "https://a.example/u", name: "AI art, NSFW", terms: { ai: 3 }, sensitive: true });
+    const { service, fetched } = await setup([cleaned], { originAnswers: { [cleaned.uri]: { ok: true, body: origin(cleaned, { name: "AI art" }) } } });
+    expect((await service.suggest(["ai"], 10)).map((p) => p.name)).toEqual(["AI art"]);
+    expect((await service.suggest(["ai"], 9)).map((p) => p.name)).toEqual(["AI art"]);
     expect(fetched).toHaveLength(1);
   });
 
