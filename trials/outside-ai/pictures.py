@@ -1,5 +1,5 @@
 """Descriptions (alt text) for public research pictures, beside what people wrote of them: COCO Captions and TextCaps (pictures with words on them)."""
-import base64, io, json, sys, time, urllib.request
+import base64, concurrent.futures, io, json, sys, time, urllib.request
 from PIL import Image
 from common import ask, get, models, rows, totals
 
@@ -24,7 +24,7 @@ def llama(picture):
 
 
 items = []
-for dataset, split, offsets, answers in (("lmms-lab/COCO-Caption2017", "val", range(5, 1205, 120), "answer"), ("lmms-lab/TextCaps", "val", range(7, 1507, 150), "reference_strs")):
+for dataset, split, offsets, answers in (("lmms-lab/COCO-Caption2017", "val", range(5, 485, 120), "answer"), ("lmms-lab/TextCaps", "val", range(7, 607, 150), "reference_strs")):
     for offset in offsets:
         try:
             row = rows(dataset, "default", split, offset, 1)[0]
@@ -33,13 +33,19 @@ for dataset, split, offsets, answers in (("lmms-lab/COCO-Caption2017", "val", ra
         except Exception as e:  # noqa: BLE001
             print("no picture", dataset, offset, type(e).__name__, str(e)[:100])
 ways = {"gemma-4-E4B on our own processor": llama} if local else {m: (lambda p, m=m: ask(m, [{"inlineData": {"mimeType": "image/jpeg", "data": p}}, {"text": PROMPT}])) for m in models()}
+def one(way, name, offset, picture):
+    began = time.time()
+    try:
+        answer = ways[way](picture)
+        return f"  {way} ({time.time() - began:.1f} s, {len(answer)} characters): {answer!r}"
+    except Exception as e:  # noqa: BLE001
+        return f"  {way}: not answered, {type(e).__name__} {str(e)[:120]}"
+
+
+pool = concurrent.futures.ThreadPoolExecutor(1 if local else 6)
+jobs = {(w, i[0], i[1]): pool.submit(one, w, *i[:3]) for i in items for w in ways}
 for name, offset, picture, said in items:
     print(f"--- {name} #{offset}\n  people: {json.dumps(said[:5], ensure_ascii=False)}")
-    for way, go in ways.items():
-        began = time.time()
-        try:
-            answer = go(picture)
-            print(f"  {way} ({time.time() - began:.1f} s, {len(answer)} characters): {answer!r}", flush=True)
-        except Exception as e:  # noqa: BLE001
-            print(f"  {way}: not answered, {type(e).__name__} {str(e)[:120]}", flush=True)
+    for way in ways:
+        print(jobs[way, name, offset].result(), flush=True)
 totals()

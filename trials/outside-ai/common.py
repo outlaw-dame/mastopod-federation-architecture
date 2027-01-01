@@ -21,13 +21,13 @@ def rows(dataset, config, split, offset, length):
     return [r["row"] for r in json.loads(get("https://datasets-server.huggingface.co/rows?" + q))["rows"]]
 
 
-def google(path, body=None, tries=6):
+def google(path, body=None, tries=2):
     """One call; waits as long as a limit asks. Raises with the status alone: an error can quote the input back."""
     for i in range(tries):
         req = urllib.request.Request(GOOGLE + path, data=json.dumps(body).encode() if body else None,
                                      headers={"content-type": "application/json", "x-goog-api-key": KEY})
         try:
-            with urllib.request.urlopen(req, timeout=180) as r:
+            with urllib.request.urlopen(req, timeout=75) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
             text = e.read().decode(errors="replace")
@@ -35,14 +35,14 @@ def google(path, body=None, tries=6):
             if e.code not in (429, 500, 502, 503) or i == tries - 1 or any("PerDay" in q for q in quota):
                 raise RuntimeError(f"{e.code} {quota}") from None
             wait = re.search(r'"retryDelay": "(\d+)', text)
-            time.sleep(min(70, int(wait.group(1)) + 2 if wait else 5 * 2**i))
+            time.sleep(min(25, int(wait.group(1)) + 2 if wait else 5 * 2**i))
         except (TimeoutError, urllib.error.URLError) as e:
             if i == tries - 1:
                 raise RuntimeError(type(e).__name__) from None
             time.sleep(5)
 
 
-USED = {}
+USED, FAILED = {}, {}
 
 
 def ask(model, parts, system=None, as_json=False, limit=1500):
@@ -52,8 +52,14 @@ def ask(model, parts, system=None, as_json=False, limit=1500):
     body = {"contents": [{"role": "user", "parts": parts}], "generationConfig": config}
     if system:
         body["systemInstruction"] = {"parts": [{"text": system}]}
+    if FAILED.get(model, 0) >= 3:
+        raise RuntimeError("left out after three failures")
     began = time.time()
-    a = google(f"models/{model}:generateContent", body)
+    try:
+        a = google(f"models/{model}:generateContent", body)
+    except RuntimeError:
+        FAILED[model] = FAILED.get(model, 0) + 1
+        raise
     u, t = a.get("usageMetadata", {}), USED.setdefault(model, [0, 0, 0, 0.0])
     t[0] += 1
     t[1] += u.get("promptTokenCount", 0)
