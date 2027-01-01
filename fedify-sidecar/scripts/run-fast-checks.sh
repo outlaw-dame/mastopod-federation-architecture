@@ -108,6 +108,7 @@ npm exec -- vitest run \
   src/admin/moderation/labeler-authority.test.ts \
   src/admin/moderation/store.redis.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeAltTextParity.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeInteractionPolicy.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeQuoteParity.test.ts \
   src/protocol-bridge/tests/GifPresentation.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeVideoParity.test.ts \
