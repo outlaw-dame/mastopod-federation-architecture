@@ -112,7 +112,7 @@ def collect():
     with cf.ThreadPoolExecutor(6) as ex:
         ap = [ex.submit(fediverse, s) for s in (SERVERS[:1] if QUICK else SERVERS)]; rows = atproto(0); [rows.extend(f.result()) for f in ap]
     seen, out = set(), []
-    random.Random(5).shuffle(rows); room = {"at": 24 if QUICK else 1300, "ap": 12 if QUICK else 500}
+    random.Random(5).shuffle(rows); room = {"at": 24 if QUICK else 800, "ap": 12 if QUICK else 400}
     for r in rows:
         everything = " ".join([r["text"], *r["ctx"].values()]); same = re.sub(r"[\W\d_]+", "", r["text"].lower())
         if r["author"] in seen or (len(same) > 20 and same in seen) or ADULT.search(everything) or NO_AI.search(everything) or letters(r["text"]) < (3 if r["ctx"] else 40) or room[r["net"]] <= 0: continue
@@ -151,30 +151,31 @@ def read_one(i, q, ctx):
         top = ask("/v1/chat/completions", dict(messages=[dict(role="system", content=system), dict(role="user", content=shown(posts[i], ctx))], max_tokens=1, temperature=0, logprobs=True, top_logprobs=20, cache_prompt=True, chat_template_kwargs=dict(enable_thinking=False)))["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
         p = np.array([sum(math.exp(t["logprob"]) for t in top if t["token"].strip() == a) for a in L]); return p / p.sum() if p.sum() > .05 else None
     except Exception: return None
-def read_all(name):
-    """Every post with its context, and those that have any also without it."""
+def read_all(name, alone=True, minutes=20):
+    """Every post with its context, and those that have any also without it. What isn't read in time stays unread."""
     server(name, "-np", "16", "-c", "32768", "--jinja"); out = {}; t = time.time()
-    with cf.ThreadPoolExecutor(16) as ex:
-        for q in QUESTIONS:
-            for ctx in (True, False):
-                who = [i for i in range(n) if ctx or has[i]]; x = np.full((n, SIZES[q]), np.nan)
-                for i, p in zip(who, ex.map(lambda i: read_one(i, q, ctx), who)):
-                    if p is not None: x[i] = p
-                if not ctx: x[~has] = out[q, True][~has]
-                out[q, ctx] = x
-    asked = 3 * (n + int(has.sum())); missing = sum(int(np.isnan(x[:, 0]).sum()) for x in out.values())
-    say(f"{name}: {(time.time()-t)/asked*1000:.0f} ms an answer on the graphics card, {missing} missing"); clock(name)
-    if missing > asked / 4: sys.exit(f"{name} mostly did not answer")
+    for q in QUESTIONS:
+        for ctx in (True, False): out[q, ctx] = np.full((n, SIZES[q]), np.nan)
+    work = [(i, q, ctx) for i in range(n) for ctx in (True, False) if ctx or (alone and has[i]) for q in QUESTIONS]; done = [0, 0]
+    def one(job):
+        if time.time() - t > minutes * 60: return
+        p = read_one(*job); done[0] += 1; done[1] += p is None
+        if p is not None: out[job[1], job[2]][job[0]] = p
+        if done[0] % 1000 == 0: clock(f"   {name} {done[0]} of {len(work)}")
+    with cf.ThreadPoolExecutor(16) as ex: list(ex.map(one, work))
+    for q in QUESTIONS: out[q, False][~has] = out[q, True][~has]
+    say(f"{name}: {(time.time()-t)/max(1,done[0])*1000:.0f} ms an answer on the graphics card, {done[0]} of {len(work)} read, {done[1]} failed"); clock(name)
+    if done[1] > done[0] / 4 or done[0] < len(work) / 2: sys.exit(f"{name} mostly did not answer")
     return out
-J = [read_all(name) for name in JUDGES]
+J = [read_all(JUDGES[0]), read_all(JUDGES[1], alone=False, minutes=35)]
 pick = lambda x: np.where(np.isnan(x[:, 0]), -1, np.nan_to_num(x).argmax(1))
 TRUE = {}
 for q in QUESTIONS:
     a, b = pick(J[0][q, True]), pick(J[1][q, True]); ok = (a >= 0) & (b >= 0); TRUE[q] = np.where(ok & (a == b), a, -1)
-    a0, b0 = pick(J[0][q, False]), pick(J[1][q, False]); w = has & (TRUE[q] >= 0)
+    a0 = pick(J[0][q, False]); w = has & (TRUE[q] >= 0)
     say(f"{q}: judges agree on {100*(a==b)[ok].mean():.0f}%; shares", np.round(np.bincount(TRUE[q][TRUE[q] >= 0], minlength=SIZES[q]) / max(1, (TRUE[q] >= 0).sum()), 2).tolist())
     for label, m in (("with context", w), ("short ones with context", w & short), *((k, w & np.array([k in p["ctx"] for p in posts])) for k in ("answers", "quotes", "link", "pictures"))):
-        if m.sum() > 5: say(f"  {q}, {label}: without it the judges' answer would be different for {100*((a0 != a)[m].mean()+(b0 != b)[m].mean())/2:.0f}% of {m.sum()}")
+        if m.sum() > 5: say(f"  {q}, {label}: without it the first judge's answer would be different for {100*(a0 != a)[m].mean():.0f}% of {m.sum()}")
 
 # ---- the numbers Paper makes, with and without context
 def embed_all(name):
@@ -208,7 +209,7 @@ READ = {"numbers, post alone": {q: classifier(X, q) for q in QUESTIONS}, "number
 READ["emotion model"] = {"tone": classifier(z(EMO), "tone", 1)}
 READ["numbers + emotion"] = {"tone": classifier(np.hstack([XC, z(EMO) / 10]), "tone")}
 for s in STUDENTS:
-    got = J[JUDGES.index(s)] if s in JUDGES else read_all(s)
+    got = J[0] if s == JUDGES[0] else read_all(s)
     for ctx in (False, True): READ[f"{s}, {'with context' if ctx else 'post alone'}"] = {q: np.nan_to_num(got[q, ctx], nan=1 / SIZES[q]) for q in QUESTIONS}
 print("\n== Right answers, where both large judges agree")
 for q in QUESTIONS:
@@ -268,7 +269,7 @@ for reader in READERS: say(f"{reader:30}", "  ".join(f"{w}: {np.mean(table[reade
 print("\n== On two processor threads")
 for s in STUDENTS:
     server(s, "-np", "1", "-c", "4096", "-t", "2", "-tb", "2", "--jinja", gpu=False); took = []
-    for i in np.where(has)[0][:4 if QUICK else 15].tolist(): t = time.time(); [read_one(i, q, True) for q in QUESTIONS]; took.append(time.time() - t)
+    for i in np.where(has)[0][:4 if QUICK else 8].tolist(): t = time.time(); [read_one(i, q, True) for q in QUESTIONS]; took.append(time.time() - t)
     rss = int(subprocess.run("ps -o rss= -C llama-server | sort -n | tail -1", shell=True, capture_output=True, text=True).stdout or 0) / 1e6
     say(f"{s}: {np.median(took):.1f} s for a post's three answers, {rss:.1f} GB of memory")
 subprocess.run(["pkill", "-f", "llama-server"]); clock("done")
