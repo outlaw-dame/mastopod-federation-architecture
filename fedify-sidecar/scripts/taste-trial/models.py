@@ -2,6 +2,7 @@
 posts tell better what "More like this" and "Less like this" mean than the numbers Paper already makes? Runs on one rented
 machine (image ghcr.io/ggml-org/llama.cpp:full-cuda); the posts stay on it and are gone afterwards. Prints totals, no post.
 Left out: adult and labelled posts, and posts by, answering or quoting accounts that ask not to be used."""
+import warnings; warnings.filterwarnings("ignore")
 import asyncio, concurrent.futures as cf, hashlib, html, json, math, os, random, re, subprocess, sys, time, urllib.parse, urllib.request
 QUICK = os.environ.get("TASTE_QUICK") == "1"
 START = time.time(); BUDGET = float(os.environ.get("TASTE_MINUTES", "100")) * 60
@@ -92,7 +93,7 @@ def atproto(most):
         if not labels: rows.append(dict(net="at", author=v["author"]["did"], text=plain(v["record"]["text"])[:800], lang=(v["record"].get("langs") or [""])[0][:2], ctx={k: t for k, t in ctx.items() if letters(t) >= 3}, who=who))
     fine = {p["did"] for p in many("app.bsky.actor.getProfiles", "actors", sorted({a for r in rows for a in [r["author"], *r["who"]]}), "profiles") if not p.get("labels") and not NO_AI.search(p.get("description") or "")}
     return [r for r in rows if all(a in fine for a in [r["author"], *r["who"]])]
-SERVERS = ["mstdn.social", "mas.to", "mastodon.world", "universeodon.com"]
+SERVERS = ["mas.to", "mastodon.world", "universeodon.com", "mastodon.online"]
 TAGS = "news politics climate sports football music nowplaying movies tv anime gaming tech ai linux opensource privacy science space history books writing photography art knitting cooking food travel fitness gardening cats dogs birds nature economy fediverse mentalhealth fashion".split()
 def fediverse(server):
     rows = []
