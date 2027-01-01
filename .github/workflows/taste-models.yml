@@ -27,5 +27,5 @@ jobs:
           [ -n "$CLOUDFLARE_ACCOUNT_ID" ] && echo "account is there" || { echo "no account"; exit 1; }
           python3 fedify-sidecar/scripts/taste-trial/key.py
           docker run --rm -v "$PWD/fedify-sidecar/scripts/taste-trial:/s:ro" -e CLOUDFLARE_API_TOKEN -e CLOUDFLARE_ACCOUNT_ID \
-            -e TASTE_CLOUD=1 -e TASTE_CPU=1 -e TASTE_MINUTES=1 -e TASTE_UNITS=7500 -e TASTE_STUDENTS="cloud-gemma26 gemmaE2" \
+            -e TASTE_CLOUD=1 -e TASTE_CPU=1 -e TASTE_MINUTES=1 -e TASTE_LOOK=3 -e TASTE_UNITS=270 -e TASTE_JUDGES="cloud-clef2 cloud-clef" -e TASTE_STUDENTS="cloud-clefflash cloud-qwen38 cloud-oss120" \
             -e PYTHONUNBUFFERED=1 -e PYTHONWARNINGS=ignore --entrypoint python3 ghcr.io/ggml-org/llama.cpp:full /s/models.py
