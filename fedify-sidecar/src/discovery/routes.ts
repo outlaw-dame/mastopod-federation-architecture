@@ -42,6 +42,7 @@
  * POST /internal/discovery/tag-posts — takes in recent posts with a hashtag, for its page (TagPosts).
  *
  * POST /internal/discovery/feeds, search-feeds, feed-info — ATProto feeds to offer, by name, by address (FeedDirectory).
+ * Those for adults only with "adult": true.
  * POST /internal/discovery/feed-posts — the posts of a feed someone opens, which are then taken in (FeedPosts).
  * POST /internal/discovery/feed-feedback — a reader's "more like this" or "less like this", for the feed's own server (FeedPosts.feedback).
  *
@@ -433,19 +434,19 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
   feedRoute("feeds", 512 * 1024, Boolean(feeds), (body) => {
     const tags = texts(body["tags"], MAX_FEED_TAGS, (tag) => tag.length <= 100);
     const people = texts(body["people"], MAX_FEED_PEOPLE, (did) => DID.test(did));
-    return tags && people ? { limit: size(body["limit"], MAX_FEEDS, 12), tags, people } : null;
-  }, `tags: at most ${MAX_FEED_TAGS}; people: at most ${MAX_FEED_PEOPLE} DIDs`, ({ limit, tags, people }) => feeds!.lists(limit, tags, people));
+    return tags && people ? { limit: size(body["limit"], MAX_FEEDS, 12), tags, people, adult: body["adult"] === true } : null;
+  }, `tags: at most ${MAX_FEED_TAGS}; people: at most ${MAX_FEED_PEOPLE} DIDs`, ({ limit, tags, people, adult }) => feeds!.lists(limit, tags, people, adult));
 
   feedRoute("search-feeds", 8 * 1024, Boolean(feeds), (body) => {
     const q = typeof body["q"] === "string" ? body["q"].trim() : "";
     const cursor = cursorOf(body["cursor"]);
-    return [...q].length >= 2 && [...q].length <= 100 && cursor !== undefined ? { q, cursor, limit: size(body["limit"], MAX_FEED_SEARCH, 25) } : null;
-  }, "q must be 2 to 100 characters", ({ q, limit, cursor }) => feeds!.search(q, limit, cursor));
+    return [...q].length >= 2 && [...q].length <= 100 && cursor !== undefined ? { q, cursor, limit: size(body["limit"], MAX_FEED_SEARCH, 25), adult: body["adult"] === true } : null;
+  }, "q must be 2 to 100 characters", ({ q, limit, cursor, adult }) => feeds!.search(q, limit, cursor, adult));
 
   feedRoute("feed-info", 64 * 1024, Boolean(feeds), (body) => {
     const uris = texts(body["uris"], MAX_FEED_INFO, (uri) => uri.length <= 2048);
-    return uris?.length ? uris : null;
-  }, `uris must be 1 to ${MAX_FEED_INFO} feed addresses`, async (uris) => ({ feeds: await feeds!.info(uris) }));
+    return uris?.length ? { uris, adult: body["adult"] === true } : null;
+  }, `uris must be 1 to ${MAX_FEED_INFO} feed addresses`, async ({ uris, adult }) => ({ feeds: await feeds!.info(uris, adult) }));
 
   feedRoute("feed-posts", 8 * 1024, Boolean(feedPosts), (body) => {
     const uri = body["uri"];
