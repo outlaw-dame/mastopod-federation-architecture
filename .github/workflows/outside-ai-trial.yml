@@ -14,23 +14,13 @@ env:
   PYTHONUNBUFFERED: '1'
 
 jobs:
-  translate:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false }
-      - run: docker run -d --name lt -p 127.0.0.1:5000:5000 -e LT_LOAD_ONLY=en,fr,pt,ja -e LT_DISABLE_WEB_UI=true libretranslate/libretranslate:v1.11.0
-      - run: for i in $(seq 180); do curl -sf http://127.0.0.1:5000/languages >/dev/null && exit 0; sleep 4; done; docker logs lt | tail -20; exit 1
-      - run: python3 trials/outside-ai/translate.py
-      - run: docker stats --no-stream lt
   pictures:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - run: pip install -q pillow; python3 trials/outside-ai/pictures.py & P=$!; python3 trials/outside-ai/summaries.py > s.txt; wait $P; cat s.txt
+      - run: pip install -q pillow; python3 trials/outside-ai/pictures.py
   pictures-own:
     runs-on: ubuntu-latest
     timeout-minutes: 10
