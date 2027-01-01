@@ -9,6 +9,7 @@ START = time.time(); BUDGET = float(os.environ.get("TASTE_MINUTES", "100")) * 60
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--break-system-packages", "numpy", "scikit-learn", "websockets"], check=True)
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--break-system-packages", "torch", "--index-url", "https://download.pytorch.org/whl/cpu"], check=True)
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--break-system-packages", "transformers", "sentencepiece", "protobuf"], check=True)
+for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"): os.environ[name] = "4"  # the machine shows more cores than it gives
 import numpy as np, websockets
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import f1_score, roc_auc_score
@@ -23,7 +24,7 @@ FILES = dict(
   qwen4=("ggml-org/Qwen3.5-4B-GGUF", "Qwen3.5-4B-Q4_K_M.gguf"), gemmaE2=("ggml-org/gemma-4-E2B-it-GGUF", "gemma-4-E2B-it-Q4_0.gguf"),
   rerank=("ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF", None), embed=("ggml-org/embeddinggemma-2-GGUF", None))
 JUDGES = ["qwen08", "qwen2"] if QUICK else ["gemma26", "qwen27"]
-STUDENTS = ["qwen08"] if QUICK else ["qwen08", "qwen2", "qwen4", "gemmaE2"]
+STUDENTS = os.environ.get("TASTE_STUDENTS", "qwen08" if QUICK else "qwen08 qwen2 qwen4 gemmaE2").split()
 def download(name):
     repo, file = FILES[name]
     if not file:
@@ -246,7 +247,7 @@ def compare(a, b):
     return known[a, b]
 rng = np.random.default_rng(7); table = {}; compared = time.time()
 for reader, (more, less) in READERS.items():
-    say(f"reader \"{reader}\": {more.sum()} posts for more, {less.sum()} for less")
+    say(f"reader \"{reader}\": {more.sum()} posts for more, {less.sum()} for less"); clock("   start")
     for k in (1, 3, 5, 10):
         for draw in range(2 if QUICK else 40):
             held = rng.permutation(5)[:2]; te = np.isin(fold, held); pm, pl, tm, tl = (np.where(x)[0] for x in (more & ~te, less & ~te, more & te, less & te))
@@ -259,6 +260,7 @@ for reader, (more, less) in READERS.items():
                 with cf.ThreadPoolExecutor(8) as ex: list(ex.map(lambda ab: compare(*ab), [(a, b) for a in np.r_[m, l].tolist() for b in t.tolist()]))
                 R = lambda marked: np.array([[known[a, b] for a in marked.tolist()] for b in t.tolist()]); score = np.sort(R(m), 1)[:, -3:].mean(1) - np.sort(R(l), 1)[:, -3:].mean(1)
                 for way, s in (("compared by the reranker", score), ("  same posts, closest marked", closest(m, l, t)), ("  same posts, closest + parts", WAYS["closest + parts"](m, l, t)), ("  same posts, closest + parts + reranker", z(score) + WAYS["closest + parts"](m, l, t))): table.setdefault((reader, k, way), []).append(roc_auc_score(y, s))
+    print("   " + "  ".join(f"{w} {np.mean(table[reader, 5, w]):.2f}" for w in dict.fromkeys(w for r, k, w in table if (r, k) == (reader, 5))), flush=True)
 say(f"reranker: {(time.time()-compared)/max(1,len(known))*1000:.0f} ms a pair at most, {len(known)} pairs"); clock("readers")
 ways = list(dict.fromkeys(w for _, _, w in table))
 for way in ways: say(f"{way:42}", "  ".join(f"{k:2} each {np.mean([np.mean(v) for (r, kk, w), v in table.items() if kk == k and w == way]):.3f}" for k in (1, 3, 5, 10) if any(kk == k and w == way for _, kk, w in table)))
