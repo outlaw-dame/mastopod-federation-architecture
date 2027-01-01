@@ -113,6 +113,7 @@ import {
   PackOptOutObserver, packLeftNotifier, ReferenceListOptOut, registerReferenceListOptOutRoute,
 } from "./at-adapter/starterpacks/ReferenceListOptOut.js";
 import { UnaddressedPacks } from "./discovery/UnaddressedPacks.js";
+import { PackLinks } from "./discovery/PackLinks.js";
 import { ModerationListAtSync } from "./at-adapter/moderationlists/ModerationListAtSync.js";
 import { registerModerationListAtSyncRoute } from "./at-adapter/moderationlists/routes.js";
 import { StarterPackAvatarResolver } from "./at-adapter/starterpacks/StarterPackAvatarResolver.js";
@@ -969,6 +970,7 @@ let moderationListAtSync: ModerationListAtSync | null = null;
 // Other people's starter packs, read from their origin: each part is set where its services are built.
 let remotePackCache: RemoteStarterPackReaderCache | null = null;
 let unaddressedPacks: UnaddressedPacks | null = null;
+let packLinks: PackLinks | null = null;
 let referenceListOptOut: ReferenceListOptOut | null = null;
 /** The DID a handle belongs to; set once the ATProto side is up. */
 let packHandleResolver: ((handle: string) => Promise<string | null>) | null = null;
@@ -2030,6 +2032,7 @@ async function main() {
         packIndex: /^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_INDEX"] ?? "")
           ? null
           : new PackIndex(searchIndexerRedis as any),
+        packLinks: { observeActivity: (activity) => packLinks?.observeActivity(activity) },
       });
       startupTasks.push({
         name: "bootstrap OpenSearch indices and pipelines",
@@ -3067,6 +3070,19 @@ async function main() {
           packIndex,
           logger,
         });
+        // Starter kits and collections nobody announces, by the links people share (DISCOVERY_PACK_LINKS=false: none).
+        if (packIndex && !/^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_LINKS"] ?? "")) {
+          packLinks = new PackLinks({
+            ap: createSidecarRemoteFetchService({
+              rateLimitPrefix: "pack-links", perDomainPerMinute: 20, maxBytes: 512 * 1024, timeoutMs: 5000,
+            }),
+            index: packIndex,
+            cache: remoteFetchCacheRedis as any,
+            kits: suggestions.kits,
+            logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+          });
+          packLinks.start();
+        }
       } catch (error) {
         logger.error("Discovery suggestions are off: setup failed", { error: error instanceof Error ? error.message : String(error) });
       }
@@ -5864,7 +5880,16 @@ async function main() {
                   postCounts: relayPostCounts,
                   tagPosts: relayTagPosts,
                   feedCounts: relayFeedCounts,
-                  links: relayLinks,
+                  // Finding packs people link to doesn't depend on counting links for Trending.
+                  links: relayLinks || packLinks ? {
+                    counts: {
+                      observe: (did, blocks) => {
+                        relayLinks?.counts.observe(did, blocks);
+                        packLinks?.observeBlocks(blocks);
+                      },
+                    },
+                    posts: { observe: (did, blocks, ops) => relayLinks?.posts.observe(did, blocks, ops) },
+                  } : undefined,
                   // AT_INGRESS_PREFILTER=false queues every relay frame again and filters afterwards.
                   prefilter: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_PREFILTER"] ?? ""),
                   // AT_RELAY_SINGLE=false listens to every configured relay at once instead of one with backups.
@@ -6324,6 +6349,9 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
       identityWarmupService = null;
       logger.info("Identity warmup service stopped");
     }
+
+    packLinks?.stop();
+    packLinks = null;
 
     if (searchIndexerRedis) {
       await searchIndexerRedis.quit().catch(() => searchIndexerRedis!.disconnect());

@@ -472,6 +472,26 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
   listRoute("popular-kits", "packs", MAX_POPULAR_KITS, 12, suggestions.kits ? (limit) => suggestions.kits!.list(limit) : null);
   listRoute("trending-links", "links", MAX_LINKS, 10, trendingLinks ? (...asked) => trendingLinks.list(...asked) : null);
 
+  /** { q, limit } → { packs }: starter packs, starter kits and collections of every network with all those words. */
+  app.post("/internal/discovery/pack-search", { bodyLimit: 8 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    const packs = suggestions.packs;
+    if (!packs) return reply.code(503).send({ error: "unavailable" });
+    const body = jsonBody(req);
+    const q = body["q"];
+    if (typeof q !== "string" || !q.trim() || q.length > 200) {
+      return reply.code(400).send({ error: "invalid_request", message: "q must be the words to look for, at most 200 characters" });
+    }
+    const limit = typeof body["limit"] === "number" ? Math.min(MAX_PACK_LIMIT, Math.max(1, Math.floor(body["limit"]))) : 20;
+    try {
+      return { packs: await packs.search(q, limit) };
+    } catch (error) {
+      deps.logger?.error("discovery: pack search failed", { error: error instanceof Error ? error.message : String(error) });
+      return reply.code(503).send({ error: "unavailable" });
+    }
+  });
+
   app.post("/internal/discovery/pack-suggestions", { bodyLimit: 32 * 1024 }, async (req, reply) => {
     reply.header("cache-control", "no-store");
     if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });

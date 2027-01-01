@@ -6,7 +6,8 @@
  * by how many people joined through it. Before a pack is suggested:
  *  - ATProto packs are read from the AppView (app.bsky.graph.getStarterPacks), which gives their current size and
  *    labels; a pack the AppView no longer has, or one labelled for adults or hidden, is left out;
- *  - the curator passes AccountConsentChecker (indexable on ActivityPub, not hidden from logged-out viewers on
+ *  - the curator passes AccountConsentChecker (indexable on ActivityPub, or silent about it when the pack itself says
+ *    it is discoverable, not hidden from logged-out viewers on
  *    ATProto, no no-indexing tag in their bio or pinned posts) and this server's moderation (domain blocks, subject
  *    rules). A curator who can't be checked in time is left out, not suggested unchecked.
  *  - ActivityPub packs are read again from their own server (at most once an hour each): a pack that has gone,
@@ -19,7 +20,7 @@
 import { createHash } from "node:crypto";
 import type { AccountConsentChecker, ApReader, AppViewGet, DiscoveryCache } from "./AccountConsent.js";
 import { screenRefuses, type ProfileScreen } from "./AccountProfiles.js";
-import { packChangeFromDocument, packKey, type IndexedPack, type PackIndex } from "./PackIndex.js";
+import { packChangeFromDocument, packKey, packSearchTerms, type IndexedPack, type PackIndex } from "./PackIndex.js";
 import { normalizeTags } from "./SuggestionService.js";
 
 export const MAX_PACK_LIMIT = 30;
@@ -56,6 +57,8 @@ interface Ranked {
   members: number | null;
   joined: number | null;
   handle: string | null;
+  /** The pack's own server says `discoverable: true`. */
+  stated: boolean;
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -88,12 +91,20 @@ export class PackSuggestions {
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   }) {}
 
-  async suggest(tags: string[], limit: number): Promise<PackSuggestion[]> {
-    const wanted = normalizeTags(tags);
+  suggest(tags: string[], limit: number): Promise<PackSuggestion[]> {
+    return this.find(normalizeTags(tags), limit, false);
+  }
+
+  /** Packs of every network that have all the words someone typed, best first. */
+  search(query: string, limit: number): Promise<PackSuggestion[]> {
+    return this.find(packSearchTerms(query), limit, true);
+  }
+
+  private async find(wanted: string[], limit: number, every: boolean): Promise<PackSuggestion[]> {
     const size = Math.max(1, Math.min(MAX_PACK_LIMIT, Math.floor(limit) || 10));
     if (!wanted.length) return [];
 
-    const key = `discovery:packs:v1:${createHash("sha256").update(`${size}\n${[...wanted].sort().join("\n")}`).digest("hex")}`;
+    const key = `discovery:packs:v2:${createHash("sha256").update(`${size}${every ? " all" : ""}\n${[...wanted].sort().join("\n")}`).digest("hex")}`;
     const hit = await this.deps.cache.get(key).catch(() => null);
     if (hit) {
       try {
@@ -109,7 +120,7 @@ export class PackSuggestions {
     const ranked: Ranked[] = [];
     for (const pack of await this.deps.index.candidates(wanted, PER_TERM, MAX_CANDIDATES)) {
       const matched = wanted.filter((tag) => (pack.terms[tag] ?? 0) > 0);
-      if (!matched.length) continue;
+      if (!matched.length || (every && matched.length < wanted.length)) continue;
       ranked.push({
         pack,
         match: matched.reduce((sum, tag) => sum + (pack.terms[tag] ?? 0), 0),
@@ -117,6 +128,7 @@ export class PackSuggestions {
         members: pack.members,
         joined: null,
         handle: null,
+        stated: false,
       });
     }
     ranked.sort((a, b) => b.match - a.match || b.pack.updatedAt - a.pack.updatedAt);
@@ -158,17 +170,19 @@ export class PackSuggestions {
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, apPacks.length) }, apWorker));
     const sized = checked.filter((r) => live.has(r.pack.uri) && (r.members === null || r.members >= MIN_MEMBERS));
 
-    // The curator, checked once however many of their packs match.
-    const curators = [...new Map(sized.map((r) => [r.pack.curator, r.pack.protocol] as const)).entries()];
+    // The curator, checked once however many of their packs match. A pack stated as discoverable is asked about apart,
+    // so what it allows never carries over to the curator's other packs.
+    const askKey = (r: Ranked) => `${r.stated ? "stated" : "plain"} ${r.pack.curator}`;
+    const curators = [...new Map(sized.map((r) => [askKey(r), r] as const)).entries()];
     const allowed = new Map<string, string | null>();
     let next = 0;
     const worker = async () => {
       while (next < curators.length && now() < deadline) {
-        const [curator, protocol] = curators[next++]!;
+        const [ask, { stated, pack: { curator, protocol } }] = curators[next++]!;
         try {
           if (await screenRefuses(this.deps.screen, curator, this.deps.logger)) continue;
-          const answer = protocol === "ap" ? await this.deps.consent.checkActor(curator) : await this.deps.consent.checkDid(curator);
-          if (answer.ok) allowed.set(curator, answer.account.handle);
+          const answer = protocol === "ap" ? await this.deps.consent.checkActor(curator, { allowUnstated: stated }) : await this.deps.consent.checkDid(curator);
+          if (answer.ok) allowed.set(ask, answer.account.handle);
         } catch {
           // Left out: a curator who can't be checked is not suggested unchecked.
         }
@@ -177,7 +191,7 @@ export class PackSuggestions {
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, curators.length) }, worker));
 
     const result = sized
-      .filter((r) => allowed.has(r.pack.curator))
+      .filter((r) => allowed.has(askKey(r)))
       .map((r) => ({ r, score: r.match * 10 + Math.log1p(r.members ?? 0) + 2 * Math.log1p(r.joined ?? 0) }))
       .sort((a, b) => b.score - a.score)
       .slice(0, size)
@@ -185,7 +199,7 @@ export class PackSuggestions {
         uri: r.pack.uri,
         protocol: r.pack.protocol,
         curator: r.pack.curator,
-        curatorHandle: r.handle ?? allowed.get(r.pack.curator) ?? null,
+        curatorHandle: r.handle ?? allowed.get(askKey(r)) ?? null,
         name: r.pack.name,
         description: r.pack.description,
         members: r.members,
@@ -203,11 +217,12 @@ export class PackSuggestions {
    */
   private async stillPublic(entry: Ranked): Promise<boolean> {
     const { pack } = entry;
-    const key = `discovery:packcheck:v1:${packKey(pack.uri).slice("disc:pack:v1:".length)}`;
+    const key = `discovery:packcheck:v2:${packKey(pack.uri).slice("disc:pack:v1:".length)}`;
     const kept = await this.deps.cache.get(key).catch(() => null);
     if (kept === "no") return false;
     if (kept && kept !== "no") {
       const members = Number.parseInt(kept, 10);
+      entry.stated = kept.endsWith("d");
       if (Number.isFinite(members) && members >= 0) entry.members = members;
       return true;
     }
@@ -237,7 +252,8 @@ export class PackSuggestions {
       return false;
     }
     entry.members = change.pack.members;
-    await this.deps.cache.set(key, String(change.pack.members ?? ""), "EX", ORIGIN_CHECK_TTL_SECONDS).catch(() => undefined);
+    entry.stated = record(answer.body)?.["discoverable"] === true;
+    await this.deps.cache.set(key, `${change.pack.members ?? "-"}${entry.stated ? "d" : ""}`, "EX", ORIGIN_CHECK_TTL_SECONDS).catch(() => undefined);
     return true;
   }
 }

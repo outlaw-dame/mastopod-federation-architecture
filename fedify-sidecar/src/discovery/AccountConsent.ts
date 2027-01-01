@@ -165,9 +165,16 @@ export class AccountConsentChecker {
   /**
    * Checks an ActivityPub actor by its URI. `ours`: an account of a Pod here. Those are indexable unless their
    * owner turned Discoverable off (activity-pods, search-consent), which the profile itself doesn't state.
+   * `allowUnstated`: a profile that says nothing about being indexed is not a no (Loops' never do). Only for showing
+   * something its owner made discoverable itself, such as a starter kit; kept apart, so that it never counts for
+   * suggesting the account. A profile that says no still means no.
    */
-  async checkActor(actorUri: string, { ours = this.deps.isOurs?.(actorUri) ?? false }: { ours?: boolean } = {}): Promise<ConsentAnswer> {
-    return this.cached(`${ours ? "ap-ours" : "ap"}:${actorUri}`, () => this.readActor(actorUri, ours));
+  async checkActor(
+    actorUri: string,
+    { ours = this.deps.isOurs?.(actorUri) ?? false, allowUnstated = false }: { ours?: boolean; allowUnstated?: boolean } = {},
+  ): Promise<ConsentAnswer> {
+    const kind = ours ? "ap-ours" : allowUnstated ? "ap-unstated" : "ap";
+    return this.cached(`${kind}:${actorUri}`, () => this.readActor(actorUri, ours || allowUnstated));
   }
 
   /**

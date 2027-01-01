@@ -102,6 +102,8 @@ export interface SearchIndexerServiceConfig extends OpenSearchTransportConfig {
    * Null leaves packs out.
    */
   packIndex?: { apply(change: PackChange): Promise<void> } | null;
+  /** Looks at public posts for links to packs nobody announces (discovery/PackLinks). Never throws or waits. */
+  packLinks?: { observeActivity(activity: unknown): void } | null;
 }
 
 class PassThroughIdentityAliasResolver implements IdentityAliasResolver {
@@ -173,6 +175,7 @@ interface ContentPlan {
   outboxIntentId?: string;
   upsert?: SearchPublicUpsertV1;
   alreadyCompleted?: boolean;
+  event?: Record<string, unknown>;
 }
 
 export class SearchIndexerService {
@@ -448,7 +451,7 @@ export class SearchIndexerService {
 
         const consent = normalizePublicSearchConsent((event['meta'] as any)?.searchConsent);
         if (consent?.isPublic === false && consent.hashtagDiscoverable !== true) {
-          plans.push({ message, raw, retryKey, outboxIntentId });
+          plans.push({ message, raw, retryKey, outboxIntentId, event });
           await payload.heartbeat();
           continue;
         }
@@ -458,7 +461,7 @@ export class SearchIndexerService {
           payload,
         );
         if (projected.length === 0) {
-          plans.push({ message, raw, retryKey, outboxIntentId });
+          plans.push({ message, raw, retryKey, outboxIntentId, event });
           continue;
         }
         if (projected.length !== 1 || projected[0]!.topic !== 'search.public.upsert.v1') {
@@ -470,6 +473,7 @@ export class SearchIndexerService {
           retryKey,
           outboxIntentId,
           upsert: projected[0]!.event as SearchPublicUpsertV1,
+          event,
         });
       } catch (error) {
         planningFailure = { index: i, raw, retryKey, error };
@@ -579,11 +583,21 @@ export class SearchIndexerService {
   }
 
   private async finalizePlan(plan: ContentPlan, payload: EachBatchPayload): Promise<void> {
-    if (!plan.alreadyCompleted) await this.markCompleted(payload.batch.topic, plan.outboxIntentId);
+    if (!plan.alreadyCompleted) {
+      if (plan.event && payload.batch.topic === this.config.firehoseTopic) this.observePackLinks(plan.event);
+      await this.markCompleted(payload.batch.topic, plan.outboxIntentId);
+    }
     payload.resolveOffset(plan.message.offset);
     this.processingAttempts.delete(plan.retryKey);
     if (this.availabilityRetry?.key === plan.retryKey) this.availabilityRetry = null;
     await payload.heartbeat();
+  }
+
+  /** A post that Tier 2 fetched for a relay's bare Announce counts like the Create it stands for. */
+  private observePackLinks(event: Record<string, unknown>): void {
+    const activity = event['activity'] as Record<string, unknown> | null | undefined;
+    const hydrated = activity?.['type'] === 'Announce' && Boolean((event['meta'] as any)?.relayHydration);
+    this.config.packLinks?.observeActivity(hydrated ? { ...activity, type: 'Create' } : activity);
   }
 
   private async processSingleMessage(message: KafkaBatchMessage, payload: EachBatchPayload): Promise<boolean> {
@@ -632,6 +646,7 @@ export class SearchIndexerService {
         // event is not indexable: they may remove prior public documents.
         await this.projector.onApFirehoseEvent(event);
         await this.indexPack(packChangeFromActivity(event['activity'], Date.now()));
+        this.observePackLinks(event);
       }
 
       await this.markCompleted(batch.topic, outboxIntentId);
