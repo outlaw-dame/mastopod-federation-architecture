@@ -1120,6 +1120,7 @@ export class ApRelaySubscriptionService {
         ...(typeof parsed.rejectedAt === "number" ? { rejectedAt: parsed.rejectedAt } : {}),
         ...(parsed.dialect === "litepub" || parsed.dialect === "mastodon" ? { dialect: parsed.dialect } : {}),
         ...(parsed.account === true ? { account: true } : {}),
+        ...(parsed.server === true ? { server: true } : {}),
         ...(typeof parsed.unanswered === "number" ? { unanswered: parsed.unanswered } : {}),
       };
     } catch {
