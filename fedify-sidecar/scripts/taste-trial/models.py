@@ -38,9 +38,12 @@ NO_AI = re.compile(r"#\s?(no_?(ai|index|indexing|crawl|crawling|scrape|scraping|
 ADULT = re.compile(r"\b(nsfw|porn|onlyfans|hentai|horny|xxx|nudes?|sex|sexy|fetish|kink|cock|cum|pussy|bdsm)\b", re.I)
 plain = lambda t: re.sub(r"\s+", " ", re.sub(r"https?://\S+", " ", t or "")).strip()
 letters = lambda t: sum(c.isalpha() for c in re.sub(r"[#@][\w.@-]+", " ", t))
+ANSWERS = {}
 def get(url):
-    try: return json.load(urllib.request.urlopen(urllib.request.Request(url, headers={"user-agent": "taste-trial/1.0"}), timeout=15))
-    except Exception: return None
+    host = urllib.parse.urlparse(url).hostname
+    try: out = json.load(urllib.request.urlopen(urllib.request.Request(url, headers={"user-agent": "taste-trial/1.0"}), timeout=15)); what = "ok"
+    except Exception as x: out, what = None, str(getattr(x, "code", type(x).__name__))
+    ANSWERS[host, what] = ANSWERS.get((host, what), 0) + 1; return out
 API = "https://public.api.bsky.app/xrpc/"
 def many(method, key, values, field):
     out = []
@@ -117,7 +120,7 @@ def collect():
 posts = collect(); n = len(posts); clock("collected")
 has = np.array([bool(p["ctx"]) for p in posts]); short = np.array([letters(p["text"]) < 40 for p in posts]); net = np.array([p["net"] for p in posts])
 fold = np.array([int(hashlib.sha256(p["author"].encode()).hexdigest(), 16) % 5 for p in posts])
-say("posts", n, {k: int((net == k).sum()) for k in ("at", "ap")}, "with context", int(has.sum()), {k: sum(k in p["ctx"] for p in posts) for k in ("answers", "quotes", "link", "pictures")}, "short", int(short.sum()))
+say("servers", {" ".join(k): v for k, v in ANSWERS.items()}); say("posts", n, {k: int((net == k).sum()) for k in ("at", "ap")}, "with context", int(has.sum()), {k: sum(k in p["ctx"] for p in posts) for k in ("answers", "quotes", "link", "pictures")}, "short", int(short.sum()))
 if n < (12 if QUICK else 900): sys.exit("too few posts")
 NAMES = dict(answers="It answers this post", quotes="It quotes this post", link="It links to", pictures="Its pictures show")
 def shown(p, ctx): return "Post: " + p["text"][:600] + ("".join(f"\n{NAMES[k]}: {t}" for k, t in p["ctx"].items()) if ctx else "")
@@ -149,7 +152,7 @@ def read_one(i, q, ctx):
     except Exception: return None
 def read_all(name):
     """Every post with its context, and those that have any also without it."""
-    server(name, "-np", "16", "-c", "40960", "--jinja"); out = {}; t = time.time()
+    server(name, "-np", "16", "-c", "32768", "--jinja"); out = {}; t = time.time()
     with cf.ThreadPoolExecutor(16) as ex:
         for q in QUESTIONS:
             for ctx in (True, False):
@@ -223,6 +226,7 @@ print("\n== Made-up readers: chance that a wanted post ranks above an unwanted o
 S, K, T = TRUE["subject"], TRUE["kind"], TRUE["tone"]; NEWS, SPORT, FILM, MUSIC, GAMES, TECH, SCI, ARTS, LIFE, ANIMALS = range(10)
 READERS = {"calm news, not angry": ((S == NEWS) & (T == 3), (S == NEWS) & (T == 0)), "facts, not opinions, in news": ((S == NEWS) & (K == 0), (S == NEWS) & (K == 1)), "own stories, not promotion": (K == 4, K == 3),
   "light, not sad": (T == 2, T == 1), "information, no jokes": (K == 0, K == 2), "arts and animals, not news": (np.isin(S, (ARTS, ANIMALS)), S == NEWS), "games and tech, not sports": (np.isin(S, (GAMES, TECH)), S == SPORT), "music, not film": (S == MUSIC, S == FILM)}
+if QUICK: READERS = {r: (np.arange(n) % 2 == 0, np.arange(n) % 2 == 1) for r in list(READERS)[:2]}  # only to see that every line runs
 closest = lambda m, l, t, x=XC: np.sort(x[t] @ x[m].T, 1)[:, -3:].mean(1) - np.sort(x[t] @ x[l].T, 1)[:, -3:].mean(1)
 def parts(r):
     f = np.hstack([r[q] for q in QUESTIONS]); return lambda m, l, t: f[t] @ (f[m].mean(0) - f[l].mean(0))
@@ -235,10 +239,10 @@ WAYS["personal + parts"] = add(personal, parts(base))
 server("rerank", "--reranking", "-np", "8", "-c", "16384", "-b", "2048", "-ub", "2048"); known = {}
 def compare(a, b):
     if (a, b) not in known:
-        r = ask("/v1/rerank", dict(query=posts[a]["text"][:400], documents=[posts[b]["text"][:400]], instruction="Judge whether the document is the same sort of social media post as the query: same subject, kind and tone"))
+        r = ask("/v1/rerank", dict(query="Find social media posts with the same subject, kind and tone as this one: " + posts[a]["text"][:400], documents=[posts[b]["text"][:400]]))
         known[a, b] = r["results"][0]["relevance_score"]
     return known[a, b]
-rng = np.random.default_rng(7); table = {}; spent = 0; compared = time.time()
+rng = np.random.default_rng(7); table = {}; compared = time.time()
 for reader, (more, less) in READERS.items():
     say(f"reader \"{reader}\": {more.sum()} posts for more, {less.sum()} for less")
     for k in (1, 3, 5, 10):
