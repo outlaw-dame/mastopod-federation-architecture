@@ -126,7 +126,7 @@ def shown(p, ctx): return "Post: " + p["text"][:600] + ("".join(f"\n{NAMES[k]}: 
 def server(name, *extra, gpu=True):
     subprocess.run(["pkill", "-f", "llama-server"]); time.sleep(2)
     log = open(f"/tmp/{name}.log", "w")
-    args = ["/app/llama-server", "-m", PATHS[name].result(), "--host", "127.0.0.1", "--port", "8080", *(["-ngl", "999"] if gpu else ["-ngl", "0"]), *extra]
+    args = ["/app/llama-server", "-m", PATHS[name].result(), "--host", "127.0.0.1", "--port", "8080", *(["-ngl", "999"] if gpu else ["--device", "none"]), *extra]
     process = subprocess.Popen(args, stdout=log, stderr=log)
     for _ in range(300):
         try: urllib.request.urlopen("http://127.0.0.1:8080/health", timeout=2); return
