@@ -162,28 +162,32 @@ export class ServerCollections {
       }
       without = Number.NEGATIVE_INFINITY;
       this.seen.people += 1;
-      for (const collection of asArray(record(answer)?.["collections"])) await this.collection(host, collection, id, now);
+      for (const collection of asArray(record(answer)?.["collections"])) await this.collection(host, collection, person, now);
     }
   }
 
-  private async collection(host: string, raw: unknown, maker: string, now: number): Promise<void> {
+  private async collection(host: string, raw: unknown, maker: Record<string, unknown>, now: number): Promise<void> {
     const collection = record(raw);
     const id = text(collection?.["id"]);
     const page = text(collection?.["url"]);
     const uri = text(collection?.["uri"]);
-    if (!collection || !id || !ID.test(id) || !page || !uri || collection["local"] !== true || collection["discoverable"] !== true) return;
+    if (!collection || !id || !ID.test(id) || !page || !uri || collection["local"] !== true) return;
     const here = (address: string) => URL.canParse(address) && new URL(address).origin === `https://${host}`;
     if (!here(page) || !here(uri)) return;
     this.seen.collections += 1;
-    if (!(Number(collection["item_count"]) >= MIN_ACTIVE)) return;
+    // It may have been offered before, and since been hidden, emptied or gone quiet.
+    const takeOut = async () => {
+      const actor = text(maker["uri"]);
+      if (actor) await this.deps.remove(uri, actor);
+    };
+    if (collection["discoverable"] !== true || !(Number(collection["item_count"]) >= MIN_ACTIVE)) return takeOut();
     const { accounts } = record(await this.deps.getJson(`https://${host}/api/v1/collections/${id}`)) ?? {};
-    if (mostlyActive(accounts, maker, now)) {
+    if (mostlyActive(accounts, String(maker["id"]), now)) {
       this.seen.kept += 1;
       this.deps.offer(page);
       return;
     }
     this.seen.quiet += 1;
-    const actor = text(record(asArray(accounts).find((account) => record(account)?.["id"] === maker))?.["uri"]);
-    if (actor) await this.deps.remove(uri, actor);
+    await takeOut();
   }
 }

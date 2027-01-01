@@ -43,9 +43,10 @@ describe("ServerCollections", () => {
     });
     await found.round();
     expect(offer.mock.calls).toEqual([["https://masto.example/collections/10"]]);
-    expect(remove.mock.calls).toEqual([["https://masto.example/ap/collections/20", "https://masto.example/users/2"]]);
+    // Hidden, too small, and gone quiet.
+    expect(remove.mock.calls).toEqual([["11", "1"], ["12", "1"], ["20", "2"]].map(([id, maker]) => [`https://masto.example/ap/collections/${id}`, `https://masto.example/users/${maker}`]));
     found.report();
-    expect(info).toHaveBeenCalledWith("discovery: collections on servers", { people: 2, collections: 3, kept: 1, quiet: 1, failed: 0 });
+    expect(info).toHaveBeenCalledWith("discovery: collections on servers", { people: 2, collections: 4, kept: 1, quiet: 1, failed: 0 });
   });
 
   it("doesn't count the maker, and wants three active members and half of them", () => {
