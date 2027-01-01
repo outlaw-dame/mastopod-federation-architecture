@@ -53,6 +53,8 @@ export function mostlyActive(accounts: unknown, maker: string, now: number): boo
   return active >= MIN_ACTIVE && active * 2 >= members.length;
 }
 
+const restKey = (host: string) => `discovery:collections:rest:v1:${host}`;
+
 export class ServerCollections {
   private timers: ReturnType<typeof setInterval>[] = [];
   private working: Promise<void> | null = null;
@@ -110,6 +112,8 @@ export class ServerCollections {
           await this.server(host);
         } catch (error) {
           this.seen.failed += 1;
+          // Whatever was asked, a server that wants fewer requests gets none for a day.
+          if (statusOf(error) === 429) await this.rest(host).catch(() => undefined);
           // The server and what went wrong, not who was asked about.
           this.deps.logger?.warn("discovery: a server's collections could not be read", { server: host, error: error instanceof Error ? error.message : String(error) });
         }
@@ -117,12 +121,14 @@ export class ServerCollections {
     }));
   }
 
+  private async rest(host: string): Promise<void> {
+    await this.deps.cache.set(restKey(host), "1", "EX", REST_SECONDS);
+  }
+
   private async server(host: string): Promise<void> {
     const { cache } = this.deps;
-    const resting = `discovery:collections:rest:v1:${host}`;
-    if (await cache.get(resting)) return;
+    if (await cache.get(restKey(host))) return;
     if (await this.deps.isDomainBlocked?.(host)) return;
-    const rest = () => cache.set(resting, "1", "EX", REST_SECONDS);
     const place = `discovery:collections:place:v1:${host}`;
     const from = Number(await cache.get(place)) || 0;
     const now = (this.deps.now ?? Date.now)();
@@ -131,7 +137,7 @@ export class ServerCollections {
     try {
       people = asArray(await this.deps.getJson(`https://${host}/api/v1/directory?local=true&order=active&limit=${PEOPLE_A_ROUND}&offset=${from}`));
     } catch (error) {
-      await rest();
+      await this.rest(host);
       throw error;
     }
     const active = people.filter((account) => posts(account, now));
@@ -150,7 +156,7 @@ export class ServerCollections {
       } catch (error) {
         // Someone who just left, or a server from before collections.
         if (statusOf(error) === 404 && (without += 1) < WITHOUT) continue;
-        await rest();
+        await this.rest(host);
         if (statusOf(error) === 404) return;
         throw error;
       }

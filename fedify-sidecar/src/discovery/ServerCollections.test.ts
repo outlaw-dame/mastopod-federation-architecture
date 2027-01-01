@@ -81,6 +81,16 @@ describe("ServerCollections", () => {
     }
   });
 
+  it("leaves a server alone when reading one collection is refused for asking too often", async () => {
+    const { found, getJson } = setup({
+      [directory]: [person("1", 0), person("2", 0)],
+      [of("1")]: { collections: [collection("10"), collection("11")] }, [of("2")]: { collections: [] }, [one("10")]: 429,
+    });
+    await found.round();
+    await found.round();
+    expect(getJson).toHaveBeenCalledTimes(3);
+  });
+
   it("goes on past someone who just left", async () => {
     const { found, offer } = setup({
       [directory]: [person("1", 0), person("2", 0)], [of("2")]: { collections: [collection("20")] },
