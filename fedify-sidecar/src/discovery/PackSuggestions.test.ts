@@ -23,7 +23,7 @@ const PUBLIC = "https://www.w3.org/ns/activitystreams#Public";
 
 /** What a pack's own server answers: a public FeaturedCollection unless told otherwise. */
 function origin(pack: IndexedPack, overrides: Record<string, unknown> = {}) {
-  return { id: pack.uri, type: "FeaturedCollection", attributedTo: pack.curator, name: pack.name, totalItems: pack.members, to: [PUBLIC], ...overrides };
+  return { id: pack.uri, type: "FeaturedCollection", attributedTo: pack.curator, name: pack.name, summary: pack.description, totalItems: pack.members, to: [PUBLIC], ...overrides };
 }
 
 async function setup(packs: IndexedPack[], options: {
@@ -92,6 +92,17 @@ describe("pack suggestions", () => {
     // From the kept checks and the corrected index.
     expect(await service.suggest(["ai"], 9)).toEqual([]);
     expect(fetched).toHaveLength(2);
+  });
+
+  it("leaves out a pack whose text says so only at its own server, and remembers it", async () => {
+    const renamed = pack({ uri: "https://a.example/u/p", curator: "https://a.example/u", name: "AI art", terms: { ai: 3 } });
+    const { service, fetched } = await setup([renamed], {
+      originAnswers: { [renamed.uri]: { ok: true, body: origin(renamed, { name: "AI art, NSFW" }) } },
+    });
+    expect(await service.suggest(["ai"], 10)).toEqual([]);
+    expect(await service.suggest(["ai"], 9)).toEqual([]);
+    expect((await service.suggest(["ai"], 10, true)).map((p) => p.name)).toEqual(["AI art, NSFW"]);
+    expect(fetched).toHaveLength(1);
   });
 
   it("lets adult labels through only when asked to, and other labels never", async () => {

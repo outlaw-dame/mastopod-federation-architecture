@@ -78,6 +78,9 @@ function labelled(value: unknown, adult: boolean): boolean {
   });
 }
 
+/** Marked sensitive by its maker, or saying so itself: Bluesky has no way to mark a pack, so the words count, as for feeds. */
+const forAdults = (pack: IndexedPack): boolean => pack.sensitive === true || saysAdult(`${pack.name}\n${pack.description}`);
+
 function count(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
 }
@@ -127,8 +130,7 @@ export class PackSuggestions {
     for (const pack of await this.deps.index.candidates(wanted, PER_TERM, MAX_CANDIDATES)) {
       const matched = wanted.filter((tag) => (pack.terms[tag] ?? 0) > 0);
       if (!matched.length || (every && matched.length < wanted.length)) continue;
-      // Bluesky has no way to mark a pack as adult, so what it says of itself counts, as for feeds.
-      if (!adult && (pack.sensitive || saysAdult(`${pack.name}\n${pack.description}`))) continue;
+      if (!adult && forAdults(pack)) continue;
       ranked.push({
         pack,
         match: matched.reduce((sum, tag) => sum + (pack.terms[tag] ?? 0), 0),
@@ -222,7 +224,7 @@ export class PackSuggestions {
   /**
    * Whether an ActivityPub pack is still public at its own server, read at most once an hour. One that is gone or no
    * longer public is taken out of the index; one that can't be read just now is left out of this answer only, and so
-   * is one that is marked sensitive by now, unless the answer may hold adult packs.
+   * is one that is for adults by now, unless the answer may hold adult packs.
    */
   private async stillPublic(entry: Ranked, adult: boolean): Promise<boolean> {
     const { pack } = entry;
@@ -262,9 +264,12 @@ export class PackSuggestions {
     }
     entry.members = change.pack.members;
     entry.stated = record(answer.body)?.["discoverable"] === true;
-    if (change.pack.sensitive !== pack.sensitive) await this.deps.index.upsert(change.pack).catch(() => undefined);
-    const found = `${change.pack.members ?? "-"}${entry.stated ? "d" : ""}${change.pack.sensitive ? "s" : ""}`;
+    const now = change.pack;
+    const adults = forAdults(now);
+    // Its server need not have told us of a change.
+    if (now.sensitive !== pack.sensitive || now.name !== pack.name || now.description !== pack.description) await this.deps.index.upsert(now).catch(() => undefined);
+    const found = `${change.pack.members ?? "-"}${entry.stated ? "d" : ""}${adults ? "s" : ""}`;
     await this.deps.cache.set(key, found, "EX", ORIGIN_CHECK_TTL_SECONDS).catch(() => undefined);
-    return adult || !change.pack.sensitive;
+    return adult || !adults;
   }
 }
