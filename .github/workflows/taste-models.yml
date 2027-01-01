@@ -1,25 +1,30 @@
-name: Taste models trial 2
+name: Taste models trial 3 (Cloudflare)
 
-# Logs totals only, never a collected post. Nothing is kept after the run. Only on its own branch; not for merging.
+# Sends only the text of public posts to Cloudflare, never who marked what. Logs totals only, never a post or a key.
+# Only on its own branch; not for merging.
 on:
   push:
-    branches: [claude/taste-models-gpu]
+    branches: [claude/taste-models-cloudflare]
     paths: ['fedify-sidecar/scripts/taste-trial/**', '.github/workflows/taste-models.yml']
 
 permissions:
   contents: read
 
-concurrency: { group: taste-models, cancel-in-progress: true }
+concurrency: { group: taste-models-cloudflare, cancel-in-progress: true }
 
 jobs:
   trial:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
-    env:
-      RUN: docker run --rm -v ${{ github.workspace }}/fedify-sidecar/scripts/taste-trial:/s:ro -e TASTE_CPU=1 -e TASTE_STUDENTS=gemmaE2 -e PYTHONUNBUFFERED=1 -e PYTHONWARNINGS=ignore
-      IMAGE: ghcr.io/ggml-org/llama.cpp:full
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      # A quick look at every step first, so a mistake shows before the long wait.
-      - run: $RUN -e TASTE_QUICK=1 --entrypoint python3 $IMAGE /s/models.py
-      - run: $RUN -e TASTE_MINUTES=310 --entrypoint python3 $IMAGE /s/models.py
+        with: { persist-credentials: false }
+      - env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          [ -n "$CLOUDFLARE_API_TOKEN" ] && echo "key is there" || { echo "no key"; exit 1; }
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] && echo "account is there" || { echo "no account"; exit 1; }
+          docker run --rm -v "$PWD/fedify-sidecar/scripts/taste-trial:/s:ro" -e CLOUDFLARE_API_TOKEN -e CLOUDFLARE_ACCOUNT_ID \
+            -e TASTE_CLOUD=1 -e TASTE_CPU=1 -e TASTE_QUICK=1 -e TASTE_UNITS=600 -e TASTE_STUDENTS=cloud-gemma26 \
+            -e PYTHONUNBUFFERED=1 -e PYTHONWARNINGS=ignore --entrypoint python3 ghcr.io/ggml-org/llama.cpp:full /s/models.py
