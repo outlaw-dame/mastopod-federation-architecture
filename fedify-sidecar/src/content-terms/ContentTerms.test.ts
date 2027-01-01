@@ -127,6 +127,15 @@ describe("content terms", () => {
       expect(activityPubTermFields(activity).texts.join("").trim()).toBe("pegging");
     }
     expect(activityPubTermFields({ type: "Announce", object: { type: "Undo", object: post } }).texts).toEqual([]);
+    // Nothing beside or inside a post takes it out of view, and each of several is read.
+    for (const activity of [
+      { type: "Create", object: { ...post, type: "Note", object: { type: "Person" } } },
+      { type: "Create", object: { ...post, type: "Note", object: { type: "Undo" } } },
+      { type: "Create", object: { ...post, type: ["Note", "Create"], object: { type: "Delete" } } },
+      { type: "Create", object: { ...post, type: ["Note", "Undo"] } },
+      { type: "Create", object: [{ type: "Person" }, { type: "Note", content: "fine" }, post] },
+      { ...post, type: "Note", object: "https://a.example/2" },
+    ]) expect(activityPubTermFields(activity).texts.join(" ")).toContain("pegging");
     // As prefixed and expanded JSON-LD.
     const AS = "https://www.w3.org/ns/activitystreams#";
     for (const written of [

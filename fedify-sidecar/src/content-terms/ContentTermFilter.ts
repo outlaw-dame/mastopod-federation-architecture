@@ -277,20 +277,35 @@ export function htmlAttributeText(html: string): string[] {
 
 const NOT_SCREENED = new Set(["Flag", "Delete", "Undo", "Tombstone", "Block", "Reject"]);
 const POST_TYPES = new Set(["Note", "Article", "Page", "Question", "Event", "Image", "Video", "Audio"]);
+const MAX_LEVELS = 3;
+const MAX_POSTS = 20;
+
+/**
+ * The posts an activity brings, or the post itself. A community passes on the activity that brought the post (Announce
+ * of a Create), so a post can be two levels in. What is inside a post is not looked into.
+ */
+function postsIn(value: unknown, level = 0, found: Record<string, unknown>[] = []): Record<string, unknown>[] {
+  for (const item of [value].flat().slice(0, MAX_POSTS)) {
+    if (!item || typeof item !== "object" || found.length >= MAX_POSTS) continue;
+    const object = shortNames(item as Record<string, unknown>);
+    const types = activityTypes(object);
+    const only = (known: ReadonlySet<string>) => types.length > 0 && types.every((type) => known.has(type));
+    // Reports quote what they report, and removals carry no post: neither is screened.
+    if (only(NOT_SCREENED)) continue;
+    // Only posts are screened: a profile update (Person, Service, Group) or a collection is not a post.
+    if (types.some((type) => POST_TYPES.has(type))) found.push(object);
+    if (level < MAX_LEVELS && !only(POST_TYPES)) postsIn(object["object"], level + 1, found);
+  }
+  return found;
+}
 
 /** Text, content warning, title, alt text and hashtags of an ActivityPub post (the object of the activity, or the object itself). */
 export function activityPubTermFields(activity: Record<string, unknown>): { texts: string[]; hashtags: string[] } {
-  let object = shortNames(activity);
-  // A community passes on the activity that brought the post (Announce of a Create), so the post is two levels in.
-  for (let level = 0; level < 3; level += 1) {
-    // Reports quote what they report, and removals carry no post: neither is screened.
-    if (activityTypes(object).some((type) => NOT_SCREENED.has(type))) return { texts: [], hashtags: [] };
-    const inner = Array.isArray(object["object"]) && object["object"].length === 1 ? object["object"][0] : object["object"];
-    if (!inner || typeof inner !== "object" || Array.isArray(inner)) break;
-    object = shortNames(inner as Record<string, unknown>);
-  }
-  // Only posts are screened: a profile update (Person, Service, Group) or a collection is not a post.
-  if (!activityTypes(object).some((type) => POST_TYPES.has(type))) return { texts: [], hashtags: [] };
+  const fields = postsIn(activity).map(fieldsOfPost);
+  return { texts: fields.flatMap(({ texts }) => texts), hashtags: fields.flatMap(({ hashtags }) => hashtags) };
+}
+
+function fieldsOfPost(object: Record<string, unknown>): { texts: string[]; hashtags: string[] } {
   const texts: string[] = [];
   // Content that isn't HTML (text/plain, text/markdown) is shown as written, so it is read as written.
   const isHtml = (mediaType: unknown) => {
