@@ -46,7 +46,8 @@
  * POST /internal/discovery/feed-feedback — a reader's "more like this" or "less like this", for the feed's own server (FeedPosts.feedback).
  *
  * POST /internal/discovery/pack-suggestions — public starter packs and collections about those hashtags, on both
- * protocols, whose curators asked to be found (PackSuggestions). Same body:
+ * protocols, whose curators asked to be found (PackSuggestions). Same body, with "adult": true where packs for adults
+ * may be among them (left out otherwise; pack-search takes it too):
  *   → { "packs": [{ uri, protocol, curator, curatorHandle, name, description, members, joined, tags }] }
  * POST /internal/discovery/popular-kits — popular starter kits on Loops (LoopsKits). { limit }
  *   → { "packs": [the same, with avatar and banner] }
@@ -485,7 +486,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     }
     const limit = typeof body["limit"] === "number" ? Math.min(MAX_PACK_LIMIT, Math.max(1, Math.floor(body["limit"]))) : 20;
     try {
-      return { packs: await packs.search(q, limit) };
+      return { packs: await packs.search(q, limit, body["adult"] === true) };
     } catch (error) {
       deps.logger?.error("discovery: pack search failed", { error: error instanceof Error ? error.message : String(error) });
       return reply.code(503).send({ error: "unavailable" });
@@ -504,7 +505,7 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
     }
     const limit = typeof body["limit"] === "number" ? Math.min(MAX_PACK_LIMIT, Math.max(1, Math.floor(body["limit"]))) : 10;
     try {
-      return { packs: await packs.suggest(tags as string[], limit) };
+      return { packs: await packs.suggest(tags as string[], limit, body["adult"] === true) };
     } catch (error) {
       deps.logger?.error("discovery: pack suggestions failed", { error: error instanceof Error ? error.message : String(error) });
       return reply.code(503).send({ error: "unavailable" });

@@ -5,16 +5,18 @@
  * pack's topic counts most, then its hashtags, then words of its name and description), then by size and, on ATProto,
  * by how many people joined through it. Before a pack is suggested:
  *  - ATProto packs are read from the AppView (app.bsky.graph.getStarterPacks), which gives their current size and
- *    labels; a pack the AppView no longer has, or one labelled for adults or hidden, is left out;
+ *    labels; a pack the AppView no longer has, or one labelled hidden, is left out;
  *  - the curator passes AccountConsentChecker (indexable on ActivityPub, or silent about it when the pack itself says
  *    it is discoverable, not hidden from logged-out viewers on
  *    ATProto, no no-indexing tag in their bio or pinned posts) and this server's moderation (domain blocks, subject
  *    rules). A curator who can't be checked in time is left out, not suggested unchecked.
  *  - ActivityPub packs are read again from their own server (at most once an hour each): a pack that has gone,
- *    turned private, undiscoverable or sensitive, or changed curator is left out and taken out of the index, since a
+ *    turned private or undiscoverable, or changed curator is left out and taken out of the index, since a
  *    private Update or a followers-only Delete never reaches the firehose that fills it.
+ *  - a pack for adults (labelled so, marked sensitive, or saying so itself) is given only when the caller asks for
+ *    them, which it does for people who turned adult content on.
  * A cached answer is screened against this server's moderation again before it is returned.
- * The caller sends only hashtags: nothing about who asks. Members are not checked here: a pack is opened through its
+ * The caller sends only words and whether adult packs may be among them: nothing about who asks. Members are not checked here: a pack is opened through its
  * origin with the viewer's blocks applied (the Pod's starter-pack view).
  */
 import { createHash } from "node:crypto";
@@ -36,8 +38,10 @@ const CONCURRENCY = 6;
 const RESULT_TTL_SECONDS = 10 * 60;
 const ORIGIN_CHECK_TTL_SECONDS = 60 * 60;
 const ORIGIN_GONE_STATUSES = new Set([404, 410]);
-/** Labels that keep a pack, or its curator, out of suggestions. */
-const HIDDEN_LABELS = new Set(["!hide", "!takedown", "!warn", "porn", "sexual", "nudity", "graphic-media", "gore", "spam"]);
+/** Labels that keep a pack, or its curator, out of suggestions for everyone. */
+const HIDDEN_LABELS = new Set(["!hide", "!takedown", "!warn", "graphic-media", "gore", "spam"]);
+/** Labels that keep it from everyone who hasn't turned adult content on. */
+const ADULT_LABELS = new Set(["porn", "sexual", "nudity"]);
 
 export interface PackSuggestion {
   uri: string;
@@ -66,11 +70,11 @@ function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
-function labelled(value: unknown): boolean {
+function labelled(value: unknown, adult: boolean): boolean {
   if (!Array.isArray(value)) return false;
   return value.some((label) => {
     const val = record(label)?.["val"];
-    return typeof val === "string" && HIDDEN_LABELS.has(val);
+    return typeof val === "string" && (HIDDEN_LABELS.has(val) || (!adult && ADULT_LABELS.has(val)));
   });
 }
 
@@ -92,20 +96,21 @@ export class PackSuggestions {
     logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   }) {}
 
-  suggest(tags: string[], limit: number): Promise<PackSuggestion[]> {
-    return this.find(normalizeTags(tags), limit, false);
+  /** `adult`: packs for adults may be among them. */
+  suggest(tags: string[], limit: number, adult = false): Promise<PackSuggestion[]> {
+    return this.find(normalizeTags(tags), limit, false, adult);
   }
 
   /** Packs of every network that have all the words someone typed, best first. */
-  search(query: string, limit: number): Promise<PackSuggestion[]> {
-    return this.find(packSearchTerms(query), limit, true);
+  search(query: string, limit: number, adult = false): Promise<PackSuggestion[]> {
+    return this.find(packSearchTerms(query), limit, true, adult);
   }
 
-  private async find(wanted: string[], limit: number, every: boolean): Promise<PackSuggestion[]> {
+  private async find(wanted: string[], limit: number, every: boolean, adult: boolean): Promise<PackSuggestion[]> {
     const size = Math.max(1, Math.min(MAX_PACK_LIMIT, Math.floor(limit) || 10));
     if (!wanted.length) return [];
 
-    const key = `discovery:packs:v2:${createHash("sha256").update(`${size}${every ? " all" : ""}\n${[...wanted].sort().join("\n")}`).digest("hex")}`;
+    const key = `discovery:packs:v3:${createHash("sha256").update(`${size}${every ? " all" : ""}${adult ? " adult" : ""}\n${[...wanted].sort().join("\n")}`).digest("hex")}`;
     const hit = await this.deps.cache.get(key).catch(() => null);
     if (hit) {
       try {
@@ -123,7 +128,7 @@ export class PackSuggestions {
       const matched = wanted.filter((tag) => (pack.terms[tag] ?? 0) > 0);
       if (!matched.length || (every && matched.length < wanted.length)) continue;
       // Bluesky has no way to mark a pack as adult, so what it says of itself counts, as for feeds.
-      if (saysAdult(`${pack.name}\n${pack.description}`)) continue;
+      if (!adult && (pack.sensitive || saysAdult(`${pack.name}\n${pack.description}`))) continue;
       ranked.push({
         pack,
         match: matched.reduce((sum, tag) => sum + (pack.terms[tag] ?? 0), 0),
@@ -150,7 +155,7 @@ export class PackSuggestions {
           const entry = batch.find((r) => r.pack.uri === uri);
           const creator = record(v?.["creator"]);
           if (!entry || !v || creator?.["did"] !== entry.pack.curator) continue;
-          if (labelled(v["labels"]) || labelled(creator?.["labels"])) continue;
+          if (labelled(v["labels"], adult) || labelled(creator?.["labels"], adult)) continue;
           const list = record(v["list"]);
           entry.members = count(v["listItemCount"]) ?? count(list?.["listItemCount"]);
           entry.joined = count(v["joinedAllTimeCount"]);
@@ -167,7 +172,7 @@ export class PackSuggestions {
     const apWorker = async () => {
       while (nextAp < apPacks.length && now() < deadline) {
         const entry = apPacks[nextAp++]!;
-        if (await this.stillPublic(entry)) live.add(entry.pack.uri);
+        if (await this.stillPublic(entry, adult)) live.add(entry.pack.uri);
       }
     };
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, apPacks.length) }, apWorker));
@@ -216,18 +221,19 @@ export class PackSuggestions {
 
   /**
    * Whether an ActivityPub pack is still public at its own server, read at most once an hour. One that is gone or no
-   * longer public is taken out of the index; one that can't be read just now is left out of this answer only.
+   * longer public is taken out of the index; one that can't be read just now is left out of this answer only, and so
+   * is one that is marked sensitive by now, unless the answer may hold adult packs.
    */
-  private async stillPublic(entry: Ranked): Promise<boolean> {
+  private async stillPublic(entry: Ranked, adult: boolean): Promise<boolean> {
     const { pack } = entry;
-    const key = `discovery:packcheck:v2:${packKey(pack.uri).slice("disc:pack:v1:".length)}`;
+    const key = `discovery:packcheck:v3:${packKey(pack.uri).slice("disc:pack:v1:".length)}`;
     const kept = await this.deps.cache.get(key).catch(() => null);
     if (kept === "no") return false;
-    if (kept && kept !== "no") {
+    if (kept) {
       const members = Number.parseInt(kept, 10);
-      entry.stated = kept.endsWith("d");
+      entry.stated = kept.includes("d");
       if (Number.isFinite(members) && members >= 0) entry.members = members;
-      return true;
+      return adult || !kept.includes("s");
     }
     let answer: Awaited<ReturnType<ApReader["fetch"]>>;
     try {
@@ -256,7 +262,9 @@ export class PackSuggestions {
     }
     entry.members = change.pack.members;
     entry.stated = record(answer.body)?.["discoverable"] === true;
-    await this.deps.cache.set(key, `${change.pack.members ?? "-"}${entry.stated ? "d" : ""}`, "EX", ORIGIN_CHECK_TTL_SECONDS).catch(() => undefined);
-    return true;
+    if (change.pack.sensitive !== pack.sensitive) await this.deps.index.upsert(change.pack).catch(() => undefined);
+    const found = `${change.pack.members ?? "-"}${entry.stated ? "d" : ""}${change.pack.sensitive ? "s" : ""}`;
+    await this.deps.cache.set(key, found, "EX", ORIGIN_CHECK_TTL_SECONDS).catch(() => undefined);
+    return adult || !change.pack.sensitive;
   }
 }

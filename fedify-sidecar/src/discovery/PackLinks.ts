@@ -7,8 +7,8 @@
  *  - Loops `/starter-kits/<id>/<name>`, Pixelfed `/kits/<number>`, Mastodon `/collections/<number>`.
  * (A Bluesky pack arrives from the relays itself.) The address is read once a day at most, and MAX_READS an hour over
  * all, through the signed fetch service, which applies the domain blocks and each server's own allowance. What the
- * pack's own server answers decides: it is indexed only when it says `discoverable: true`, and is public and not
- * sensitive (packChangeFromDocument); one that no longer is, is taken out. Loops' robots.txt keeps automated readers
+ * pack's own server answers decides: it is indexed only when it says `discoverable: true` and is public
+ * (packChangeFromDocument); one that no longer is, is taken out. Loops' robots.txt keeps automated readers
  * out of its /api/, not out of these addresses.
  *
  * Only the pack is kept. Neither the post nor who shared the link is stored or sent anywhere.
