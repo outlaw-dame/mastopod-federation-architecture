@@ -6,7 +6,7 @@ import type { ActivityPubBridgeIngressEvent } from "../events/ActivityPubBridgeE
 import { InMemoryProjectionLedger } from "../idempotency/ProjectionLedger.js";
 import { CanonicalToActivityPubProjector } from "../projectors/CanonicalToActivityPubProjector.js";
 import { createProtocolBridgeContexts } from "../runtime/createProtocolBridgeContexts.js";
-import { OwnPostPublisher } from "../runtime/OwnPostPublisher.js";
+import { OwnPostPublisher, type OwnPostPublisherDeps } from "../runtime/OwnPostPublisher.js";
 import { RedisPostLinkStore } from "../runtime/PostLinkStore.js";
 import { ProtocolBridgeRuntime } from "../runtime/ProtocolBridgeRuntime.js";
 import { ActivityPubToCanonicalTranslator } from "../activitypub/ActivityPubToCanonicalTranslator.js";
@@ -49,7 +49,7 @@ function fakeRedis() {
   };
 }
 
-function setup() {
+function setup(gates?: OwnPostPublisherDeps["gates"]) {
   const redis = fakeRedis();
   const links = new RedisPostLinkStore(redis);
   const aliases = new InMemoryAtAliasStore();
@@ -87,6 +87,7 @@ function setup() {
     translationContext: { ...translationContext, fetchLinkPreviews: false },
     projectionContext,
     failures: redis,
+    ...(gates ? { gates } : {}),
     now: () => clock,
   });
   const run = async (event: AtCommitV1) => {
@@ -99,6 +100,29 @@ function setup() {
 describe("own accounts' ATProto posts on the fediverse", () => {
   let t: ReturnType<typeof setup>;
   beforeEach(() => { t = setup(); });
+
+  it("sends a post, and its edit, with the limits kept beside it, and waits when they can't be read", async () => {
+    const stored: Record<string, unknown> = {
+      "app.bsky.feed.threadgate": { $type: "app.bsky.feed.threadgate", post: postUri(DID, "p1"), allow: [] },
+      "app.bsky.feed.postgate": { $type: "app.bsky.feed.postgate", post: postUri(DID, "p1"), embeddingRules: [{ $type: "app.bsky.feed.postgate#disableRule" }], createdAt: "2026-12-25T09:59:00.000Z" },
+    };
+    let down = false;
+    const limited = setup({
+      getRecord: async (_did, collection, rkey) => {
+        if (down) throw new Error("shard down");
+        return rkey === "p1" ? ({ value: stored[collection] } as never) : null;
+      },
+    });
+    const only = { canReply: { automaticApproval: [ACTOR] }, canQuote: { automaticApproval: [ACTOR] } };
+    await limited.run(commit({ action: "create", rkey: "p1", record: record("hello") }));
+    await limited.run(commit({ action: "update", rkey: "p1", record: record("hello again") }));
+    expect(limited.objects().map((object) => object["interactionPolicy"])).toEqual([only, only]);
+    await limited.run(commit({ action: "create", rkey: "p2", record: record("open") }));
+    expect(limited.objects()[2]!["interactionPolicy"]).toMatchObject({ canReply: { automaticApproval: expect.stringContaining("#Public") } });
+    down = true;
+    await expect(limited.run(commit({ action: "create", rkey: "p3", record: record("unknown") }))).rejects.toThrow("shard down");
+    expect(limited.sent).toHaveLength(3);
+  });
 
   it("publishes a post, then its edit and delete under the id the Pod gave", async () => {
     const create = commit({ action: "create", rkey: "p1", record: record("hello") });

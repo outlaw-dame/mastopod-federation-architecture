@@ -5010,6 +5010,7 @@ async function main() {
                 translationContext,
                 projectionContext,
                 failures: atRedis,
+                gates: new PodRepoRecordReader(handleResolutionReader, podRepo),
                 logger: {
                   info: (message, meta) => logger.info(meta || {}, message),
                   warn: (message, meta) => logger.warn(meta || {}, message),

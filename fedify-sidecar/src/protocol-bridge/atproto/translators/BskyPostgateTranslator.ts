@@ -219,6 +219,13 @@ function parseQuotePolicyFromRecord(
   return hasDisableRule ? "nobody" : "everyone";
 }
 
+/** Who may quote by a stored postgate; anyone when there is none, and nobody when it can't be understood. */
+export function quotePolicyOfPostgate(value: unknown): CanonicalQuotePolicy {
+  if (value == null) return "everyone";
+  const gate = postgateRecordSchema.safeParse(value);
+  return gate.success ? parseQuotePolicyFromRecord(gate.data) : "nobody";
+}
+
 function deriveRkey(uri: string | undefined): string | null {
   if (!uri) return null;
   const match = uri.match(/^at:\/\/[^/]+\/[^/]+\/([^/]+)$/);

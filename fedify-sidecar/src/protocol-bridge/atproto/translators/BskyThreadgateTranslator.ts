@@ -234,6 +234,11 @@ function parseReplyPolicyFromRecord(
   return allow.length > 0 ? "mentioned" : "nobody";
 }
 
+/** Who may reply by a stored threadgate; anyone when there is none, and nobody when it can't be understood. */
+export function replyPolicyOfThreadgate(value: unknown): CanonicalReplyPolicy {
+  return value == null ? "everyone" : parseReplyPolicyFromRecord(threadgateRecordSchema.safeParse(value).data);
+}
+
 function deriveRkey(uri: string | undefined): string | null {
   if (!uri) return null;
   const match = uri.match(/^at:\/\/[^/]+\/[^/]+\/([^/]+)$/);
