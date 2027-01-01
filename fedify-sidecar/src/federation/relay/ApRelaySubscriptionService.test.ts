@@ -10,10 +10,12 @@ import {
   DEFAULT_FEED_RELAY_ACTOR_URLS,
   DEFAULT_PUBLISHING_RELAY_ACTOR_URLS,
   DEFAULT_RELAY_ACTOR_URLS,
+  DEFAULT_SERVER_RELAY_HOSTS,
   parseLitePubRelayActorUrls,
   parseRelayActorUrls,
   validateRelayActorUrl,
   isFollowOnlyRelay,
+  serverRelayActorUrls,
   LOOPS_RELAY_ACTOR_URL,
   resolveRelayActorUrls,
 } from "./ApRelaySubscriptionService.js";
@@ -378,6 +380,90 @@ describe("DEFAULT_RELAY_ACTOR_URLS", () => {
       ...DEFAULT_PUBLISHING_RELAY_ACTOR_URLS,
     ]);
     expect(new Set(DEFAULT_RELAY_ACTOR_URLS).size).toBe(40);
+  });
+});
+
+describe("Akkoma and Pleroma servers' own relays", () => {
+  const SERVER = "https://akkoma.test/relay";
+  const WEEK = 7 * 24 * 60 * 60 * 1_000;
+
+  function makeServerService(isServerBlocked?: (url: string) => boolean) {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify({
+      id: url, type: "Application", inbox: `${url}/inbox`,
+    }), { status: 200 })));
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    const service = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: [],
+      serverRelayActorUrls: [SERVER],
+      ...(isServerBlocked ? { isServerBlocked } : {}),
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    return { service, queue };
+  }
+  const sentActivities = (queue: { enqueueOutboxIntent: { mock: { calls: unknown[][] } } }) =>
+    queue.enqueueOutboxIntent.mock.calls.map((call) => JSON.parse((call[0] as { activity: string }).activity));
+
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("names valid, distinct servers by default, and none when relays or these are off", () => {
+    const urls = serverRelayActorUrls(undefined);
+    expect(urls).toEqual(DEFAULT_SERVER_RELAY_HOSTS.map((host) => `https://${host}/relay`));
+    for (const url of urls) expect(validateRelayActorUrl(url)?.href).toBe(url);
+    expect(new Set(urls).size).toBe(urls.length);
+    expect(serverRelayActorUrls("  ", RELAY)).toEqual(urls);
+    expect(serverRelayActorUrls("none")).toEqual([]);
+    for (const off of ["none", "Off", " false "]) expect(serverRelayActorUrls(undefined, off)).toEqual([]);
+  });
+
+  it("takes an operator's own servers, and leaves one named in AP_RELAY_ACTOR_URLS to that list", () => {
+    expect(serverRelayActorUrls("Akkoma.test, other.test,akkoma.test,bad host,x/y,localhost")).toEqual([
+      SERVER, "https://other.test/relay",
+    ]);
+    expect(serverRelayActorUrls("akkoma.test,other.test", `litepub:${SERVER}`)).toEqual(["https://other.test/relay"]);
+  });
+
+  it("is followed as an actor, and gets no copies of our posts once it accepts", async () => {
+    const { service, queue } = makeServerService();
+    await followOnce(service);
+    const [follow] = sentActivities(queue);
+    expect(follow).toMatchObject({ type: "Follow", actor: LOCAL, object: SERVER, to: [SERVER] });
+    expect(await service.handleRelayResponse(SERVER, { type: "Accept", object: follow })).toBe(true);
+    expect((await service.getRelayStatuses())[0]?.state).toBe("accepted");
+    expect(await service.getAcceptedRelayTargets()).toEqual([]);
+  });
+
+  it("is not asked again after a no", async () => {
+    vi.useFakeTimers({ now: new Date("2027-01-01T00:00:00Z"), toFake: ["Date"] });
+    const { service, queue } = makeServerService();
+    await followOnce(service);
+    await service.handleRelayResponse(SERVER, { type: "Reject", object: sentActivities(queue)[0] });
+    vi.setSystemTime(Date.now() + 5 * WEEK);
+    await followOnce(service);
+    expect(queue.enqueueOutboxIntent).toHaveBeenCalledTimes(1);
+  });
+
+  it("is asked three times at most, a week apart, when it never answers", async () => {
+    vi.useFakeTimers({ now: new Date("2027-01-01T00:00:00Z"), toFake: ["Date"] });
+    const { service, queue } = makeServerService();
+    for (let day = 0; day < 60; day += 1) {
+      await followOnce(service);
+      vi.setSystemTime(Date.now() + WEEK / 7);
+    }
+    expect(queue.enqueueOutboxIntent).toHaveBeenCalledTimes(3);
+  });
+
+  it("is not followed while our block lists name the server, and is unfollowed when they start to", async () => {
+    let blocked = true;
+    const { service, queue } = makeServerService((url) => blocked && url === SERVER);
+    await followOnce(service);
+    expect(queue.enqueueOutboxIntent).not.toHaveBeenCalled();
+    blocked = false;
+    await followOnce(service);
+    blocked = true;
+    await followOnce(service);
+    expect(sentActivities(queue).map((activity) => activity.type)).toEqual(["Follow", "Undo"]);
   });
 });
 
