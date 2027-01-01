@@ -233,17 +233,20 @@ describe('RelayCrawlRequester', () => {
     for (let i = 0; i < 50; i += 1) requester.notifyOfUpdate();
     expect(planned.map(({ ms }) => ms)).toEqual([60_000]);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
-    now += 60_000;
+    // A timer that fires a moment early plans the rest instead of losing the writes.
+    now += 59_999;
     planned[0]!.fn();
+    expect(planned.map(({ ms }) => ms)).toEqual([60_000, 1]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    now += 1;
+    planned[1]!.fn();
     await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2));
     // The next write inside the new 20 minutes is planned again, and dropped on stop.
     now += 1;
-    await vi.waitFor(() => {
-      requester.notifyOfUpdate();
-      expect(planned).toHaveLength(2);
-    });
+    requester.notifyOfUpdate();
+    expect(planned).toHaveLength(3);
     requester.stop();
-    expect(cleared).toEqual([planned[1]]);
+    expect(cleared).toEqual([planned[2]]);
   });
 
   it('never starts a round while the sequencer has not answered, even when the interval fires', async () => {

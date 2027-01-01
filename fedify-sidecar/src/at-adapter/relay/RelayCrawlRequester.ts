@@ -222,7 +222,8 @@ export class RelayCrawlRequester {
     }
     const handle = this.setTimeoutImpl(() => {
       this.lateRound = null;
-      void this.requestCrawlRound();
+      // Asks, or plans the rest: a timer may fire a moment before the clock says the interval is over.
+      this.notifyOfUpdate();
     }, wait);
     handle.unref?.();
     this.lateRound = handle;
