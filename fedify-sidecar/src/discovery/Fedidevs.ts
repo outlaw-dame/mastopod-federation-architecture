@@ -32,6 +32,9 @@ const AGAIN = 60;
 const MAX_KNOWN = 600;
 const KNOWN_KEY = "discovery:fedidevs:known:v1";
 const KNOWN_SECONDS = 90 * 24 * 60 * 60;
+// Someone whose server couldn't say isn't asked again for a while, so that a slow server doesn't use up the time for the
+// rest of a pack each time it's opened.
+const UNSURE_SECONDS = 60 * 60;
 const MAX_PAGE_BYTES = 2 * 1024 * 1024;
 
 /** The packs a page of the list links to. Exported for tests. */
@@ -47,9 +50,9 @@ export class ListedMembers {
   async check(uri: string): Promise<"ok" | "no" | "unknown"> {
     const key = `discovery:listedmember:v1:${createHash("sha256").update(uri).digest("hex")}`;
     const kept = await this.deps.cache.get(key).catch(() => null);
-    if (kept === "ok" || kept === "no") return kept;
+    if (kept === "ok" || kept === "no" || kept === "unknown") return kept;
     const verdict = await this.look(uri).catch(() => "unknown" as const);
-    if (verdict !== "unknown") await this.deps.cache.set(key, verdict, "EX", MEMBER_SECONDS).catch(() => undefined);
+    await this.deps.cache.set(key, verdict, "EX", verdict === "unknown" ? UNSURE_SECONDS : MEMBER_SECONDS).catch(() => undefined);
     return verdict;
   }
 

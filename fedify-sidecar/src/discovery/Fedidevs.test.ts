@@ -45,7 +45,7 @@ describe("packs on Fedidevs", () => {
   });
 
   it("shows only people who want to be found, may be featured, and posted in the last 45 days", async () => {
-    const { members, fetch } = setup({
+    const { members, fetch, cache } = setup({
       fine: active, edge: { last: "2026-11-17" }, quiet: { last: "2026-11-16" }, never: { last: null },
       hidden: { ...active, actor: { discoverable: false } }, unsaid: { ...active, actor: { discoverable: undefined } },
       tagged: { ...active, actor: { summary: "<p>#NoBots</p>" } },
@@ -53,15 +53,17 @@ describe("packs on Fedidevs", () => {
       open: { ...active, actor: { interactionPolicy: { canFeature: { automaticApproval: [PUBLIC] } } } },
       unsure: {},
     });
+    const keep = vi.spyOn(cache, "set");
     const answers: Record<string, string> = {};
     for (const name of ["fine", "edge", "quiet", "never", "hidden", "unsaid", "tagged", "asks", "open", "unsure", "gone"]) answers[name] = await members.check(member(name));
     expect(answers).toEqual({ fine: "ok", edge: "ok", quiet: "no", never: "no", hidden: "no", unsaid: "no", tagged: "no", asks: "no", open: "ok", unsure: "unknown", gone: "no" });
     const asked = fetch.mock.calls.length;
     await members.check(member("fine"));
     expect(fetch).toHaveBeenCalledTimes(asked);
-    // Not kept, so asked again.
-    await members.check(member("unsure"));
-    expect(fetch).toHaveBeenCalledTimes(asked + 2);
+    // Kept for an hour only, so that the rest of a pack gets its turn.
+    expect(await members.check(member("unsure"))).toBe("unknown");
+    expect(fetch).toHaveBeenCalledTimes(asked);
+    expect((keep.mock.calls as unknown[][]).filter((call) => call[1] === "unknown")).toEqual([[expect.any(String), "unknown", "EX", 3600]]);
   });
 
   it("puts a pack in the index with the people who may be shown, and takes out one with too few", async () => {
