@@ -1,0 +1,65 @@
+name: Outside AI trial
+
+# Public research data only. Sends no post of anyone here, and logs no key.
+on:
+  push:
+    branches: [claude/project-thread-jxld6k]
+    paths: ['trials/outside-ai/**', '.github/workflows/outside-ai-trial.yml']
+
+permissions:
+  contents: read
+
+env:
+  GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+jobs:
+  translate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: docker run -d --name lt -p 127.0.0.1:5000:5000 -e LT_LOAD_ONLY=en,de,es,fr,pt,ja -e LT_DISABLE_WEB_UI=true libretranslate/libretranslate:v1.11.0
+      - run: for i in $(seq 180); do curl -sf http://127.0.0.1:5000/languages >/dev/null && exit 0; sleep 4; done; docker logs lt | tail -20; exit 1
+      - run: python3 trials/outside-ai/translate.py
+      - run: docker stats --no-stream lt
+  pictures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: pip install -q pillow && python3 trials/outside-ai/pictures.py
+      - run: python3 trials/outside-ai/summaries.py
+  pictures-own:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: { GEMINI_API_KEY: '' }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: |
+          cd "$RUNNER_TEMP"; R=google/gemma-4-E4B-it-qat-q4_0-gguf
+          curl -sf "https://huggingface.co/api/models/$R" | jq -r '.siblings[].rfilename'
+          P=$(curl -sf "https://huggingface.co/api/models/$R" | jq -r '[.siblings[].rfilename|select(test("mmproj"))][0]')
+          curl -sfL -o model.gguf "https://huggingface.co/$R/resolve/main/gemma-4-E4B_q4_0-it.gguf"; curl -sfL -o mmproj.gguf "https://huggingface.co/$R/resolve/main/$P"
+          docker run -d --name llama --network host -v "$PWD:/w" ghcr.io/ggml-org/llama.cpp:server -m /w/model.gguf --mmproj /w/mmproj.gguf -t 4 -c 6144 -np 1 --jinja --host 127.0.0.1 --port 8080
+          for i in $(seq 150); do curl -sf http://127.0.0.1:8080/health >/dev/null && break; sleep 2; done; curl -sf http://127.0.0.1:8080/health || { docker logs llama 2>&1 | tail -20; exit 1; }
+      - run: pip install -q pillow && python3 trials/outside-ai/pictures.py --local
+      - run: docker stats --no-stream llama
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: pip install -q numpy pyarrow && npm ci --silent
+        working-directory: fedify-sidecar/topic-model
+      - run: |
+          mkdir "$RUNNER_TEMP/w" && cd "$RUNNER_TEMP/w"; T="$GITHUB_WORKSPACE/trials/outside-ai"; M="$GITHUB_WORKSPACE/fedify-sidecar/topic-model"
+          python3 "$T/search.py" items
+          node "$M/prefetch.mjs" "$PWD/model" || true
+          printf '%s\n' 0 1 2 3 | GEMINI_API_KEY= xargs -P 4 -I{} node "$T/embed.mjs" {} 4 "$M" "$PWD/model"
+          python3 "$T/search.py" score
