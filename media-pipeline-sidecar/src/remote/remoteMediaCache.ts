@@ -294,11 +294,15 @@ export class RemoteMediaCache {
    * wait: then the caller goes on with it.
    */
   async giveUpUnwanted(sourceUrl: string): Promise<boolean> {
-    const wanted = this.key('wanted', remoteSourceId(sourceUrl));
-    if ((await this.store.get(wanted)) !== null) return false;
+    if (await this.isWanted(sourceUrl)) return false;
     await this.store.del(this.key('fetching', remoteSourceId(sourceUrl)));
     // Somebody may have come just before the claim went, and so started no fetch of their own.
-    return (await this.store.get(wanted)) === null || !(await this.claimFetch(sourceUrl));
+    return !(await this.isWanted(sourceUrl)) || !(await this.claimFetch(sourceUrl));
+  }
+
+  /** What a post of ours holds on to is wanted whether or not anybody is looking. */
+  private async isWanted(sourceUrl: string): Promise<boolean> {
+    return (await this.store.get(this.key('wanted', remoteSourceId(sourceUrl)))) !== null || (await this.isPinned(sourceUrl));
   }
 
   /** Keep a remote-source fetch claim through a durable retry cooldown.

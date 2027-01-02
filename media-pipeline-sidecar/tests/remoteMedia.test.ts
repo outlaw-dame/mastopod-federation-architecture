@@ -229,6 +229,14 @@ test('a fetch is given up only when nobody waits for it, and the next view start
   assert.equal(await cache.claimFetch(URL_A), true);
 });
 
+test('a pinned file is never given up', async () => {
+  const { cache } = setup();
+  await cache.pin(URL_A, 'https://pod.example/alice/posts/1');
+  await cache.claimFetch(URL_A);
+  assert.equal(await cache.giveUpUnwanted(URL_A), false);
+  assert.equal(await cache.isFetching(URL_A), true);
+});
+
 test('whoever comes just as a fetch is given up still gets it, once', async () => {
   const { cache, store } = setup();
   store.expire = async (key: string) => store.values.has(key);
