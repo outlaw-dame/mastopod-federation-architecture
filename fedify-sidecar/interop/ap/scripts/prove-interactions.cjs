@@ -245,6 +245,10 @@ function mastodonApi(call) {
     async shownAs(accountId) {
       return ok2xx(await call('GET', `/api/v1/accounts/${accountId}`), 'account').acct;
     },
+    // Where the server says the account moved to; null when it says nothing.
+    async movedTo(accountId) {
+      return ok2xx(await call('GET', `/api/v1/accounts/${accountId}`), 'account').moved?.id ?? null;
+    },
     async follow(accountId) {
       ok2xx(await call('POST', `/api/v1/accounts/${accountId}/follow`, {}), 'follow');
     },
