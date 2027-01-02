@@ -14,6 +14,7 @@ import {RedPandaProducer,type ActivityEvent} from "../../streams/redpanda-produc
 import {DEFAULT_ACTIVITYPUB_OUTBOUND_DELIVERY_POLICY} from "../../protocol-bridge/projectors/activitypub/ActivityPubDeliveryPolicy.js";
 import {DisposableManagedZeroTargetEventMarker} from "./ManagedZeroTargetEventMarkerFixture.js";
 import {OutboxIntentDeduper,extractOutboxIntentId} from "../../utils/OutboxIntentDeduper.js";
+import {resolvePublicSearchConsent,isPublicSearchIndexable} from "../../utils/searchConsent.js";
 
 assert.equal(process.env["NODE_ENV"],"development");
 assert.equal(process.env["MANAGED_OUTBOX_ADMISSION_DISPOSABLE"],"confirmed");
@@ -28,12 +29,16 @@ const id=randomUUID(),owner="https://local.example/alice",PUBLIC="https://www.w3
 const sha=(s:string)=>createHash("sha256").update(s).digest("hex");
 function fixture(){
   const published=new Date(Date.now()-1000).toISOString(),activityId=owner+"/activities/"+id;
+  const positive=process.env["MANAGED_EVENT_CONSENT_POSITIVE"]==="confirmed";
+  assert.ok(!positive||!negative);
   const activity={id:activityId,type:"Create",actor:owner,to:PUBLIC,published,
-    object:{id:owner+"/posts/"+id,type:"Note",attributedTo:owner,to:PUBLIC,content:"Controlled authored observation"}};
+    object:{id:owner+"/posts/"+id,type:"Note",attributedTo:owner,to:PUBLIC,content:"Controlled authored observation",...(positive?{searchableBy:PUBLIC}:{})}};
   const intentId="apdm-v1-"+activityPubDeliveryPlanFingerprint({schema:"ap.delivery-plan.v1",activityId,actorUri:owner,localRecipientUris:[],remoteRecipientUris:[]});
   const raw=JSON.stringify(activity),source:DisposableManagedSourceBinding={sourceId:"urn:apods:managed-conversation:v2:event-source:"+sha(activityId),
     epoch:"1".repeat(64),rootRawSha:"2".repeat(64),rawSha:sha(raw),providerPlanDigest:sha("plan:"+id),sourcePublished:published};
-  const meta={visibility:"public" as const,isPublicActivity:true,isPublicIndexable:false,managedSourceBinding:source};
+  const searchConsent=positive?resolvePublicSearchConsent(activity.object):undefined;
+  if(positive)assert.ok(searchConsent?.isPublic&&searchConsent.explicitlySet&&isPublicSearchIndexable(activity.object,{consent:searchConsent}));
+  const meta={visibility:"public" as const,isPublicActivity:true,isPublicIndexable:positive,managedSourceBinding:source,...(searchConsent?{searchConsent}:{})};
   const intent={...createOutboxIntent({intentId,activityId,actorUri:owner,activity:raw,targets:[],meta}),createdAt:Date.parse(published)};
   return {intent,source};
 }
