@@ -37,6 +37,7 @@ runSecureWorker({
   stream: MediaStreams.FETCH,
   group: 'media',
   consumer: 'fetch-worker-1',
+  concurrency: config.fetchWorkerConcurrency,
   handler: async (message) => {
     let transientObjectKey: string | null = null;
     let scratchDir: string | undefined;

@@ -165,6 +165,11 @@ function loadConfigFromEnv() {
     pendingMinIdleMs: parsePositiveInt(process.env.PENDING_MIN_IDLE_MS, 60000),
     pendingClaimBatchSize: parsePositiveInt(process.env.PENDING_CLAIM_BATCH_SIZE, 50),
     workerReadCount: parsePositiveInt(process.env.WORKER_READ_COUNT, 10),
+    // Other servers' files fetched at once (about what a browser opens to one
+    // site), and pictures converted and stored at once. Both mostly wait on the
+    // network; the visual review still takes one picture at a time.
+    fetchWorkerConcurrency: parsePositiveInt(process.env.FETCH_WORKER_CONCURRENCY, 6),
+    imageWorkerConcurrency: parsePositiveInt(process.env.IMAGE_WORKER_CONCURRENCY, 4),
     workerBlockMs: parsePositiveInt(process.env.WORKER_BLOCK_MS, 5000),
     workerMaxScheduledRetries: parsePositiveInt(process.env.WORKER_MAX_SCHEDULED_RETRIES, 4),
     workerRetryBaseDelayMs: parsePositiveInt(process.env.WORKER_RETRY_BASE_DELAY_MS, 1000),
