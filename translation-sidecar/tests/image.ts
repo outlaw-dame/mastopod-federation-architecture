@@ -34,7 +34,7 @@ const asleep = async () =>
 
 for (let tries = 0; ; tries += 1) {
   if (await fetch(`${service}/health`).then((response) => response.ok, () => false)) break;
-  if (tries > 120) throw new Error('The service did not start');
+  if (tries > 60) throw new Error('The service did not start');
   await wait(500);
 }
 const refused = await fetch(`${service}/v1/chat/completions`, { method: 'POST', body: '{}' });

@@ -1,7 +1,8 @@
 #!/bin/sh
 # The server reads its key from LLAMA_API_KEY. Without one anything on the network could use it, so it doesn't start.
 set -eu
-if [ "${#LLAMA_API_KEY}" -lt 16 ]; then
+key=${LLAMA_API_KEY:-}
+if [ "${#key}" -lt 16 ]; then
   echo 'LLAMA_API_KEY must hold at least 16 characters' >&2
   exit 1
 fi
@@ -12,4 +13,4 @@ exec /app/llama-server --model /models/hy-mt3-1.8b.gguf --alias hy-mt3-1.8b --ji
   --threads "${THREADS:-4}" --threads-batch "${THREADS:-4}" \
   --ctx-size 8192 --parallel 2 --cache-ram 0 \
   --sleep-idle-seconds "${SLEEP_AFTER_SECONDS:-600}" \
-  --no-mmap --no-webui --no-slots
+  --no-webui --no-slots

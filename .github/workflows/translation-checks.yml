@@ -24,6 +24,8 @@ jobs:
         with: { persist-credentials: false }
       - name: Build the image
         run: docker build -t translation translation-sidecar
+      - name: TEMPORARY the server's options
+        run: docker run --rm --entrypoint /app/llama-server translation --help | grep -iE -A2 'mmap|load-mode|sleep-idle|webui|--ui|slots|cache-ram|log-prompt|verbos'
       - name: It does not start without a key
         run: if docker run --rm translation; then exit 1; fi
       - name: Translate posts
