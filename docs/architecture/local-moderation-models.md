@@ -48,6 +48,10 @@ for our own users' media, whose new post then goes out sensitive, and on
 author's own mark is never taken off. A file that couldn't be reviewed is shown
 as it came.
 
+How often it marks an ordinary photo by mistake: run the workflow "Local visual
+review candidate" by hand, which reviews 800 everyday photos (COCO val2017,
+`scripts/measureOrdinaryPhotos.ts`). What it misses isn't measured here.
+
 The existing exact SHA-256 and trusted PDQ policy remain unchanged.
 The candidate pdq-wasm package requires upstream/reference hash conformance
 and supply-chain review before its hashes may enter the existing PDQ matcher.
