@@ -96,6 +96,9 @@ export interface PublicContentDocument {
    */
   hashtagOnly?: boolean;
 
+  /** ActivityPub: when the author sent the version held here. An older version or removal does not apply. */
+  sourceObservedAt?: string;
+
   isDeleted: boolean;
   indexedAt: string;
 }

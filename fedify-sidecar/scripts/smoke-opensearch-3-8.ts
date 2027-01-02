@@ -61,6 +61,7 @@ try {
   await exerciseLexicalSearchBoundary();
   await exerciseLifecycleDeletionReceipt();
   await exerciseHashtagOnlyPosts();
+  await exerciseRemovalOrder();
   await exerciseDiscovery();
   await assertLegacyPipelineMigration();
 
@@ -424,6 +425,45 @@ async function exerciseDiscovery(): Promise<void> {
     for (const { id } of posts) await contentStore.delete(id);
     await authorStore.delete(authorId);
     await native.indices.refresh({ index: 'public-content-v1,public-author-v1' });
+  }
+}
+
+/** A removal read before, or long after, the versions of the post it applies to. */
+async function exerciseRemovalOrder(): Promise<void> {
+  const aliases = new InMemorySearchDocAliasCache();
+  const writer = new PublicContentIndexWriter(contentStore, aliases, new DefaultSearchDedupService(aliases));
+  const actorUri = 'https://example.test/users/removal-order';
+  const objectUri = `${actorUri}/posts/1`;
+  const id = `ap:${objectUri}`;
+  const start = Date.now();
+  const version = (at: number, uri = objectUri) => ({
+    upsertKind: 'full' as const, stableDocId: `ap:${uri}`, protocolSource: 'ap' as const, sourceKind: 'remote' as const,
+    ap: { objectUri: uri }, author: { apUri: actorUri }, observedAt: at, authorSent: 'edit' as const,
+    content: { text: 'papelremovalordersentinel', createdAt: new Date(start).toISOString() },
+    indexedAt: new Date(start).toISOString(),
+  });
+  const madePrivate = (at: number) => writer.onDelete({
+    stableDocId: id, reason: 'visibility_narrowed', deleteMode: 'hard', deletedAt: new Date().toISOString(),
+    removedAt: at, apOwner: { objectUri, actorUri },
+  });
+  try {
+    await madePrivate(start + 1);
+    await writer.onUpsert(version(start));
+    assert((await contentStore.get(id)) === null, 'an older public version brought back a post made private');
+    await writer.onUpsertBatch([version(start), version(start, `${objectUri}0`)]);
+    assert((await contentStore.get(id)) === null, 'a batch brought back a post made private');
+    assert((await contentStore.get(`${id}0`)) !== null, 'a batch lost the post next to a removed one');
+    await writer.onUpsert(version(start + 2));
+    await madePrivate(start + 1);
+    assert((await contentStore.get(id)) !== null, 'a late removal hid a post made public again');
+    await writer.onUpsert(version(start + 4)); // unchanged text: only its date moves
+    await madePrivate(start + 3);
+    assert((await contentStore.get(id)) !== null, 'a late removal hid a post its author confirmed as public');
+    await madePrivate(start + 5);
+    assert((await contentStore.get(id)) === null, 'the newest removal did not apply');
+  } finally {
+    await contentStore.delete(id);
+    await contentStore.delete(`${id}0`);
   }
 }
 

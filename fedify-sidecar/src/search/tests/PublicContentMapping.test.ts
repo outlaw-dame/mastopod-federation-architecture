@@ -45,6 +45,7 @@ const DOCUMENT_FIELDS: Record<keyof PublicContentDocument, 'mapped' | 'never-wri
   bridge: 'mapped',
   searchableByPost: 'mapped',
   hashtagOnly: 'mapped',
+  sourceObservedAt: 'mapped',
   isDeleted: 'mapped',
   indexedAt: 'mapped',
 };

@@ -57,6 +57,11 @@ export interface SearchPublicUpsertV1 {
     publicationUri?: string;
   };
 
+  /** ActivityPub: epoch ms this version was sent, on the same clock as its removals (removedAt). */
+  observedAt?: number;
+  /** ActivityPub: sent by its own author, so observedAt dates this version of the post. */
+  authorSent?: 'create' | 'edit';
+
   /** The post itself says it is searchable, whatever its author's account says (FEP-268d). */
   searchableByPost?: boolean;
 
@@ -139,6 +144,11 @@ export interface SearchPublicDeleteV1 {
     | 'visibility_narrowed';
   deleteMode: 'soft' | 'hard';
   deletedAt: string;
+  /**
+   * With apOwner or apDeleter: epoch ms the author removed it, on the same clock
+   * as observedAt. Versions up to then stay out, even when read later.
+   */
+  removedAt?: number;
 }
 
 /**

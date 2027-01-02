@@ -31,6 +31,21 @@ import {
 } from '../../utils/searchConsent.js';
 import { languageCodes } from '../../discovery/Languages.js';
 
+function epochMs(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * When this version was sent: our Pods' own time for local posts, the time we
+ * received it for remote ones. Tombstones carry the same clock (deletedAt).
+ */
+function observedAtOf(event: any): number | undefined {
+  return epochMs(event.meta?.originFetch?.fetchedAt) ?? epochMs(event.streamTimestamp) ??
+    epochMs(event.origin === 'local' ? event.publishedAt : event.receivedAt);
+}
+
+const withRemovalTime = (removedAt: number | undefined) => removedAt === undefined ? {} : { removedAt };
+
 export class ApSearchProjector {
   /** Object types indexed from a Tier 2 hydrated relay Announce. */
   static readonly ANNOUNCE_OBJECT_TYPES: ReadonlySet<string> = new Set(['Note', 'Article', 'Page', 'Video', 'Audio']);
@@ -155,6 +170,7 @@ export class ApSearchProjector {
           reason: 'search_consent_revoked',
           deleteMode: 'hard',
           deletedAt: new Date().toISOString(),
+          ...withRemovalTime(observedAtOf(event)),
           apOwner: { objectUri, actorUri },
         };
         await this.eventPublisher.publish('search.public.delete.v1', withdrawal as any);
@@ -164,6 +180,7 @@ export class ApSearchProjector {
 
     // Resolve identity
     const identity = await this.identityResolver.resolveByApUri(actorUri);
+    const observedAt = observedAtOf(event);
 
     // Determine stable ID
     const isLocal = event.origin === 'local';
@@ -229,6 +246,11 @@ export class ApSearchProjector {
         tags
       },
       relations,
+      ...(observedAt !== undefined ? { observedAt } : {}),
+      // What Tier 2 read from the post's server says when it was read, not when it was written.
+      ...(activity.type !== 'Announce' && !event.meta?.originFetch
+        ? { authorSent: activity.type === 'Update' ? 'edit' as const : 'create' as const }
+        : {}),
       searchableByPost: postDecides && shouldIndex,
       hashtagOnly,
       ...(hashtagOnly && activity.type === 'Update' && (event.actorUri === undefined || event.actorUri === actorUri)
@@ -262,6 +284,7 @@ export class ApSearchProjector {
         reason: 'visibility_narrowed',
         deleteMode: 'hard',
         deletedAt: new Date().toISOString(),
+        ...withRemovalTime(epochMs(event.deletedAt)),
         apOwner: { objectUri, actorUri: event.actorUri },
       };
       await this.eventPublisher.publish('search.public.delete.v1', withdrawal as any);
@@ -283,6 +306,7 @@ export class ApSearchProjector {
       reason: 'ap_tombstone',
       deleteMode: 'soft',
       deletedAt: new Date().toISOString(),
+      ...withRemovalTime(epochMs(event.deletedAt)),
       apDeleter: event.actorUri,
     };
 

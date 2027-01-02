@@ -175,6 +175,7 @@ export const PublicContentMapping = {
 
       searchableByPost: { type: 'boolean' },
       hashtagOnly: { type: 'boolean' },
+      sourceObservedAt: { type: 'date' },
       isDeleted: { type: 'boolean' },
     },
   },
