@@ -177,5 +177,6 @@ def photos():
             print(f"  {k[0][:6]} {'tuned' if k[1] else 'first'} {checks[n].get(k)}:", arms[k][n].get("alt") or arms[k][n])
 
 
-{"names": names, "species": species, "photos": photos}[sys.argv[1]]()
-totals()
+if __name__ == "__main__":
+    {"names": names, "species": species, "photos": photos}[sys.argv[1]]()
+    totals()
