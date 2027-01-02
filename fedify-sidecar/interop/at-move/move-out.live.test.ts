@@ -168,7 +168,7 @@ beforeAll(async () => {
       };
     },
   });
-  await plcClient.updateAtprotoKey(did, rotation, harness.shard.didKeyOf(did));
+  await plcClient.updateAtprotoSigningKey(did, rotation, harness.shard.didKeyOf(did));
   oldUrl = await harness.app.listen({ port: 0, host: '127.0.0.1' });
 });
 
