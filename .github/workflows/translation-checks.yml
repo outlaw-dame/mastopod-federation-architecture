@@ -22,8 +22,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: { persist-credentials: false }
-      - name: TEMPORARY the model's revision and checksum
-        run: curl -sI https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q4_K_M.gguf | grep -iE 'x-repo-commit|x-linked-etag|x-linked-size'
       - name: Build the image
         run: docker build -t translation translation-sidecar
       - name: It does not start without a key
