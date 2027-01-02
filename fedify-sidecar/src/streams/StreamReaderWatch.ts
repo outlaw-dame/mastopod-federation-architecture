@@ -112,7 +112,8 @@ const UNREACHABLE = "redpanda";
 
 export class StreamReaderWatch {
   private timer: ReturnType<typeof setTimeout> | null = null;
-  private stopped = true;
+  private started = false;
+  private stopped = false;
   private failures = 0;
   /** What was behind at the last check. */
   private suspects = new Set<string>();
@@ -129,8 +130,8 @@ export class StreamReaderWatch {
   }
 
   start(): void {
-    if (!this.stopped) return;
-    this.stopped = false;
+    if (this.started) return;
+    this.started = true;
     this.schedule();
   }
 
