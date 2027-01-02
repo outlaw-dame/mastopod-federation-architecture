@@ -1,5 +1,7 @@
 name: Managed authored downstream consumer proof (inactive)
 on:
+  push:
+    branches: [qualify/managed-search-withdrawal]
   workflow_dispatch:
   pull_request:
     branches: [master]
@@ -34,6 +36,7 @@ jobs:
           NODE_ENV: development
           APDM_COMPLETION_MARKER_V2_CUTOVER: fresh
           MANAGED_OUTBOX_ADMISSION_DISPOSABLE: confirmed
+          MANAGED_CONSUMER_WITHDRAWAL_PROOF: confirmed
           MANAGED_EVENT_MARKER_DISPOSABLE: confirmed
           MANAGED_EVENT_REDIS_URL: redis://:disposable-managed-event@127.0.0.1:30505
           MANAGED_EVENT_EVIDENCE: ${{ runner.temp }}/managed-observed-event.json

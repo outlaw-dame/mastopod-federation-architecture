@@ -4,11 +4,15 @@ import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { Kafka, logLevel } from "kafkajs";
+import { Kafka, logLevel, CompressionTypes } from "kafkajs";
 import { createClient } from "redis";
 import { Client } from "@opensearch-project/opensearch";
 import { createSearchIndexerService } from "../../search/service/SearchIndexerService.js";
-import type { OutboxIntent } from "../../queue/sidecar-redis-queue.js";
+import { RedisStreamsQueue, createOutboxIntent, type OutboxIntent } from "../../queue/sidecar-redis-queue.js";
+import { RedPandaProducer } from "../../streams/redpanda-producer.js";
+import { OutboxIntentWorker } from "../outbox-intent-worker.js";
+import { DEFAULT_ACTIVITYPUB_OUTBOUND_DELIVERY_POLICY } from "../../protocol-bridge/projectors/activitypub/ActivityPubDeliveryPolicy.js";
+import { resolvePublicSearchConsent, isPublicSearchIndexable } from "../../utils/searchConsent.js";
 
 assert.equal(process.env["MANAGED_EVENT_MARKER_DISPOSABLE"],"confirmed");
 assert.equal(process.env["NODE_ENV"],"development");
@@ -116,6 +120,116 @@ async function launch(crash:boolean){
   catch(e){child.kill("SIGKILL");await exit;throw e;}
   return {child,exit};
 }
+/**
+ * Scope: actual producer mapper + OS4 downstream ownership, not native
+ * signature/admission qualification. The control actor identities are synthetic.
+ * A successful Delete replay must be independent of the completion cache.
+ * The final separately logged hard-withdrawal cache-loss diagnostic is a
+ * readiness gate, not an expected-pass loophole.
+ */
+async function qualifyWithdrawal(records:{key:Buffer|null,value:Buffer,headers:any}[]){
+  const owner=intent.actorUri,other="https://local.example/collection-owner",PUBLIC="https://www.w3.org/ns/activitystreams#Public";
+  const otherPost={...object,id:owner+"/standalone/"+randomUUID(),content:"Independent standalone post"};
+  const collection=other+"/conversation/"+randomUUID(),history=collection+"/history";
+  const stream1=group+".stream1",stream2=group+".stream2";
+  await admin.createTopics({topics:[stream1,stream2].map(topic=>({topic,numPartitions:1,replicationFactor:1})),waitForLeaders:true});
+  const mappedProducer=new RedPandaProducer({brokers:[broker],clientId:group+".mapper",connectionTimeout:5000,requestTimeout:5000,
+    stream1Topic:stream1,stream2Topic:stream2,firehoseTopic:topic,tombstoneTopic:tomb,
+    compressionType:CompressionTypes.None,batchSize:1,lingerMs:0});
+  // This queue remains disconnected; only the exact existing mapper is called.
+  const queue=new RedisStreamsQueue({redisUrl});
+  const worker=new OutboxIntentWorker(queue,mappedProducer,{concurrency:1,outboundJobMaxAttempts:2,
+    activityPubOutboundDeliveryPolicy:DEFAULT_ACTIVITYPUB_OUTBOUND_DELIVERY_POLICY});
+  const mapper=worker as unknown as {publishEventLog:(intent:OutboxIntent,activity:Record<string,unknown>)=>Promise<void>};
+  const markerFor=(i:OutboxIntent,t:string)=>"search:completed-outbox-intent:"+(t===tomb?"tombstone:":"")+"v1:"+i.intentId;
+  function make(actor:string,type:string,target:unknown,extra:Record<string,unknown>={},meta:OutboxIntent["meta"]={visibility:"public",isPublicActivity:true,isPublicIndexable:false}){
+    const id=actor+"/activities/"+randomUUID();
+    return createOutboxIntent({intentId:randomUUID(),activityId:id,actorUri:actor,
+      activity:JSON.stringify({id,type,actor,object:target,to:PUBLIC,published:new Date().toISOString(),...extra}),targets:[],meta});
+  }
+  const high=async(t:string)=>(await admin.fetchTopicOffsets(t))[0]!.high;
+  async function waitOffset(t:string,offset:string){
+    await until(async()=>{
+      const result=await admin.fetchOffsets({groupId:group,topics:[t]});
+      return result[0]?.partitions[0]?.offset;
+    },v=>v===offset);
+  }
+  async function publish(i:OutboxIntent,deltaFire:number,deltaTomb:number){
+    const beforeFire=BigInt(await high(topic)),beforeTomb=BigInt(await high(tomb));
+    await mapper.publishEventLog(i,JSON.parse(i.activity));
+    const nextFire=await high(topic),nextTomb=await high(tomb);
+    assert.equal(BigInt(nextFire)-beforeFire,BigInt(deltaFire));
+    assert.equal(BigInt(nextTomb)-beforeTomb,BigInt(deltaTomb));
+    if(deltaFire){await waitOffset(topic,nextFire);assert.equal(await redis.get(markerFor(i,topic)),"1");}
+    if(deltaTomb){await waitOffset(tomb,nextTomb);assert.equal(await redis.get(markerFor(i,tomb)),"1");}
+  }
+  async function byUri(uri:string){return (await docs()).find(h=>h._id===uri)?._source??null;}
+  function publishable(post:unknown):OutboxIntent["meta"]{
+    const consent=resolvePublicSearchConsent(post);
+    assert.ok(consent.isPublic&&consent.explicitlySet&&isPublicSearchIndexable(post,{consent}));
+    return {visibility:"public",isPublicActivity:true,isPublicIndexable:true,searchConsent:consent};
+  }
+  try{
+    await mappedProducer.connect();
+    const standalone=make(owner,"Create",otherPost,{},publishable(otherPost));
+    await publish(standalone,1,0);
+    const beforeA=await byUri(object.id),beforeB=await byUri(otherPost.id);
+    assert.ok(beforeA&&!beforeA.isDeleted&&beforeB&&!beforeB.isDeleted);
+    assert.equal(beforeB.author.apUri,owner);assert.equal(beforeB.text,otherPost.content);
+
+    const remove=make(other,"Remove",object.id,{target:{id:history,type:"OrderedCollection",attributedTo:other},context:collection});
+    await publish(remove,1,0);
+    const wrongDelete=make(other,"Delete",object.id);
+    await publish(wrongDelete,1,1);
+    assert.deepEqual(await byUri(object.id),beforeA);
+    assert.deepEqual(await byUri(otherPost.id),beforeB);
+    console.log(JSON.stringify({managedRemove:true,wrongAuthorDeleteDenied:true,authorDocsUnchanged:true,
+      observedEngagement:beforeA.engagement??null,unrelatedEngagement:beforeB.engagement??null}));
+
+    const authoredDelete=make(owner,"Delete",object.id);
+    await publish(authoredDelete,1,1);
+    const deleted=await byUri(object.id);
+    assert.ok(deleted?.isDeleted);assert.equal(deleted.text,"");assert.equal(deleted.author.apUri,owner);
+    assert.deepEqual(await byUri(otherPost.id),beforeB);
+    assert.equal(await redis.del(marker),1);
+    // Explicit marker-loss simulation in the actual disposable store, not a
+    // new TTL or a claim that such a loss happened in production.
+    await producer.send({topic,messages:records.map(x=>({...x,partition:0}))});
+    await waitOffset(topic,await high(topic));
+    assert.equal(await redis.get(marker),"1");
+    assert.deepEqual(await byUri(object.id),deleted);
+    assert.deepEqual(await byUri(otherPost.id),beforeB);
+    console.log(JSON.stringify({authorDelete:true,storedTombstone:true,createMarkerRemoved:true,staleCreateRejected:true,unrelatedDocUnchanged:true}));
+
+    // An unauthorized co-hosted actor cannot withdraw another author's post,
+    // even if both the object URI and policy are otherwise valid.
+    const withdrawnPost={...otherPost,searchableBy:owner};
+    const withdrawnConsent=resolvePublicSearchConsent(withdrawnPost);
+    assert.equal(withdrawnConsent.isPublic,false);assert.equal(withdrawnConsent.explicitlySet,true);
+    const optout={visibility:"public" as const,isPublicActivity:true,isPublicIndexable:false,searchConsent:withdrawnConsent};
+    await publish(make(other,"Update",withdrawnPost,{},optout),1,0);
+    assert.deepEqual(await byUri(otherPost.id),beforeB);
+    await publish(make(owner,"Update",withdrawnPost,{},optout),1,0);
+    assert.equal(await byUri(otherPost.id),null);
+    await publish(standalone,1,0);
+    assert.equal(await byUri(otherPost.id),null);
+    console.log(JSON.stringify({wrongAuthorWithdrawalDenied:true,authorConsentWithdrawal:true,sameIntentReplayWithMarkerRetainedDenied:true}));
+
+    // Separate diagnostic: an authoritative sticky consent fence is not a
+    // Redis dedupe cache. Missing marker must not turn stale consent into
+    // current consent. If it does, this readiness gate must fail.
+    assert.equal(await redis.del(markerFor(standalone,topic)),1);
+    await publish(standalone,1,0);
+    const resurrected=await byUri(otherPost.id);
+    assert.deepEqual(await byUri(object.id),deleted);
+    assert.equal(await high(dlq),"0");
+    console.log(JSON.stringify({diagnostic:"hard-consent-withdrawal-after-marker-loss",resurrected:resurrected!==null,
+      stableDocId:resurrected?.stableDocId??null,otherOriginDeleteStillTombstoned:true,
+      activationQualified:resurrected===null}));
+    assert.equal(resurrected,null,"sticky AP consent withdrawal must survive completion-marker loss");
+  }finally{await mappedProducer.disconnect();}
+}
+
 let live:Awaited<ReturnType<typeof launch>>|undefined;
 try{
   assert.equal(await redis.get(marker),null);
@@ -155,6 +269,11 @@ try{
   await until(committed,x=>x===high);
   assert.equal(await redis.get(marker),"1");assert.ok(await redis.ttl(marker)>0);
   await assertDoc();
+  if(positive&&process.env["MANAGED_CONSUMER_WITHDRAWAL_PROOF"]==="confirmed"){
+    assert.equal((await admin.fetchTopicOffsets(dlq))[0]!.high,"0");
+    console.log(JSON.stringify({baselineManagedConsumer:true,realPhysical:2,committed:high,docs:1,postEffectCrash:true,completionMarker:true,unexpectedAliases:0}));
+    await qualifyWithdrawal(records);
+  }
   live.child.send("stop");assert.equal((await live.exit).code,0);live=undefined;
   assert.equal((await admin.fetchTopicOffsets(dlq))[0]!.high,"0");
   console.log(JSON.stringify({positive,realPhysical:2,committed:high,docs:positive?1:0,postEffectCrash:positive,completionMarker:true,canonicalAliasCount:positive?2:0,unexpectedAliases:0}));
