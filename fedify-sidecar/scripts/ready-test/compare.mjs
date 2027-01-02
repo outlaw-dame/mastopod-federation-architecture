@@ -1,5 +1,5 @@
 /**
- * Compares ready-made classifiers with today's check at the same number of stops: node compare.mjs posts.json ready.json label eg*.json
+ * Compares ready-made classifiers with today's check at the same number of stops: node compare.mjs posts.json ready-1.json,ready-2.json label eg*.json
  * Each way of checking stops its top share of the new posts for hate, threat and rude; ChatGPT's larger model then judges the stopped ones, not
  * knowing which way stopped them. OpenAI's moderation tool and ChatGPT's small model read only what a picker finds suspect, as they would on staging.
  * A post's words only are sent. The log gets numbers, never a post, its author or its address.
@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 const [, , from, readyFrom, label, ...files] = process.argv, json = (file) => JSON.parse(readFileSync(file, "utf8"));
-const posts = json(from), ready = json(readyFrom), eg = Object.assign({}, ...files.map(json));
+const posts = json(from), ready = Object.assign({}, ...readyFrom.split(",").map(json)), eg = Object.assign({}, ...files.map(json));
 const MOST_JUDGED = Number(process.env.MOST_JUDGED) || 380, SHARE = { hate: 0.003, threat: 0.0015, rude: 0.003 }, KINDS = Object.keys(SHARE);
 const headers = { "content-type": "application/json", authorization: `Bearer ${process.env.OPENAI_API_KEY}` };
 const POLICY = /const POLICY = `([\s\S]*?)`;/u.exec(readFileSync(new URL("../flag-test/ask.mjs", import.meta.url), "utf8"))[1];

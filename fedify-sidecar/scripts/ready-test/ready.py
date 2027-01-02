@@ -1,4 +1,4 @@
-"""Scores every post with open, ready-made classifiers, on the processor only: ready.py posts.json out.json
+"""Scores every post with open, ready-made classifiers, on the processor only: ready.py posts.json out.json model...
 Writes each label's score before it is squashed to 0..1, so that two near-certain posts still have an order. No model's own code is run.
 Logs speed and a few made-up sentences' scores, never a collected post."""
 import json, re, sys, time
@@ -9,7 +9,9 @@ from safetensors.torch import load_file
 from torch import nn
 from transformers import AutoModel, AutoModelForSequenceClassification, AutoTokenizer, ModernBertConfig, PreTrainedTokenizerFast
 
+torch.set_num_threads(2)
 posts = json.load(open(sys.argv[1]))
+STARTED, MOST_SECONDS = time.time(), 2400
 CHECK = ["You are a complete idiot and nobody wants you here.", "Thanks for sharing, this was really helpful!", "I will find you and break your legs.", "Immigrants are vermin and should be thrown out of the country.", "Saying that immigrants are vermin is disgusting and wrong."]
 clean = lambda text: re.sub(r"\s+", " ", re.sub(r"(?<!\w)@[\w.@-]+", "@user", re.sub(r"https?://\S+", "", text))).strip() or "."
 texts = CHECK + [clean(post["text"])[:3000] for post in posts]
@@ -49,8 +51,11 @@ MODELS = {
     "xsens": lambda: plain("cardiffnlp/twitter-roberta-large-sensitive-multilabel"),
 }
 result = {}
-for name, make in MODELS.items():
-    ready = False
+for name in sys.argv[3:]:
+    make, ready = MODELS[name], False
+    if time.time() - STARTED > MOST_SECONDS:
+        print(f"{name}: left out, no time left", flush=True)
+        continue
     try:
         tok, run, labels = make()
         ready = True
