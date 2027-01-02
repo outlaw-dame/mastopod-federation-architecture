@@ -1,6 +1,7 @@
 import { MANUAL_RESOLVE_COMMIT_POLICY } from "../streams/kafka-commit-policy.js";
 import { Kafka, logLevel } from "kafkajs";
 import type { Consumer, EachBatchPayload } from "kafkajs";
+import { followReader } from "../streams/StreamReaderWatch.js";
 import { request } from "undici";
 import { z } from "zod";
 import { DefaultRetryClassifier, withRetry } from "../protocol-bridge/workers/Retry.js";
@@ -116,10 +117,10 @@ export class MediaAssetSyncConsumer {
       retry: { initialRetryTime: 100, retries: 8 },
     });
 
-    this.consumer = kafka.consumer({
+    this.consumer = followReader(this.config.consumerGroupId, kafka.consumer({
       groupId: this.config.consumerGroupId,
       allowAutoTopicCreation: false,
-    });
+    }));
 
     await this.consumer.connect();
     await this.consumer.subscribe({ topic: this.config.mediaAssetTopic });

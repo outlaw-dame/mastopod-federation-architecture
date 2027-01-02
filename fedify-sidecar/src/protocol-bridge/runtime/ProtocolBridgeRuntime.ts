@@ -1,5 +1,6 @@
 import { MANUAL_RESOLVE_COMMIT_POLICY } from "../../streams/kafka-commit-policy.js";
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
+import { followReader } from "../../streams/StreamReaderWatch.js";
 import type { AtCommitV1 } from "../../at-adapter/events/AtRepoEvents.js";
 import type { ActivityPubBridgeIngressEvent, ActivityPubBridgeMetadata } from "../events/ActivityPubBridgeEvents.js";
 import type { TranslationContext } from "../ports/ProtocolBridgePorts.js";
@@ -510,10 +511,10 @@ function buildKafkaConsumerFactory(
     },
   });
 
-  return (groupId: string) => kafka.consumer({
+  return (groupId: string) => followReader(groupId, kafka.consumer({
     groupId,
     allowAutoTopicCreation: false,
-  });
+  }));
 }
 
 function unwrapApSourceEvent(event: unknown): ApSourceWrapper | null {

@@ -9,6 +9,7 @@
  */
 
 import { Kafka, Consumer, Producer, EachBatchPayload, IHeaders, logLevel } from 'kafkajs';
+import { followReader } from '../../streams/StreamReaderWatch.js';
 import { HttpAtIdentityResolver } from '../../at-adapter/ingress/HttpAtIdentityResolver.js';
 import { parsePublicHttpUrl, safeGet } from '../../utils/safeHttp.js';
 import { Client as OpenSearchNativeClient } from '@opensearch-project/opensearch';
@@ -217,7 +218,7 @@ export class SearchIndexerService {
     this.identityResolver = identityResolver ?? new PassThroughIdentityAliasResolver();
     this.compression = ensureRedpandaCompressionCodec();
     this.kafka = new Kafka({ clientId: config.clientId, brokers: config.brokers, logLevel: logLevel.WARN });
-    this.consumer = this.kafka.consumer({ groupId: config.groupId });
+    this.consumer = followReader(config.groupId, this.kafka.consumer({ groupId: config.groupId }));
     this.producer = this.kafka.producer();
 
     const osNative = new OpenSearchNativeClient(openSearchClientOptions(config));

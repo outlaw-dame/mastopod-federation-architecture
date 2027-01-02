@@ -29,6 +29,7 @@
 import { Kafka, logLevel } from "kafkajs";
 import { createHash } from "node:crypto";
 import type { Consumer, EachBatchPayload, Producer } from "kafkajs";
+import { followReader } from "../../streams/StreamReaderWatch.js";
 import { request } from "undici";
 import type { CanonicalV1Event } from "../../streams/v6-topology.js";
 import { ensureRedpandaCompressionCodec } from "../../streams/kafka-compression.js";
@@ -227,10 +228,10 @@ export class CanonicalNotificationConsumer {
       retry: { initialRetryTime: 100, retries: 8 },
     });
 
-    this.consumer = kafka.consumer({
+    this.consumer = followReader(this.config.consumerGroupId, kafka.consumer({
       groupId: this.config.consumerGroupId,
       allowAutoTopicCreation: false,
-    });
+    }));
 
     try {
       if (this.config.enableDeadLetter === true && !this.deadLetterPublisher) {

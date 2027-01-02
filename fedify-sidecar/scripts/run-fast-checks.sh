@@ -31,6 +31,7 @@ npm exec -- vitest run \
   src/mrf/KeywordFilterPolicy.test.ts \
   src/discovery/AccountProfiles.test.ts \
   src/queue/consumer-poll-progress.test.ts \
+  src/streams/StreamReaderWatch.test.ts \
   src/metrics/queue-scrape-snapshot.test.ts \
   src/queue/tests/RedisStreamPayloadCodec.test.ts \
   src/queue/tests/RedisStreamsQueueCompression.test.ts \
