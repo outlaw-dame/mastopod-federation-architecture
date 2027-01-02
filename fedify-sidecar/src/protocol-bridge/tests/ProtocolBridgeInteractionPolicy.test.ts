@@ -239,6 +239,48 @@ describe("AP → canonical: interactionPolicy parsing", () => {
   });
 });
 
+// A Pod holds replies to either: interactionPolicy.canReply, which Paper sends, or the post's own canReply (FEP-5624).
+describe("a Pod's reply limit → threadgate", () => {
+  const ALICE = "https://example.com/users/alice";
+  const BOB = "https://remote.example/users/bob";
+  const rules = (...names: string[]) => names.map((name) => ({ $type: `app.bsky.feed.threadgate#${name}` }));
+
+  async function gateOf(fields: Record<string, unknown>) {
+    const { translationContext, projectionContext } = createProtocolBridgeContexts(createIdentityRepo() as any, new InMemoryAtAliasStore());
+    const activity = makeCreateNote({ canQuote: { automaticApproval: "as:Public" } });
+    Object.assign(activity["object"] as object, fields);
+    const intent = await new ActivityPubToCanonicalTranslator().translate(activity, translationContext);
+    if (!intent || intent.kind !== "PostCreate") throw new Error("not a post");
+    const result = await new CanonicalToAtprotoProjector().project(intent, projectionContext);
+    if (result.kind !== "success") throw new Error("not projected");
+    return (result.commands.find(({ collection }) => collection === "app.bsky.feed.threadgate")?.record as { allow: unknown[] } | undefined)?.allow;
+  }
+
+  it.each([
+    ["the people the author follows", [ALICE, `${ALICE}/following`], rules("followingRule", "mentionRule")],
+    ["the author's followers", [ALICE, `${ALICE}/followers`, BOB], rules("followerRule", "mentionRule")],
+    ["the author and someone mentioned", [ALICE, BOB], rules("mentionRule")],
+    ["the author alone", [ALICE], []],
+    ["another account's followers", [ALICE, `${BOB}/followers`], rules("mentionRule")],
+    ["everyone", ["as:Public", ALICE], undefined],
+  ])("%s", async (_name, allowed, allow) => {
+    expect(await gateOf({ interactionPolicy: { canReply: { automaticApproval: allowed } } })).toEqual(allow);
+    for (const term of ["canReply", "toot:canReply", "http://joinmastodon.org/ns#canReply"]) {
+      expect(await gateOf({ [term]: allowed })).toEqual(allow);
+      expect(await gateOf({ [term]: allowed.map((iri) => ({ "@value": iri })) })).toEqual(allow);
+    }
+  });
+
+  it("an empty list is nobody on the post itself, and anyone in an interactionPolicy", async () => {
+    expect(await gateOf({ canReply: [] })).toEqual([]);
+    expect(await gateOf({ interactionPolicy: { canReply: { automaticApproval: [] } } })).toBeUndefined();
+  });
+
+  it("the post's own canReply wins, as on the Pod", async () => {
+    expect(await gateOf({ canReply: ALICE, interactionPolicy: { canReply: { automaticApproval: "as:Public" } } })).toEqual([]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // canonical → AP projection
 // ---------------------------------------------------------------------------

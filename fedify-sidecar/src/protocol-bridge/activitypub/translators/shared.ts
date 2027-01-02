@@ -722,6 +722,9 @@ function normalizePreviewText(value: string | null | undefined): string | null {
  *     a following collection        → "following"
  *     others besides the author     → "mentioned"
  *     the author alone, or only a manualApproval → "nobody"
+ *   A list of another account can't be said on ATProto and counts as "mentioned": fewer people, never more.
+ *   A `canReply` on the post itself (FEP-5624, which Pods also hold replies to) wins over this one; there an empty
+ *   list means nobody.
  *   canQuote:
  *     Public, in any spelling       → "everyone" (default)
  *     anything else, or empty       → "nobody"
@@ -731,12 +734,15 @@ export function parseApInteractionPolicy(
   actorId: string,
 ): CanonicalInteractionPolicy | null {
   const rawPolicy = asObject(activityObject["interactionPolicy"]);
-  if (!rawPolicy) {
+  const ownLimit = OWN_CAN_REPLY.map((name) => activityObject[name]).find((value) => value !== undefined && value !== null);
+  if (!rawPolicy && ownLimit === undefined) {
     return null;
   }
 
-  const canReply = parseReplyPolicy(asObject(rawPolicy["canReply"]), actorId);
-  const canQuote = parseQuotePolicy(asObject(rawPolicy["canQuote"]));
+  const canReply = ownLimit === undefined
+    ? parseReplyPolicy(asObject(rawPolicy?.["canReply"]), actorId)
+    : replyPolicyFor(extractIris(ownLimit), actorId);
+  const canQuote = parseQuotePolicy(asObject(rawPolicy?.["canQuote"]));
 
   // Return null when both are defaults to avoid storing no-op policy objects.
   if (canReply === "everyone" && canQuote === "everyone") {
@@ -745,6 +751,9 @@ export function parseApInteractionPolicy(
 
   return { canReply, canQuote };
 }
+
+/** FEP-5624's `canReply` on a post, under each name a Pod gives it. */
+const OWN_CAN_REPLY = ["canReply", "toot:canReply", "http://joinmastodon.org/ns#canReply"] as const;
 
 function parseReplyPolicy(
   raw: Record<string, unknown> | null,
@@ -758,13 +767,18 @@ function parseReplyPolicy(
   if (allowed.length === 0) {
     return extractIris(raw["manualApproval"]).length > 0 ? "nobody" : "everyone";
   }
+  return replyPolicyFor(allowed, actorId);
+}
+
+/** The limit that says the same as this list of actors and collections; nobody when it names no one else. */
+function replyPolicyFor(allowed: readonly string[], actorId: string): CanonicalReplyPolicy {
   if (allowed.some(isPublicAudience)) {
     return "everyone";
   }
-  if (allowed.some((iri) => iri === `${actorId}/followers` || iri.endsWith("/followers"))) {
+  if (allowed.includes(`${actorId}/followers`)) {
     return "followers";
   }
-  if (allowed.some((iri) => iri === `${actorId}/following` || iri.endsWith("/following"))) {
+  if (allowed.includes(`${actorId}/following`)) {
     return "following";
   }
   return allowed.some((iri) => iri !== actorId) ? "mentioned" : "nobody";
@@ -781,12 +795,13 @@ function parseQuotePolicy(
   return extractIris(raw["automaticApproval"]).some(isPublicAudience) ? "everyone" : "nobody";
 }
 
-/** Every IRI of an ActivityPub audience value: a string, an `{id}` object, or an array of them. */
+/** Every IRI of an ActivityPub audience value: a string, an `{id}`, `{@id}` or `{@value}` object, or an array of them. */
 function extractIris(value: unknown): string[] {
   if (Array.isArray(value)) {
     return value.flatMap(extractIris);
   }
-  const iri = typeof value === "string" ? value : asObject(value)?.["id"];
+  const node = asObject(value);
+  const iri = typeof value === "string" ? value : node?.["id"] ?? node?.["@id"] ?? node?.["@value"];
   return typeof iri === "string" && iri.trim().length > 0 ? [iri.trim()] : [];
 }
 
