@@ -23,6 +23,10 @@
  * posts (the actor's featured collection, or a Bluesky profile's pinnedPost),
  * which are taken in the same way, and its featured hashtags (featuredTags;
  * Bluesky has none), with how often it used each when its server says so.
+ *
+ * community() answers what a community (an actor of type Group, as on Lemmy,
+ * PieFed and Mbin) last passed on to its members: posts by others, which it
+ * announces. They are taken in the same way, each from its author's server.
  */
 import { createHash } from "node:crypto";
 import { type ApReader, type AppViewGet, asArray, DID_PATTERN, httpsUrl, readCollectionItems, record, sameOrigin } from "./AccountConsent.js";
@@ -41,6 +45,8 @@ const KEPT_SECONDS = 24 * 60 * 60;
 const MAX_PAGES = 5;
 const POSTS_PER_HOUR = 2000;
 const CONCURRENCY = 6;
+/** Lemmy and PieFed list the newest 50. */
+const MAX_COMMUNITY = 50;
 /** Mastodon and our Pods allow 5 pinned posts; the profile shows 6 at most. */
 const MAX_PINNED = 6;
 /** Mastodon allows 10 featured hashtags. */
@@ -73,6 +79,19 @@ export interface FeaturedAnswer {
   read: boolean;
 }
 
+export interface CommunityAnswer {
+  /**
+   * Posts it announced, newest first; `at` is when. They reach the app shortly after. Comments are left out where the
+   * announcement holds them; one named only by its address is not read here first, so the app leaves it out when it
+   * arrives (it knows what a post answers).
+   */
+  posts: Array<{ uri: string; at: string }>;
+  /** False when its server didn't say, or it is no community. */
+  read: boolean;
+  /** Its outbox has nothing in it at all, so whatever it passed on before is gone; not said when it only has other things than posts. */
+  empty?: true;
+}
+
 type Page = { uris: string[]; through: string | null; next: string | null };
 type Kept = Page & { at: number };
 
@@ -83,6 +102,8 @@ const iso = (value: number): string | null => (Number.isFinite(value) ? new Date
 export class AuthorPosts {
   private readonly running = new Map<string, Promise<AuthorPostsAnswer>>();
   private readonly featuring = new Map<string, Promise<FeaturedAnswer>>();
+
+  private readonly communities = new Map<string, Promise<CommunityAnswer>>();
 
   constructor(private readonly deps: {
     redis: TagPostsRedis;
@@ -123,6 +144,18 @@ export class AuthorPosts {
     return run;
   }
 
+  /** What a community last announced to its members, which is taken in. */
+  community(actorUri: string): Promise<CommunityAnswer> {
+    const known = this.communities.get(actorUri);
+    if (known) return known;
+    const run = this.readCommunity(actorUri).catch((error) => {
+      this.deps.logger?.warn("discovery: a community's posts could not be listed", { error: error instanceof Error ? error.message : String(error) });
+      return { posts: [], read: false };
+    }).finally(() => this.communities.delete(actorUri));
+    this.communities.set(actorUri, run);
+    return run;
+  }
+
   /** Has single posts taken in by their address: the ones other posts quote. How many are on their way. */
   bringPosts(uris: string[]): number {
     const posts = [...new Set(uris)].flatMap((uri): Array<Pick<PopularPost, "protocol" | "uri">> =>
@@ -146,6 +179,44 @@ export class AuthorPosts {
     }
     // Also when kept: a post read lately costs nothing, and one that was missed gets another try.
     void this.take(id, answer.pinned);
+    return answer;
+  }
+
+  private async readCommunity(actorUri: string): Promise<CommunityAnswer> {
+    if (await screenRefuses(this.deps.screen, actorUri, this.deps.logger)) return { posts: [], read: false };
+    const key = `discovery:community-posts:v1:${createHash("sha256").update(actorUri).digest("hex")}`;
+    let answer: CommunityAnswer | null = null;
+    try {
+      answer = JSON.parse((await this.deps.redis.get(key)) ?? "null") as CommunityAnswer | null;
+    } catch {
+      // A bad entry: read it again.
+    }
+    if (answer) return answer;
+    const actor = await this.document(actorUri);
+    if (!asArray(actor["type"]).includes("Group")) throw new Error("not a community");
+    const page = await this.outbox(actorUri, actor);
+    const posts = new Map<string, string>();
+    const items = page["orderedItems"] ?? page["items"];
+    for (const item of asArray(items)) {
+      const announce = record(item);
+      if (announce?.["type"] !== "Announce" || httpsUrl(announce["actor"]) !== httpsUrl(actorUri)) continue;
+      // Lemmy announces the author's Create, others the post itself or its address.
+      const inner = record(announce["object"]);
+      const type = inner?.["type"];
+      const post = type === "Create" ? inner!["object"] : announce["object"];
+      const known = record(post);
+      if (known && (httpsUrl(known["inReplyTo"]) || !asArray(known["type"]).some((kind) => typeof kind === "string" && POST_TYPES.has(kind)))) continue;
+      const uri = httpsUrl(known?.["id"] ?? post);
+      // Lemmy dates only the post. A date still to come would keep a post first for good.
+      const at = time(announce["published"] ?? inner?.["published"] ?? known?.["published"]);
+      if (uri && Number.isFinite(at) && !posts.has(uri)) posts.set(uri, new Date(Math.min(at, this.now())).toISOString());
+      if (posts.size === MAX_COMMUNITY) break;
+    }
+    answer = { posts: [...posts].map(([uri, at]) => ({ uri, at })), read: true };
+    // One that says it has more than it shows is not empty.
+    if (Array.isArray(items) && !items.length && !page["next"] && !(Number(page["totalItems"]) > 0)) answer.empty = true;
+    await this.deps.redis.set(key, JSON.stringify(answer), "EX", COOLDOWN_SECONDS);
+    void this.take(actorUri, answer.posts.map(({ uri }) => uri));
     return answer;
   }
 
@@ -279,12 +350,7 @@ export class AuthorPosts {
     if (next) {
       page = await this.document(next);
     } else {
-      const actor = await this.document(actorUri);
-      const outbox = httpsUrl(actor["outbox"]);
-      if (httpsUrl(actor["id"]) !== httpsUrl(actorUri) || !outbox || !sameOrigin(outbox, actorUri)) throw new Error("the actor has no outbox");
-      const collection = await this.document(outbox);
-      const first = collection["first"];
-      page = !first ? collection : record(first) ?? await this.document(this.own(first, actorUri));
+      page = await this.outbox(actorUri, await this.document(actorUri));
     }
     const uris: string[] = [];
     let last = NaN;
@@ -306,6 +372,16 @@ export class AuthorPosts {
     }
     const older = httpsUrl(page["next"]);
     return { uris, through: iso(last), next: older && older !== next && sameOrigin(older, actorUri) && Number.isFinite(last) ? older : null };
+  }
+
+  /** The newest page of an actor's outbox. */
+  private async outbox(actorUri: string, actor: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const outbox = httpsUrl(actor["outbox"]);
+    if (httpsUrl(actor["id"]) !== httpsUrl(actorUri) || !outbox || !sameOrigin(outbox, actorUri)) throw new Error("the actor has no outbox");
+    const collection = await this.document(outbox);
+    const first = collection["first"];
+    if (!first) return collection;
+    return { totalItems: collection["totalItems"], ...(record(first) ?? await this.document(this.own(first, actorUri))) };
   }
 
   private own(value: unknown, actorUri: string): string {

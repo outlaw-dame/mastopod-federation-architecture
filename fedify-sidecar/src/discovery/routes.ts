@@ -40,6 +40,7 @@
  *
  * POST /internal/discovery/posts — takes single posts in by their address, such as those other posts quote (AuthorPosts.bringPosts).
  * POST /internal/discovery/author-posts — lists an account's posts where it lives and takes them in, for its profile (AuthorPosts).
+ * POST /internal/discovery/community-posts — what a fediverse community last passed on to its members, which is taken in (AuthorPosts.community).
  * POST /internal/discovery/featured — an account's pinned posts, which are taken in, and its featured hashtags (AuthorPosts).
  * POST /internal/discovery/tag-posts — takes in recent posts with a hashtag, for its page (TagPosts).
  *
@@ -423,6 +424,16 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
       return reply.code(400).send({ error: "invalid_request", message: "send one { actorUri } or { did }, and before as a time" });
     }
     return suggestions.authorPosts.open("did" in account ? account.did : account.actorUri, before);
+  });
+
+  /** POST /internal/discovery/community-posts { actorUri } → { posts: [{ uri, at }], read }: the posts reach the app shortly after. */
+  app.post("/internal/discovery/community-posts", { bodyLimit: 8 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    if (!suggestions.authorPosts) return reply.code(503).send({ error: "unavailable" });
+    const account = consentRequests([jsonBody(req)])?.[0];
+    if (!account || "did" in account) return reply.code(400).send({ error: "invalid_request", message: "send one { actorUri }" });
+    return suggestions.authorPosts.community(account.actorUri);
   });
 
   /** POST /internal/discovery/posts { uris }, 30 at most → 202 { asked }: the posts reach the app shortly after. */
