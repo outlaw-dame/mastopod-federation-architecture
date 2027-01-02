@@ -14,7 +14,7 @@ def chrf(hyp, ref, n=6, beta=2):
     return 100 * (1 + beta**2) * p * q / (beta**2 * p + q) if p + q else 0
 
 
-rows = [r for f in sorted(glob.glob("out/**/*.json", recursive=True)) for r in json.load(open(f))]
+rows = list({(r["way"], r["variant"], r["pair"], r["i"]): r for f in sorted(glob.glob("out/**/*.json", recursive=True), key=lambda f: "/g-" in f) for r in json.load(open(f))}.values())
 done = [r for r in rows if r["answer"]]
 print(len(rows), "translations,", len(rows) - len(done), "not answered", flush=True)
 model = load_from_checkpoint(download_model("Unbabel/wmt22-comet-da"))

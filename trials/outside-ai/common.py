@@ -27,7 +27,7 @@ def google(path, body=None, tries=5):
         req = urllib.request.Request(GOOGLE + path, data=json.dumps(body).encode() if body else None,
                                      headers={"content-type": "application/json", "x-goog-api-key": KEY})
         try:
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with urllib.request.urlopen(req, timeout=60) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
             text = e.read().decode(errors="replace")

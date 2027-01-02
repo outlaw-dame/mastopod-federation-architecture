@@ -103,7 +103,7 @@ if __name__ == "__main__":
     way, path, pairs = sys.argv[1], sys.argv[2], sys.argv[3:] or PAIRS
     variants, run = {"libretranslate": libre, "hy-mt3-1.8b": hunyuan, "hy-mt3-7b": hunyuan, "m2m100-1.2b": m2m,
                      "gemini-3.5-flash-lite": lambda: api("gemini-3.5-flash-lite", ["first", "tuned", "tuned, examples"]),
-                     "gemma-4-26b": lambda: api("gemma-4-26b-a4b-it", ["first", "tuned", "tuned, examples", "tuned, examples, no thinking"])}[way]()
+                     "gemma-4-26b": lambda: api("gemma-4-26b-a4b-it", ["first", "tuned, examples", "tuned, examples, no thinking"])}[way]()
     if way == "hy-mt3-7b":
         variants = ["first", "tasks"]
     out = []
