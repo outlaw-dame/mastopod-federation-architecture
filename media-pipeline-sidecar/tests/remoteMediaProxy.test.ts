@@ -594,16 +594,41 @@ test('a video whose reader went on is left out when its turn comes, and one stil
     assert.ok((await readers()) > 500);
   }
 
-  // The visual review asks for one that a reader started and left: it is wanted before it is looked for.
-  await redis.del(wanted);
-  const asked = await fetch(`${baseUrl}/internal/remote-media/links`, {
+  // An app asks what is in one that a reader started and left: wanted for as long as it keeps asking, and no longer.
+  const check = (url: string) => fetch(`${baseUrl}/internal/remote-media/links`, {
     method: 'POST',
     headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ items: [{ url: source, kind: 'video' }], fetch: true })
+    body: JSON.stringify({ items: [{ url, kind: 'video' }], fetch: true })
   });
-  assert.equal(asked.status, 200);
-  assert.ok((await readers()) > 500);
+  await redis.del(wanted);
+  assert.equal((await check(source)).status, 200);
+  assert.ok((await readers()) > 0 && (await readers()) <= 5);
   assert.equal(await leaveOutUnwanted(job), false);
+
+  // So is one that such a check started itself.
+  const checked = `https://loops.example/videos/${Date.now()}-checked.mp4`;
+  await check(checked);
+  const started = await redis.xRevRange('media:fetch', '+', '-', { COUNT: 1 });
+  assert.equal(started[0]?.message.sourceUrl, checked);
+  assert.equal(await leaveOutUnwanted(started[0]!.message), false);
+  assert.ok((await redis.ttl(`media:remote:wanted:${remoteSourceId(checked)}`)) <= 5);
+  await redis.del(`media:remote:wanted:${remoteSourceId(checked)}`);
+  assert.equal(await leaveOutUnwanted(started[0]!.message), true);
+  assert.equal(await remote.isFetching(checked), false);
+  await redis.xDel('media:fetch', started[0]!.id);
+
+  // One that a post of ours holds on to is got whoever looks.
+  const pinned = `https://loops.example/videos/${Date.now()}-pinned.jpg`;
+  await fetch(`${baseUrl}/internal/remote-media/pin`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ url: pinned, holder: 'https://pod.example/posts/1' })
+  });
+  await check(pinned);
+  const held = await redis.xRevRange('media:fetch', '+', '-', { COUNT: 1 });
+  assert.equal(held[0]?.message.sourceUrl, pinned);
+  assert.equal(held[0]?.message.onlyIfWanted, undefined);
+  await redis.xDel('media:fetch', held[0]!.id);
 
   // Gone while waiting: wanted no longer than that.
   await redis.del(wanted);
