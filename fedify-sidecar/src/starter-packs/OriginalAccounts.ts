@@ -105,15 +105,16 @@ export class OriginalAccounts {
 
   /** The profiles of those of these accounts that the bridge keeps. */
   private async bridgeProfiles(dids: readonly string[]): Promise<Actor[]> {
-    const kept: Actor[] = [];
-    for (let start = 0; start < dids.length; start += PROFILE_BATCH) {
-      const batch = dids.slice(start, start + PROFILE_BATCH);
+    const batches: string[][] = [];
+    for (let start = 0; start < dids.length; start += PROFILE_BATCH) batches.push(dids.slice(start, start + PROFILE_BATCH));
+    return (await Promise.all(batches.map(async (batch) => {
+      const kept: Actor[] = [];
       const body = await this.deps.appView('app.bsky.actor.getProfiles', { actors: batch }) as { profiles?: unknown } | null;
       for (const profile of Array.isArray(body?.profiles) ? body.profiles as Array<Actor | null> : []) {
         if (batch.includes(String(profile?.['did'])) && isBridgedFromFediverse(profile)) kept.push(profile!);
       }
-    }
-    return kept;
+      return kept;
+    }))).flat();
   }
 
   private async originalOf(did: string, profile: Actor): Promise<{ id: string; actor: Actor } | null> {

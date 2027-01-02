@@ -348,41 +348,18 @@ export class RemoteStarterPackReader {
     // A starter pack's list lives in its creator's own repo.
     if (!listMatch || listMatch[1] !== did) return { state: 'absent' };
     const listUri = `at://${did}/${LIST}/${listMatch[2]}`;
-    const listRecord = await this.proven(did, LIST, listMatch[2]!);
-    if (listRecord === 'blocked') return { state: 'refused', reason: 'this server is blocked here' };
+    // The list, its people and who Bluesky shows in it are read together: each waits on another server.
+    const [listRecord, items, shown, left] = await Promise.all([
+      this.proven(did, LIST, listMatch[2]!),
+      this.itemsOf(did, listUri),
+      this.shownInList(listUri),
+      readLeft(this.deps.cache, listUri),
+    ]);
+    if (listRecord === 'blocked' || items === 'blocked') return { state: 'refused', reason: 'this server is blocked here' };
     if (!listRecord) return { state: 'absent' };
-
-    let members: RemotePackMember[] = [];
-    const seen = new Set<string>();
-    let complete = true;
-    let cursor: string | undefined;
-    let pdsEndpoint: string | null = null;
-    for (let page = 0; ; page += 1) {
-      if (page >= MAX_LISTITEM_PAGES) {
-        complete = false;
-        break;
-      }
-      const result = await listOriginRecords(did, LISTITEM, { limit: 100, ...(cursor ? { cursor } : {}) });
-      if (result.status === 'failed') {
-        if (result.reason === 'PDS host blocked') return { state: 'refused', reason: 'this server is blocked here' };
-        if (page === 0) throw new RemotePackUnavailableError(result.reason);
-        complete = false;
-        break;
-      }
-      pdsEndpoint = result.pdsEndpoint;
-      for (const record of result.records) {
-        if (record.value['list'] !== listUri) continue;
-        const subject = record.value['subject'];
-        if (typeof subject !== 'string' || !MEMBER_DID.test(subject) || seen.has(subject)) continue;
-        seen.add(subject);
-        const createdAt = isoOrNull(record.value['createdAt']);
-        members.push({ id: subject, ...(createdAt ? { featuredAt: createdAt } : {}) });
-      }
-      if (!result.cursor || result.records.length === 0) break;
-      cursor = result.cursor;
-    }
-
-    const [shown, left] = await Promise.all([this.shownInList(listUri), readLeft(this.deps.cache, listUri)]);
+    if ('failed' in items) throw new RemotePackUnavailableError(items.failed);
+    let { members, complete } = items;
+    const { pdsEndpoint } = items;
     if (this.deps.appView && !shown) complete = false;
     // The curator always counts: they made the pack, and the AppView can lag behind a list just made.
     const stays = (id: string) => !left.has(id) && (!shown || id === did || shown.has(id));
@@ -422,6 +399,43 @@ export class RemoteStarterPackReader {
       },
     };
     return { result, pdsHost: pdsEndpoint ? new URL(pdsEndpoint).hostname.toLowerCase() : null };
+  }
+
+  /** The people a list names in its author's repo, 'blocked' when that server is, or why its first page can't be read. */
+  private async itemsOf(
+    did: string,
+    listUri: string,
+  ): Promise<{ members: RemotePackMember[]; complete: boolean; pdsEndpoint: string | null } | { failed: string } | 'blocked'> {
+    const members: RemotePackMember[] = [];
+    const seen = new Set<string>();
+    let complete = true;
+    let cursor: string | undefined;
+    let pdsEndpoint: string | null = null;
+    for (let page = 0; ; page += 1) {
+      if (page >= MAX_LISTITEM_PAGES) {
+        complete = false;
+        break;
+      }
+      const result = await this.deps.listOriginRecords!(did, LISTITEM, { limit: 100, ...(cursor ? { cursor } : {}) });
+      if (result.status === 'failed') {
+        if (result.reason === 'PDS host blocked') return 'blocked';
+        if (page === 0) return { failed: result.reason };
+        complete = false;
+        break;
+      }
+      pdsEndpoint = result.pdsEndpoint;
+      for (const record of result.records) {
+        if (record.value['list'] !== listUri) continue;
+        const subject = record.value['subject'];
+        if (typeof subject !== 'string' || !MEMBER_DID.test(subject) || seen.has(subject)) continue;
+        seen.add(subject);
+        const createdAt = isoOrNull(record.value['createdAt']);
+        members.push({ id: subject, ...(createdAt ? { featuredAt: createdAt } : {}) });
+      }
+      if (!result.cursor || result.records.length === 0) break;
+      cursor = result.cursor;
+    }
+    return { members, complete, pdsEndpoint };
   }
 
   /**
