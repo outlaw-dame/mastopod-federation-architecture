@@ -16,6 +16,10 @@ const followingRuleSchema = z.object({
   $type: z.literal("app.bsky.feed.threadgate#followingRule"),
 });
 
+const followerRuleSchema = z.object({
+  $type: z.literal("app.bsky.feed.threadgate#followerRule"),
+});
+
 const mentionRuleSchema = z.object({
   $type: z.literal("app.bsky.feed.threadgate#mentionRule"),
 });
@@ -208,9 +212,11 @@ async function translateDirect(
  * `allow` array.
  *
  * Mapping:
- *   [followingRule]         → "followers"
+ *   [followerRule]          → "followers"
+ *   [followingRule]         → "following"
  *   [mentionRule]           → "mentioned"
- *   [followingRule, mentionRule] or any unsupported mixed set → "followers"
+ *   followerRule with any other rules       → "followers"
+ *   followingRule without followerRule      → "following"
  *     (more permissive interpretation; a warning is not emitted here because
  *      the data still round-trips safely — it just loses the "mentioned only"
  *      distinction which is an inherent AT/AP gap)
@@ -225,6 +231,9 @@ function parseReplyPolicyFromRecord(
   }
 
   const allow = record.allow ?? [];
+  const hasFollower = allow.some(
+    (rule) => followerRuleSchema.safeParse(rule).success,
+  );
   const hasFollowing = allow.some(
     (rule) => followingRuleSchema.safeParse(rule).success,
   );
@@ -232,8 +241,11 @@ function parseReplyPolicyFromRecord(
     (rule) => mentionRuleSchema.safeParse(rule).success,
   );
 
-  if (hasFollowing) {
+  if (hasFollower) {
     return "followers";
+  }
+  if (hasFollowing) {
+    return "following";
   }
   if (hasMention) {
     return "mentioned";

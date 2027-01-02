@@ -16,11 +16,12 @@ import { canonicalObjectIdentityKey } from "./CanonicalObjectRef.js";
  * `interactionPolicy.canReply` ActivityPub vocabulary.
  *
  * - "everyone"   → no threadgate; AP `automaticApproval: PUBLIC`
- * - "followers"  → threadgate `followingRule`; AP `automaticApproval: ${actor}/followers`
+ * - "followers"  → threadgate `followerRule` and `mentionRule`; AP `automaticApproval: ${actor}/followers`
+ * - "following"  → threadgate `followingRule` and `mentionRule`; AP `automaticApproval: ${actor}/following`
  * - "mentioned"  → threadgate `mentionRule`; AP has no direct equivalent (emitted as empty)
  * - "nobody"     → threadgate `allow: []`; AP `canReply: {}` (empty = no one permitted)
  */
-export type CanonicalReplyPolicy = "everyone" | "followers" | "mentioned" | "nobody";
+export type CanonicalReplyPolicy = "everyone" | "followers" | "following" | "mentioned" | "nobody";
 
 /**
  * Who may quote a post.

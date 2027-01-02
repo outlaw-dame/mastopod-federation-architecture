@@ -239,6 +239,61 @@ describe("AP → canonical: interactionPolicy parsing", () => {
   });
 });
 
+// What ActivityPods holds replies to is the post's own `toot:canReply` (FEP-5624), not `interactionPolicy`.
+describe("a Pod's own reply limit → threadgate", () => {
+  const ALICE = "https://example.com/users/alice";
+  const BOB = "https://remote.example/users/bob";
+  const FOLLOWING = { $type: "app.bsky.feed.threadgate#followingRule" };
+  const FOLLOWERS = { $type: "app.bsky.feed.threadgate#followerRule" };
+  const MENTION = { $type: "app.bsky.feed.threadgate#mentionRule" };
+
+  async function gateOf(fields: Record<string, unknown>) {
+    const { translationContext, projectionContext } = createProtocolBridgeContexts(createIdentityRepo() as any, new InMemoryAtAliasStore());
+    const activity = makeCreateNote({ canQuote: { automaticApproval: "as:Public" } });
+    Object.assign(activity["object"] as object, fields);
+    const intent = await new ActivityPubToCanonicalTranslator().translate(activity, translationContext);
+    if (!intent || intent.kind !== "PostCreate") throw new Error("not a post");
+    const result = await new CanonicalToAtprotoProjector().project(intent, projectionContext);
+    if (result.kind !== "success") throw new Error("not projected");
+    return (result.commands.find((c) => c.collection === "app.bsky.feed.threadgate")?.record as { allow: unknown[] } | undefined)?.allow;
+  }
+
+  it.each([
+    ["the people the author follows", [ALICE, `${ALICE}/following`], [FOLLOWING, MENTION]],
+    ["the author's followers", [`${ALICE}/followers`], [FOLLOWERS, MENTION]],
+    ["the author and someone mentioned", [ALICE, BOB], [MENTION]],
+    ["the author alone", [ALICE], []],
+    ["the author alone, as one value", ALICE, []],
+    ["an empty list", [], []],
+    ["another account's collection", [`${BOB}/following`], [MENTION]],
+    ["everyone", ["as:Public", ALICE], undefined],
+  ])("%s", async (_name, canReply, allow) => {
+    for (const term of ["canReply", "toot:canReply", "http://joinmastodon.org/ns#canReply"]) {
+      expect(await gateOf({ [term]: canReply })).toEqual(allow);
+    }
+  });
+
+  // Read back from the Pod's store, a value can be a JSON-LD value or node object.
+  it.each([
+    ["value objects", [{ "@value": ALICE }, { "@value": `${ALICE}/following` }]],
+    ["node objects", [{ "@id": ALICE }, { id: `${ALICE}/following` }]],
+  ])("reads %s", async (_name, canReply) => {
+    expect(await gateOf({ "http://joinmastodon.org/ns#canReply": canReply })).toEqual([FOLLOWING, MENTION]);
+  });
+
+  it("wins over an interactionPolicy that says otherwise, and leaves the quote policy alone", async () => {
+    const { translationContext } = createProtocolBridgeContexts(createIdentityRepo() as any, new InMemoryAtAliasStore());
+    const activity = makeCreateNote({ canReply: { automaticApproval: "as:Public" }, canQuote: {} });
+    Object.assign(activity["object"] as object, { canReply: ALICE });
+    const intent = await new ActivityPubToCanonicalTranslator().translate(activity, translationContext);
+    expect(intent?.kind === "PostCreate" && intent.interactionPolicy).toEqual({ canReply: "nobody", canQuote: "nobody" });
+  });
+
+  it("no limit at all writes no gate", async () => {
+    expect(await gateOf({})).toBeUndefined();
+  });
+});
+
 // ---------------------------------------------------------------------------
 // canonical → AP projection
 // ---------------------------------------------------------------------------
@@ -413,7 +468,7 @@ describe("canonical → AT: gate record emission", () => {
     expect(gateCmd?.rkey).toBe(postCmd?.rkey);
   });
 
-  it("emits a threadgate record for canReply:followers with followingRule", async () => {
+  it("emits a threadgate record for canReply:followers with followerRule and mentionRule", async () => {
     const aliasStore = new InMemoryAtAliasStore();
     const { translationContext, projectionContext } = createProtocolBridgeContexts(
       createIdentityRepo() as any,
@@ -439,7 +494,8 @@ describe("canonical → AT: gate record emission", () => {
     const gateCmd = result.commands.find((c) => c.collection === "app.bsky.feed.threadgate");
     expect(gateCmd).toBeDefined();
     expect((gateCmd?.record as any)?.allow).toEqual([
-      { $type: "app.bsky.feed.threadgate#followingRule" },
+      { $type: "app.bsky.feed.threadgate#followerRule" },
+      { $type: "app.bsky.feed.threadgate#mentionRule" },
     ]);
     // Gate rkey must equal the post rkey.
     const postCmd = result.commands.find((c) => c.collection === "app.bsky.feed.post");
@@ -600,7 +656,32 @@ function makePostgateEnvelope(
 }
 
 describe("AT gate records → canonical translation", () => {
-  it("BskyThreadgateTranslator: followingRule → canReply:followers", async () => {
+  it("BskyThreadgateTranslator: followerRule → canReply:followers", async () => {
+    const aliasStore = new InMemoryAtAliasStore();
+    const { translationContext } = createProtocolBridgeContexts(
+      createIdentityRepo() as any,
+      aliasStore,
+    );
+    const translator = new AtprotoToCanonicalTranslator();
+
+    const intent = await translator.translate(
+      makeThreadgateEnvelope("did:plc:alice", "abc123", [
+        { $type: "app.bsky.feed.threadgate#followerRule" },
+      ]),
+      translationContext,
+    );
+
+    expect(intent?.kind).toBe("PostInteractionPolicyUpdate");
+    if (!intent || intent.kind !== "PostInteractionPolicyUpdate") return;
+
+    expect(intent.canReply).toBe("followers");
+    // canQuote absent (threadgate only concerns reply policy)
+    expect(intent.canQuote).toBeUndefined();
+    // object should point to the post, not the gate record
+    expect(intent.object.atUri).toBe("at://did:plc:alice/app.bsky.feed.post/abc123");
+  });
+
+  it("BskyThreadgateTranslator: followingRule → canReply:following", async () => {
     const aliasStore = new InMemoryAtAliasStore();
     const { translationContext } = createProtocolBridgeContexts(
       createIdentityRepo() as any,
@@ -618,7 +699,7 @@ describe("AT gate records → canonical translation", () => {
     expect(intent?.kind).toBe("PostInteractionPolicyUpdate");
     if (!intent || intent.kind !== "PostInteractionPolicyUpdate") return;
 
-    expect(intent.canReply).toBe("followers");
+    expect(intent.canReply).toBe("following");
     // canQuote absent (threadgate only concerns reply policy)
     expect(intent.canQuote).toBeUndefined();
     // object should point to the post, not the gate record
@@ -759,7 +840,7 @@ describe("AT gate records → canonical translation", () => {
         record: {
           $type: "app.bsky.feed.threadgate",
           post: "at://did:plc:alice/app.bsky.feed.post/abc123",
-          allow: [{ $type: "app.bsky.feed.threadgate#followingRule" }],
+          allow: [{ $type: "app.bsky.feed.threadgate#followerRule" }],
           createdAt: "2024-01-01T00:00:00Z",
         },
       },
@@ -791,7 +872,7 @@ describe("canonical PostInteractionPolicyUpdate → AP", () => {
     // Produce a PostInteractionPolicyUpdate intent from a threadgate event.
     const intent = await atTranslator.translate(
       makeThreadgateEnvelope("did:plc:alice", "abc123", [
-        { $type: "app.bsky.feed.threadgate#followingRule" },
+        { $type: "app.bsky.feed.threadgate#followerRule" },
       ]),
       translationContext,
     );
@@ -863,7 +944,8 @@ describe("canonical PostInteractionPolicyUpdate → AT", () => {
     // the post rkey.  Produce it via the threadgate translator.
     const intent = await atTranslator.translate(
       makeThreadgateEnvelope("did:plc:alice", "testrkey1", [
-        { $type: "app.bsky.feed.threadgate#followingRule" },
+        { $type: "app.bsky.feed.threadgate#followerRule" },
+        { $type: "app.bsky.feed.threadgate#mentionRule" },
       ]),
       translationContext,
     );
@@ -881,7 +963,8 @@ describe("canonical PostInteractionPolicyUpdate → AT", () => {
     expect(cmd.collection).toBe("app.bsky.feed.threadgate");
     expect(cmd.rkey).toBe("testrkey1");
     expect((cmd.record as any)?.allow).toEqual([
-      { $type: "app.bsky.feed.threadgate#followingRule" },
+      { $type: "app.bsky.feed.threadgate#followerRule" },
+      { $type: "app.bsky.feed.threadgate#mentionRule" },
     ]);
   });
 

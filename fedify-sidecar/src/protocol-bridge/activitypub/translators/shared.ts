@@ -718,8 +718,10 @@ function normalizePreviewText(value: string | null | undefined): string | null {
  *   canReply:
  *     automaticApproval = Public, in any spelling        → "everyone" (default)
  *     automaticApproval = any followers URI              → "followers"
+ *     automaticApproval = any following URI              → "following"
  *     automaticApproval = other IRI                     → "mentioned"
  *     automaticApproval absent (incl. empty object)     → "nobody"
+ *     A `canReply` of the object itself (FEP-5624) wins: see parseObjectReplyLimit.
  *   canQuote:
  *     automaticApproval = Public, in any spelling        → "everyone" (default)
  *     automaticApproval absent (incl. empty object)     → "nobody"
@@ -729,12 +731,13 @@ export function parseApInteractionPolicy(
   actorId: string,
 ): CanonicalInteractionPolicy | null {
   const rawPolicy = asObject(activityObject["interactionPolicy"]);
-  if (!rawPolicy) {
+  const objectLimit = parseObjectReplyLimit(activityObject, actorId);
+  if (!rawPolicy && !objectLimit) {
     return null;
   }
 
-  const canReply = parseReplyPolicy(asObject(rawPolicy["canReply"]), actorId);
-  const canQuote = parseQuotePolicy(asObject(rawPolicy["canQuote"]));
+  const canReply = objectLimit ?? parseReplyPolicy(asObject(rawPolicy?.["canReply"]), actorId);
+  const canQuote = parseQuotePolicy(asObject(rawPolicy?.["canQuote"]));
 
   // Return null when both are defaults to avoid storing no-op policy objects.
   if (canReply === "everyone" && canQuote === "everyone") {
@@ -742,6 +745,44 @@ export function parseApInteractionPolicy(
   }
 
   return { canReply, canQuote };
+}
+
+/** `canReply` on the object itself, under the names a Pod gives it (its context may not define the term). */
+const OBJECT_CAN_REPLY = ["canReply", "toot:canReply", "http://joinmastodon.org/ns#canReply"] as const;
+
+/**
+ * The limit a post carries itself: `toot:canReply` (FEP-5624), which is what ActivityPods holds replies to. Returns
+ * `null` when the object has none.
+ *
+ *   Public among those named                 → "everyone"
+ *   the author's following collection        → "following"
+ *   the author's followers collection        → "followers"
+ *   (on ATProto both also let in the people the post mentions, as the Pod does)
+ *   anyone else besides the author           → "mentioned" (the Pod adds the people a post mentions to the list)
+ *   nobody, or the author alone              → "nobody"
+ *
+ * Collections of other accounts can't be said on ATProto; they become "mentioned", which lets in fewer people.
+ */
+function parseObjectReplyLimit(
+  activityObject: Record<string, unknown>,
+  actorId: string,
+): CanonicalReplyPolicy | null {
+  const key = OBJECT_CAN_REPLY.find((name) => activityObject[name] !== undefined && activityObject[name] !== null);
+  if (!key) {
+    return null;
+  }
+
+  const raw = activityObject[key];
+  const named = (Array.isArray(raw) ? raw : [raw]).flatMap((entry) => {
+    // As a Pod reads it back from its store: a plain string, or a JSON-LD value or node object.
+    const node = asObject(entry);
+    const iri = extractFirstIri(entry) ?? asString(node?.["@id"]) ?? asString(node?.["@value"]);
+    return iri ? [iri.trim()] : [];
+  });
+  if (named.some((iri) => isPublicAudience(iri))) return "everyone";
+  if (named.includes(`${actorId}/following`)) return "following";
+  if (named.includes(`${actorId}/followers`)) return "followers";
+  return named.some((iri) => iri !== actorId) ? "mentioned" : "nobody";
 }
 
 function parseReplyPolicy(
@@ -765,6 +806,9 @@ function parseReplyPolicy(
   const followersUri = `${actorId}/followers`;
   if (autoApproval === followersUri || autoApproval.endsWith("/followers")) {
     return "followers";
+  }
+  if (autoApproval.endsWith("/following")) {
+    return "following";
   }
 
   // A non-public, non-followers IRI is best interpreted as a specific audience

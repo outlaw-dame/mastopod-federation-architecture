@@ -468,6 +468,7 @@ export function toApIri(value: string): string {
  * Encoding rules:
  *   canReply "everyone"  → { automaticApproval: PUBLIC }
  *   canReply "followers" → { automaticApproval: "${actorId}/followers" }
+ *   canReply "following" → { automaticApproval: "${actorId}/following" }
  *   canReply "mentioned" → {} (empty — AP has no mentionRule equivalent)
  *   canReply "nobody"    → {} (empty — no automatic or manual approval)
  *   canQuote "everyone"  → { automaticApproval: PUBLIC }
@@ -494,6 +495,8 @@ function buildApReplyApproval(
       return { automaticApproval: PUBLIC_AUDIENCE };
     case "followers":
       return { automaticApproval: `${actorId}/followers` };
+    case "following":
+      return { automaticApproval: `${actorId}/following` };
     case "mentioned":
     case "nobody":
       // AP has no mentionRule equivalent; both restricted policies map to
