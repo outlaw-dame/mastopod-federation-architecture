@@ -7,10 +7,11 @@ if [ "${#key}" -lt 16 ]; then
   exit 1
 fi
 # Two texts at once, of up to 4,096 tokens each with their translation. Threads are named because the server would
-# otherwise start one for each processor of the machine, however few the container may use.
+# otherwise start one for each processor of the machine, however few the container may use. "dio" reads the model past
+# the system's file cache, which would keep 1.3 GB of it while the server sleeps, and be paid for.
 exec /app/llama-server --model /models/hy-mt3-1.8b.gguf --alias hy-mt3-1.8b --jinja \
   --host "${HOST:-::}" --port "${PORT:-8080}" \
   --threads "${THREADS:-4}" --threads-batch "${THREADS:-4}" \
   --ctx-size 8192 --parallel 2 --cache-ram 0 \
-  --sleep-idle-seconds "${SLEEP_AFTER_SECONDS:-600}" \
-  --load-mode none --offline --no-ui --no-slots
+  --sleep-idle-seconds "${SLEEP_AFTER_SECONDS:-1800}" \
+  --load-mode dio --offline --no-ui --no-slots
