@@ -10,6 +10,7 @@ import {
   headFilebaseObject,
   uploadToFilebase
 } from '../storage/filebaseClient';
+import { isRemoteOwner } from '../remote/remoteMediaProxy';
 import { persistVideoRenditions } from '../storage/videoArtifactPersistence';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
 
@@ -259,6 +260,7 @@ async function reconcileVideoAsset(
     await downloadFromFilebaseToPath(originalKey, originalPath);
 
     const renditions = await renderVideoRenditions(originalPath, scratchDir, asset.mimeType, {
+      playback: !onlyRemote(asset),
       streaming: videoExpectsStreaming(asset)
     });
     const persistedRenditions = await persistVideoRenditions(asset.sha256, renditions);
@@ -298,12 +300,28 @@ async function reconcileVideoAsset(
  * it has no HLS/DASH on purpose, and its own MP4 plays everywhere, so it may
  * have no smaller playback rendition either. Neither counts as damage.
  */
-export function videoExpectsStreaming(asset: Pick<CanonicalAsset, 'presentation'>): boolean {
-  return asset.presentation !== 'gif';
+export function videoExpectsStreaming(asset: VideoKind): boolean {
+  return asset.presentation !== 'gif' && !onlyRemote(asset);
 }
 
-export function videoRequiresPlaybackRendition(asset: Pick<CanonicalAsset, 'presentation'>): boolean {
-  return asset.presentation !== 'gif';
+export function videoRequiresPlaybackRendition(asset: VideoKind): boolean {
+  return asset.presentation !== 'gif' && !onlyRemote(asset);
+}
+
+/**
+ * The smaller renditions that must still be in storage. A remote-only copy made before it stopped getting any may
+ * list some: nothing serves them and no repair remakes them, so a lost one is not damage.
+ */
+export function playbackUrlsToCheck(asset: VideoKind & Pick<CanonicalAsset, 'variants'>): string[] {
+  return onlyRemote(asset) ? [] : (asset.variants.playback ?? []).map((variant) => variant.url);
+}
+
+type VideoKind = Pick<CanonicalAsset, 'presentation'> & Partial<Pick<CanonicalAsset, 'ownerId' | 'ownerIds'>>;
+
+/** A copy of another server's video that none of our accounts holds: it is served as it is, with no other sizes. */
+function onlyRemote({ ownerId, ownerIds }: VideoKind): boolean {
+  const owners = [ownerId, ...(ownerIds ?? [])].filter((owner): owner is string => Boolean(owner));
+  return owners.length > 0 && owners.every((owner) => isRemoteOwner(owner));
 }
 
 async function identifyMissingVideoArtifacts(asset: CanonicalAsset): Promise<MissingVideoArtifacts> {
@@ -311,7 +329,7 @@ async function identifyMissingVideoArtifacts(asset: CanonicalAsset): Promise<Mis
   const streamingManifests = asset.variants.streaming || [];
 
   const playbackMissing = (videoRequiresPlaybackRendition(asset) && playbackVariants.length === 0)
-    || !(await allUrlsExist(playbackVariants.map((variant) => variant.url)));
+    || !(await allUrlsExist(playbackUrlsToCheck(asset)));
   const streamingMissing = videoExpectsStreaming(asset) && (streamingManifests.length < 2
     || !(await allUrlsExist([
       ...streamingManifests.map((manifest) => manifest.url),

@@ -48,6 +48,10 @@ export class InMemoryMRFAdminStore implements MRFAdminStore {
     return this.moduleConfigs.get(moduleId) ?? null;
   }
 
+  async initializeModuleConfig(moduleId: string, config: MRFModuleConfig): Promise<void> {
+    if (!this.moduleConfigs.has(moduleId)) this.moduleConfigs.set(moduleId, config);
+  }
+
   async setModuleConfig(moduleId: string, config: MRFModuleConfig): Promise<void> {
     this.moduleConfigs.set(moduleId, config);
   }

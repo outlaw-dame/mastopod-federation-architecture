@@ -15,6 +15,16 @@ import { PublicAuthorMapping } from '../mappings/PublicAuthorMapping.js';
 import { OpenSearchClient as IOpenSearchClient, type BulkUpsertResult } from './PublicContentIndexWriter.js';
 import { OpenSearchAuthorClient as IOpenSearchAuthorClient } from './PublicAuthorIndexWriter.js';
 
+/** A failed receipt is not evidence that the lifecycle operation completed. */
+export class OpenSearchIncompleteOperationError extends Error {}
+
+/** Preserve item-level HTTP status; bulk HTTP success does not imply item success. */
+export class OpenSearchBulkItemError extends Error {
+  constructor(readonly statusCode: unknown, readonly detail: unknown) {
+    super('OpenSearch bulk item failed');
+  }
+}
+
 /** Exceptional consent/lifecycle purge, not the normal mutation path.
  * Refresh the searchable snapshot before the query, then require a
  * synchronous, complete deletion acknowledgement and refreshed results.
@@ -24,7 +34,7 @@ async function deleteLifecycleProjection(client: any, index: string, query: Reco
   const shards = refreshed.body?._shards;
   if (!shards || shards.failed !== 0 ||
       !Number.isSafeInteger(shards.successful) || shards.successful < 1) {
-    throw new Error('OpenSearch lifecycle pre-refresh incomplete');
+    throw new OpenSearchIncompleteOperationError('OpenSearch lifecycle pre-refresh incomplete');
   }
   const response = await client.deleteByQuery({
     index: index,
@@ -38,10 +48,32 @@ async function deleteLifecycleProjection(client: any, index: string, query: Reco
       !Array.isArray(body.failures) || body.failures.length !== 0 ||
       !Number.isSafeInteger(body.total) || body.total < 0 ||
       !Number.isSafeInteger(body.deleted) || body.deleted !== body.total) {
-    throw new Error('OpenSearch lifecycle deletion incomplete');
+    throw new OpenSearchIncompleteOperationError('OpenSearch lifecycle deletion incomplete');
   }
 }
 
+/** Leaves these documents to be found by hashtag only. As strict about its receipt as the deletion. */
+async function narrowToHashtags(client: any, index: string, query: Record<string, unknown>): Promise<void> {
+  const refreshed = await client.indices.refresh({ index });
+  const shards = refreshed.body?._shards;
+  if (!shards || shards.failed !== 0 ||
+      !Number.isSafeInteger(shards.successful) || shards.successful < 1) {
+    throw new OpenSearchIncompleteOperationError('OpenSearch hashtag narrowing pre-refresh incomplete');
+  }
+  const response = await client.updateByQuery({
+    index,
+    conflicts: 'abort',
+    wait_for_completion: true,
+    refresh: true,
+    body: { query, script: { lang: 'painless', source: 'ctx._source.hashtagOnly = true' } },
+  });
+  const body = response.body;
+  if (!body || body.timed_out !== false || body.version_conflicts !== 0 ||
+      !Array.isArray(body.failures) || body.failures.length !== 0 ||
+      !Number.isSafeInteger(body.total) || body.total < 0 || body.updated !== body.total) {
+    throw new OpenSearchIncompleteOperationError('OpenSearch hashtag narrowing incomplete');
+  }
+}
 
 export class DefaultOpenSearchClient implements IOpenSearchClient {
   private readonly indexName = 'public-content-v1';
@@ -91,9 +123,17 @@ export class DefaultOpenSearchClient implements IOpenSearchClient {
     const items = response.body?.items ?? [];
     return entries.map((_, index) => {
       const item = items[index]?.update;
-      if (!item) return { ok: false, error: 'missing bulk update result' };
-      return item.error ? { ok: false, error: item.error } : { ok: true };
+      if (!item || !Number.isInteger(item.status)) {
+        return { ok: false, error: new OpenSearchIncompleteOperationError('missing or malformed bulk update result') };
+      }
+      return item.error || item.status < 200 || item.status >= 300
+        ? { ok: false, error: new OpenSearchBulkItemError(item.status, item.error) }
+        : { ok: true };
     });
+  }
+
+  async replace(id: string, doc: PublicContentDocument): Promise<void> {
+    await this.client.index({ index: this.indexName, id, body: doc });
   }
 
   async updateScripted(id: string, script: string, params: Record<string, any>): Promise<void> {
@@ -117,7 +157,7 @@ export class DefaultOpenSearchClient implements IOpenSearchClient {
     apUri?: string;
     did?: string;
     handle?: string;
-  }): Promise<void> {
+  }, options: { keepSearchableByPost?: boolean; keepHashtagged?: boolean } = {}): Promise<void> {
     const should = [
       author.canonicalId ? { term: { 'author.canonicalId': author.canonicalId } } : null,
       author.apUri ? { term: { 'author.apUri': author.apUri } } : null,
@@ -125,7 +165,29 @@ export class DefaultOpenSearchClient implements IOpenSearchClient {
       author.handle ? { term: { 'author.handle': author.handle } } : null,
     ].filter(Boolean);
     if (should.length === 0) return;
-    await deleteLifecycleProjection(this.client, this.indexName, { bool: { should, minimum_should_match: 1 } });
+    const kept: Array<Record<string, unknown>> = [
+      ...(options.keepSearchableByPost ? [{ term: { searchableByPost: true } }] : []),
+      ...(options.keepHashtagged ? [{ term: { hashtagOnly: true } }] : []),
+    ];
+    if (options.keepHashtagged) {
+      // Narrow first, then delete the rest. If the second step fails, the
+      // retry finds these already narrowed.
+      await narrowToHashtags(this.client, this.indexName, {
+        bool: {
+          should,
+          minimum_should_match: 1,
+          filter: [{ exists: { field: 'tags' } }, { term: { isDeleted: false } }],
+          must_not: kept,
+        },
+      });
+    }
+    await deleteLifecycleProjection(this.client, this.indexName, {
+      bool: {
+        should,
+        minimum_should_match: 1,
+        ...(kept.length > 0 ? { must_not: kept } : {}),
+      },
+    });
   }
 
   async deleteByPublication(publicationUri: string): Promise<void> {
@@ -181,6 +243,8 @@ export class InMemoryOpenSearchClient implements IOpenSearchClient {
     this.docs.set(id, existing);
   }
 
+  async replace(id: string, doc: PublicContentDocument): Promise<void> { this.docs.set(id, { ...doc }); }
+
   async delete(id: string): Promise<void> { this.docs.delete(id); }
 
   async deleteByAuthor(author: {
@@ -188,14 +252,18 @@ export class InMemoryOpenSearchClient implements IOpenSearchClient {
     apUri?: string;
     did?: string;
     handle?: string;
-  }): Promise<void> {
+  }, options: { keepSearchableByPost?: boolean; keepHashtagged?: boolean } = {}): Promise<void> {
     for (const [id, doc] of this.docs.entries()) {
+      if (options.keepSearchableByPost && doc.searchableByPost === true) continue;
       if (
         (author.canonicalId && doc.author?.canonicalId === author.canonicalId) ||
         (author.apUri && doc.author?.apUri === author.apUri) ||
         (author.did && doc.author?.did === author.did) ||
         (author.handle && doc.author?.handle === author.handle)
-      ) this.docs.delete(id);
+      ) {
+        if (options.keepHashtagged && !doc.isDeleted && (doc.tags?.length ?? 0) > 0) this.docs.set(id, { ...doc, hashtagOnly: true });
+        else this.docs.delete(id);
+      }
     }
   }
 

@@ -9,19 +9,13 @@
  *       → CanonicalClientWriteService (Tier 1) → await AT projection result
  *       → return URI + CID.
  *
- * Supported collections (Phase 7 allowlist):
- *   app.bsky.feed.post
- *   app.bsky.actor.profile
- *   app.bsky.graph.follow
- *   app.bsky.graph.block
- *   app.bsky.feed.like
- *   app.bsky.feed.repost
+ * The collections this server translates (SUPPORTED_COLLECTIONS) take that path; any other collection is kept in
+ * the repo as it is, with no ActivityPub copy (writes/UnprojectedRecordWriteGateway), as a PDS keeps any app's records.
  *
  * Ref: https://atproto.com/lexicon/com-atproto-repo#comatprotorepocreaterecord
  */
 
 import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
-import { SUPPORTED_COLLECTIONS } from '../../writes/AtWriteTypes.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
 import type {
   AtCreateRecordInput,
@@ -29,6 +23,7 @@ import type {
 } from '../../writes/AtWriteTypes.js';
 import type { AtSessionContext } from '../../auth/AtSessionTypes.js';
 import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
+import { assertOAuthRepoWrite } from '../../oauth/OAuthScopePolicy.js';
 
 /** Projection result timeout: 5 s is aggressive but safe for most setups. */
 const WRITE_RESULT_TIMEOUT_MS = 5_000;
@@ -48,6 +43,7 @@ export class RepoCreateRecordRoute {
 
     // 2. Enforce repo ownership: caller may only write to their own repo
     this._assertRepoOwnership(input.repo, auth);
+    assertOAuthRepoWrite(auth, input.collection, ['create']);
 
     const binding = this.identityRepo
       ? await this.identityRepo.getByCanonicalAccountId(auth.canonicalAccountId)
@@ -81,9 +77,6 @@ export class RepoCreateRecordRoute {
     }
     if (!collection || typeof collection !== 'string') {
       throw XrpcErrors.invalidRequest('collection is required');
-    }
-    if (!SUPPORTED_COLLECTIONS.has(collection)) {
-      throw XrpcErrors.unsupportedCollection(collection);
     }
     if (!record || typeof record !== 'object' || Array.isArray(record)) {
       throw XrpcErrors.invalidRequest('record must be an object');

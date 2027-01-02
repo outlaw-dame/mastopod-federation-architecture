@@ -170,6 +170,6 @@ describe('Phase 5.5 Acceptance Tests', () => {
     
     expect(hybridQuery.query.hybrid.queries.length).toBe(2);
     expect((hybridQuery.query.hybrid.queries[0] as any).bool.must[0].multi_match.query).toBe(query);
-    expect((hybridQuery.query.hybrid.queries[1] as any).knn.embedding.vector).toBe(vector);
+    expect((hybridQuery.query.hybrid.queries[1] as any).bool.must[0].knn.embedding.vector).toBe(vector);
   });
 });

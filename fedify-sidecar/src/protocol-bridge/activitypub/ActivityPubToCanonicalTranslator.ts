@@ -8,6 +8,7 @@ import { DirectMessageTranslator } from "./translators/DirectMessageTranslator.j
 import { EmojiReactionTranslator } from "./translators/EmojiReactionTranslator.js";
 import { FollowTranslator } from "./translators/FollowTranslator.js";
 import { LikeTranslator } from "./translators/LikeTranslator.js";
+import { PinTranslator } from "./translators/PinTranslator.js";
 import { UndoTranslator } from "./translators/UndoTranslator.js";
 import { UpdateArticleTranslator } from "./translators/UpdateArticleTranslator.js";
 import { UpdateNoteTranslator } from "./translators/UpdateNoteTranslator.js";
@@ -39,6 +40,7 @@ export class ActivityPubToCanonicalTranslator extends TranslatorRegistry<unknown
       new AnnounceTranslator(),
       new FollowTranslator(),
       new UndoTranslator(),
+      new PinTranslator(),
     ]);
   }
 }

@@ -6,6 +6,19 @@ import { buildEnvelopeFromAP, buildEnvelopeFromAT } from "./MRFActivityEnvelope.
 // ---------------------------------------------------------------------------
 
 describe("buildEnvelopeFromAP", () => {
+  it("reads a post written as expanded JSON-LD", () => {
+    const AS = "https://www.w3.org/ns/activitystreams#";
+    const { content } = buildEnvelopeFromAP({
+      activityId: "https://a.example/1", actorUri: "https://a.example/u", actorDocument: null,
+      activity: { "@type": [`${AS}Create`], [`${AS}object`]: [{
+        "@type": [`${AS}Note`],
+        [`${AS}content`]: [{ "@value": '<p>see <a href="https://spam.example/x">this</a></p>' }],
+        [`${AS}tag`]: [{ "@type": [`${AS}Hashtag`], [`${AS}name`]: [{ "@value": "#Deal" }] }],
+      }] },
+    });
+    expect(content).toMatchObject({ text: "see this", domains: ["spam.example"], hashtags: ["deal"] });
+  });
+
   it("extracts links and domains from HTML content", () => {
     const envelope = buildEnvelopeFromAP({
       activityId: "https://remote.example/activities/1",

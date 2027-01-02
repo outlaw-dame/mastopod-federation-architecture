@@ -1,5 +1,6 @@
 import type { CanonicalAsset } from '../contracts/CanonicalAsset';
 import type { SafetySignal } from '../adapters/safetySignals';
+import { config } from '../config/config';
 import { logger } from '../logger';
 import { indexMediaAssets, type MediaAssetIndexRequest } from './openSearchMediaIndexer';
 
@@ -87,12 +88,20 @@ export function redisIndexRetryStore(redis: RedisLike): IndexRetryStore {
   };
 }
 
+/** Media search is off when no OpenSearch is configured (see config). */
+export function mediaSearchIndexingEnabled(url: string = config.opensearchUrl): boolean {
+  return url.length > 0;
+}
+
 export async function indexOrDefer(
   store: IndexRetryStore,
   items: MediaAssetIndexRequest[],
-  index: (items: MediaAssetIndexRequest[]) => Promise<void> = indexMediaAssets
+  index: (items: MediaAssetIndexRequest[]) => Promise<void> = indexMediaAssets,
+  enabled: boolean = mediaSearchIndexingEnabled()
 ): Promise<'indexed' | 'deferred' | 'none'> {
-  if (items.length === 0) return 'none';
+  // With search off nothing is queued: the index is rebuilt from the asset
+  // records when search is connected, so a queue would only grow.
+  if (items.length === 0 || !enabled) return 'none';
   // Redis is needed to save the asset anyway; the local clock is only a fallback.
   const version = await store.version().catch(() => Date.now() * 1000);
   const versioned = items.map((item) => ({ ...item, version }));
@@ -186,27 +195,67 @@ async function settleAll(store: IndexRetryStore, items: Array<MediaAssetIndexReq
   }
 }
 
-/** Runs retryDeferredIndexing on a timer; returns a stop function. */
+export const MAX_RETRY_INTERVAL_MS = 10 * 60 * 1000;
+
+/**
+ * Runs retryDeferredIndexing on a timer; returns a stop function.
+ *
+ * While search keeps failing the wait doubles, up to ten minutes, and the
+ * failure is logged when it starts or its reason changes, not on every try.
+ * The first success after a failure is logged, and the wait drops back.
+ * With search off there is nothing to retry, so no timer runs.
+ */
 export function startDeferredIndexing(
   store: IndexRetryStore,
   loadAsset: (assetId: string) => Promise<CanonicalAsset | null>,
-  intervalMs: number
+  intervalMs: number,
+  options: {
+    enabled?: boolean;
+    retry?: typeof retryDeferredIndexing;
+    maxIntervalMs?: number;
+  } = {}
 ): () => void {
-  let running = false;
-  const timer = setInterval(() => {
-    if (running) return;
-    running = true;
-    retryDeferredIndexing(store, loadAsset)
+  const enabled = options.enabled ?? mediaSearchIndexingEnabled();
+  if (!enabled) {
+    logger.info({ reason: 'OPENSEARCH_URL not set' }, 'media-search-indexing-off');
+    return () => undefined;
+  }
+  const retry = options.retry ?? retryDeferredIndexing;
+  const maxIntervalMs = Math.max(intervalMs, options.maxIntervalMs ?? MAX_RETRY_INTERVAL_MS);
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let delay = intervalMs;
+  let failing: string | null = null;
+  let failures = 0;
+
+  const schedule = () => {
+    if (stopped) return;
+    timer = setTimeout(run, delay);
+    timer.unref?.();
+  };
+  const run = () => {
+    retry(store, loadAsset)
       .then((indexed) => {
-        if (indexed > 0) logger.info({ indexed }, 'media-index-deferred-caught-up');
+        if (failing !== null) logger.info({ failures, indexed }, 'media-index-retry-recovered');
+        else if (indexed > 0) logger.info({ indexed }, 'media-index-deferred-caught-up');
+        failing = null;
+        failures = 0;
+        delay = intervalMs;
       })
       .catch((error) => {
-        logger.warn({ error: error instanceof Error ? error.message : String(error) }, 'media-index-retry-failed');
+        const reason = error instanceof Error ? error.message : String(error);
+        failures += 1;
+        if (reason !== failing) {
+          logger.warn({ error: reason, nextRetryMs: Math.min(delay * 2, maxIntervalMs) }, 'media-index-retry-failed');
+        }
+        failing = reason;
+        delay = Math.min(delay * 2, maxIntervalMs);
       })
-      .finally(() => {
-        running = false;
-      });
-  }, intervalMs);
-  timer.unref();
-  return () => clearInterval(timer);
+      .finally(schedule);
+  };
+  schedule();
+  return () => {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+  };
 }

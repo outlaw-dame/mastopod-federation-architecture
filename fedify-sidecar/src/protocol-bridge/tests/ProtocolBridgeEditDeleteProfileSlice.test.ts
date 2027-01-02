@@ -381,4 +381,119 @@ describe("protocol bridge edit/delete/profile slice", () => {
       }),
     );
   });
+  it("keeps the original publish time as createdAt on an AP edit and carries the edit time as editedAt", async () => {
+    const translator = new ActivityPubToCanonicalTranslator();
+    const projector = new CanonicalToAtprotoProjector();
+
+    const intent = await translator.translate(
+      {
+        id: "https://example.com/activities/update-note-times",
+        type: "Update",
+        actor: "https://example.com/users/alice",
+        object: {
+          id: NOTE_AP_URI,
+          type: "Note",
+          published: "2026-04-01T09:00:00.000Z",
+          updated: "2026-04-03T12:00:00.000Z",
+          content: "<p>Edited later</p>",
+        },
+      },
+      translationContext,
+    );
+
+    expect(intent?.kind).toBe("PostEdit");
+    if (!intent || intent.kind !== "PostEdit") return;
+    expect(intent.createdAt).toBe("2026-04-01T09:00:00.000Z");
+    expect(intent.editedAt).toBe("2026-04-03T12:00:00.000Z");
+
+    const projected = await projector.project(intent, projectionContext);
+    expect(projected.kind).toBe("success");
+    if (projected.kind !== "success") return;
+    expect(projected.commands[0]?.record).toMatchObject({ createdAt: "2026-04-01T09:00:00.000Z" });
+  });
+
+  it("sends an ATProto edit to ActivityPub with the original time as published and the edit time as updated", async () => {
+    const translator = new AtprotoToCanonicalTranslator();
+    const projector = new CanonicalToActivityPubProjector();
+
+    const intent = await translator.translate(
+      {
+        seq: 42,
+        eventType: "#commit",
+        did: "did:plc:alice",
+        verifiedAt: "2026-04-03T12:05:00.000Z",
+        commit: {
+          operation: "update",
+          collection: "app.bsky.feed.post",
+          rkey: "3kpost",
+          cid: "bafy-note-edited",
+          record: {
+            $type: "app.bsky.feed.post",
+            text: "Edited on Bluesky",
+            createdAt: "2026-04-01T09:00:00.000Z",
+          },
+        },
+      },
+      translationContext,
+    );
+
+    expect(intent?.kind).toBe("PostEdit");
+    if (!intent || intent.kind !== "PostEdit") return;
+    expect(intent.createdAt).toBe("2026-04-01T09:00:00.000Z");
+    expect(intent.editedAt).toBe("2026-04-03T12:05:00.000Z");
+
+    const projected = await projector.project(intent, projectionContext);
+    expect(projected.kind).toBe("success");
+    if (projected.kind !== "success") return;
+    const activity = projected.commands[0]?.activity as Record<string, unknown>;
+    expect(activity["type"]).toBe("Update");
+    expect(activity["published"]).toBe("2026-04-03T12:05:00.000Z");
+    expect(activity["object"]).toMatchObject({
+      published: "2026-04-01T09:00:00.000Z",
+      updated: "2026-04-03T12:05:00.000Z",
+    });
+  });
+  it("names the thread's top post as the ATProto reply root for a deeper reply", async () => {
+    const translator = new ActivityPubToCanonicalTranslator();
+    const projector = new CanonicalToAtprotoProjector();
+
+    const translated = await translator.translate(
+      {
+        id: "https://example.com/activities/create-deep-reply",
+        type: "Create",
+        actor: "https://example.com/users/alice",
+        object: {
+          id: "https://example.com/notes/deep-reply",
+          type: "Note",
+          published: "2026-04-03T12:00:00.000Z",
+          inReplyTo: NOTE_AP_URI,
+          content: "<p>Deep reply</p>",
+          to: ["https://www.w3.org/ns/activitystreams#Public"],
+        },
+      },
+      translationContext,
+    );
+    expect(translated?.kind).toBe("PostCreate");
+    if (!translated || translated.kind !== "PostCreate") return;
+
+    const rootRef = {
+      canonicalObjectId: "https://example.com/notes/thread-top",
+      atUri: "at://did:plc:bob/app.bsky.feed.post/3ktop",
+      cid: "bafy-top",
+    };
+    for (const [replyRoot, expectedRoot] of [
+      [rootRef, { uri: rootRef.atUri, cid: rootRef.cid }],
+      // No ATProto record known for the top post: the parent stands in as the root.
+      [{ canonicalObjectId: "https://example.com/notes/thread-top" }, { uri: NOTE_AT_URI, cid: "bafy-note-1" }],
+    ] as const) {
+      const projected = await projector.project({ ...translated, replyRoot }, projectionContext);
+      expect(projected.kind).toBe("success");
+      if (projected.kind !== "success") return;
+      const post = projected.commands.find((command) => command.collection === "app.bsky.feed.post");
+      expect(post?.record?.["reply"]).toEqual({
+        root: expectedRoot,
+        parent: { uri: NOTE_AT_URI, cid: "bafy-note-1" },
+      });
+    }
+  });
 });

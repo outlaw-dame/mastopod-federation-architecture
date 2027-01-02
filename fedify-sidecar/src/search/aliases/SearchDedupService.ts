@@ -6,6 +6,7 @@
  */
 
 import { SearchPublicUpsertV1 } from '../events/SearchEvents.js';
+import { SearchDocIdStrategy } from '../identity/SearchDocIdStrategy.js';
 import { PublicContentDocument } from '../models/PublicContentDocument.js';
 import { SearchDocAliasCache } from '../writer/SearchDocAliasCache.js';
 
@@ -18,14 +19,24 @@ export interface SearchDedupService {
 }
 
 export class DefaultSearchDedupService implements SearchDedupService {
-  constructor(private readonly aliasCache: SearchDocAliasCache) {}
+  /** `documentExists` finds a post of ours that was filed under its ActivityPub address first; such a document has no alias. */
+  constructor(
+    private readonly aliasCache: SearchDocAliasCache,
+    private readonly documentExists?: (docId: string) => Promise<boolean>,
+  ) {}
 
   async resolveStableDocId(input: SearchPublicUpsertV1): Promise<string> {
     // Rule 1: Local content ALWAYS uses canonicalContentId if available
     if (input.canonicalContentId) {
       const cached = await this.aliasCache.getByCanonicalId(input.canonicalContentId);
       if (cached) return cached;
-      return input.canonicalContentId;
+      // A post written in an ATProto app is filed under its ATProto side's id; a later edit made on the Pod names
+      // its ActivityPub id only.
+      if (!input.ap?.objectUri) return input.canonicalContentId;
+      const linked = await this.aliasCache.getByApUri(input.ap.objectUri);
+      if (linked) return linked;
+      const own = SearchDocIdStrategy.forRemoteAp(input.ap.objectUri);
+      return (await this.documentExists?.(own)) ? own : input.canonicalContentId;
     }
 
     // Rule 2: Remote content checks cache first

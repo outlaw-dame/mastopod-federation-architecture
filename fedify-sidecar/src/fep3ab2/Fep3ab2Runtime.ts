@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { Redis } from "ioredis";
 import type { DurableStreamSubscriptionService } from "../feed/DurableStreamSubscriptionService.js";
+import type { AccountEventsToMemory } from "./AccountEventsToMemory.js";
 import { Fep3ab2ActivityPodsClient } from "./Fep3ab2ActivityPodsClient.js";
 import { installFep3ab2ClientIpBoundary } from "./Fep3ab2ClientIpBoundary.js";
 import { Fep3ab2Dispatcher } from "./Fep3ab2Dispatcher.js";
@@ -15,7 +16,8 @@ import { logger } from "../utils/logger.js";
 
 export interface Fep3ab2RuntimeOptions {
   app: FastifyInstance;
-  streamSubscriptionService: DurableStreamSubscriptionService;
+  /** The in-process public feed streams. Without them only private topics can be subscribed to. */
+  streamSubscriptionService?: DurableStreamSubscriptionService;
   redisUrl: string;
   activityPodsBaseUrl: string;
   activityPodsToken: string;
@@ -36,6 +38,8 @@ export interface Fep3ab2RuntimeOptions {
   replayMaxIndexSize?: number;
   maxPendingReplayPublishes?: number;
   maxStreamBufferBytes?: number;
+  /** Passes on to Memory whose notifications or chat changed. */
+  accountEvents?: AccountEventsToMemory;
 }
 
 export class Fep3ab2Runtime {
@@ -49,6 +53,7 @@ export class Fep3ab2Runtime {
   private readonly mutationSubscriber: Fep3ab2SessionMutationSubscriber;
   private readonly privateRealtimeSubscriber: Fep3ab2PrivateRealtimeSubscriber;
   private unregisterObserver?: () => void;
+  private started = false;
 
   public constructor(private readonly options: Fep3ab2RuntimeOptions) {
     this.redis = new Redis(options.redisUrl);
@@ -92,6 +97,7 @@ export class Fep3ab2Runtime {
       options.privateRealtimeChannel ?? `${options.prefix ?? "fep3ab2"}:private-events`,
       (message) => {
         this.topicRouter.handlePrivateRealtimeMessage(message);
+        options.accountEvents?.note(message);
       },
     );
     // Register the public observer only after startup fences the old replay generation.
@@ -106,6 +112,7 @@ export class Fep3ab2Runtime {
       sessionStore: this.sessionStore,
       eventHub: this.eventHub,
       replayStore: this.replayStore,
+      publicTopics: options.streamSubscriptionService !== undefined,
       publicBaseUrl: options.publicBaseUrl,
       cookieName: options.cookieName,
       cookiePath: options.cookiePath,
@@ -118,12 +125,13 @@ export class Fep3ab2Runtime {
   }
 
   public async start(): Promise<void> {
-    if (this.unregisterObserver) return;
+    if (this.started) return;
+    this.started = true;
     // A process restart cannot prove that all previous in-memory publications
     // reached Redis. Fence old cursors before accepting HTTP connections.
     // This is conservative reconciliation, not broker-backed recovery.
     await this.replayStore.markGap();
-    this.unregisterObserver = this.options.streamSubscriptionService.registerEnvelopeObserver((envelope) => {
+    this.unregisterObserver = this.options.streamSubscriptionService?.registerEnvelopeObserver((envelope) => {
       this.topicRouter.handleStreamEnvelope(envelope);
     });
     this.eventHub.start();
@@ -135,11 +143,13 @@ export class Fep3ab2Runtime {
   public async shutdown(): Promise<void> {
     this.unregisterObserver?.();
     this.unregisterObserver = undefined;
+    this.started = false;
     this.eventHub.shutdown();
     await Promise.allSettled([
       this.mutationSubscriber.close(),
       this.privateRealtimeSubscriber.close(),
     ]);
+    await this.options.accountEvents?.stop();
     try {
       await this.redis.quit();
     } catch {

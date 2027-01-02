@@ -5,6 +5,8 @@
  * libraries the reference PDS uses to compute and validate blob refs, and
  * against the CID layout in the blob spec (https://atproto.com/specs/blob).
  */
+import { Readable } from "node:stream";
+import { withSpooledBlob } from "../SpooledBlob.js";
 import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { cidForRawBytes, isBlobRef } from "@atproto/lex-data";
@@ -98,7 +100,7 @@ describe("RedisAtBlobStore", () => {
 describe("MediaPipelineAtBlobStore", () => {
   const TOKEN = "pipeline-token";
   const objects = new Map<string, { bytes: Buffer; mime: string }>();
-  const requests: Array<{ method: string; url: string; auth?: string; state?: string }> = [];
+  const requests: Array<{ method: string; url: string; auth?: string; state?: string; length?: string }> = [];
   let failNext = 0;
   let tamper = false;
   let server: Server;
@@ -106,7 +108,7 @@ describe("MediaPipelineAtBlobStore", () => {
 
   beforeAll(async () => {
     server = createServer(async (req, res) => {
-      requests.push({ method: req.method!, url: req.url!, auth: req.headers.authorization, state: req.headers["x-blob-state"] as string | undefined });
+      requests.push({ method: req.method!, url: req.url!, auth: req.headers.authorization, state: req.headers["x-blob-state"] as string | undefined, length: req.headers["content-length"] });
       if (req.headers.authorization !== `Bearer ${TOKEN}`) {
         res.statusCode = 401;
         res.end();
@@ -222,6 +224,55 @@ describe("MediaPipelineAtBlobStore", () => {
     failNext = 2;
     const meta = await store.putBlob("did:plc:alice", IMAGE, "image/webp");
     expect(meta.cid).toBe(rawBlobCidFromBytes(IMAGE));
+  });
+
+  it("sends an upload on disk as a stream of known length, again from the start when a try fails", async () => {
+    const store = makeStore();
+    failNext = 1;
+    const upload = Buffer.alloc(3 * 1024 * 1024, 7);
+    const meta = await withSpooledBlob(Readable.from([upload.subarray(0, 1_000_000), upload.subarray(1_000_000)]), upload.length, (blob) =>
+      store.putBlob("did:plc:alice", blob, "video/mp4"));
+    expect(meta).toMatchObject({ cid: rawBlobCidFromBytes(upload), size: upload.length });
+    expect(objects.get(sha256Hex(upload))?.bytes.equals(upload)).toBe(true);
+    const puts = requests.filter((request) => request.method === "PUT");
+    expect(puts.map((request) => request.length)).toEqual([String(upload.length), String(upload.length)]);
+  });
+
+  it("refuses a video that the pipeline finds over the size or frame rate limit, with its reason", async () => {
+    const pipeline = createServer((req, res) => {
+      req.resume().on("end", () => {
+        res.statusCode = req.method === "PUT" ? 422 : 404;
+        res.end(JSON.stringify({ error: "video-over-limits", message: "240 fps is over 120" }));
+      });
+    });
+    await new Promise<void>((resolve) => pipeline.listen(0, "127.0.0.1", resolve));
+    const { port } = pipeline.address() as { port: number };
+    const store = new MediaPipelineAtBlobStore({ baseUrl: `http://127.0.0.1:${port}`, bearerToken: TOKEN, index: new MapRedis(), retries: 0 });
+    try {
+      const refusal = { code: "TooLarge", message: "240 fps is over 120" };
+      await expect(store.putBlob("did:plc:alice", IMAGE, "video/mp4")).rejects.toMatchObject(refusal);
+      await expect(withSpooledBlob(Readable.from([Buffer.from(IMAGE)]), 1000, (blob) => store.putBlob("did:plc:alice", blob, "video/mp4"))).rejects.toMatchObject(refusal);
+    } finally {
+      await new Promise((resolve) => pipeline.close(resolve));
+    }
+  });
+
+  it("takes a refusal that comes before the whole file was sent", async () => {
+    const pipeline = createServer((req, res) => {
+      res.writeHead(req.method === "PUT" ? 410 : 404, { connection: "close" }).end("{}");
+      setTimeout(() => req.destroy(), 20);
+    });
+    await new Promise<void>((resolve) => pipeline.listen(0, "127.0.0.1", resolve));
+    const { port } = pipeline.address() as { port: number };
+    const store = new MediaPipelineAtBlobStore({ baseUrl: `http://127.0.0.1:${port}`, bearerToken: TOKEN, index: new MapRedis(), retries: 0 });
+    const upload = Buffer.alloc(30 * 1024 * 1024, 3);
+    try {
+      await expect(withSpooledBlob(Readable.from([upload]), upload.length, (blob) => store.putBlob("did:plc:alice", blob, "video/mp4")))
+        .rejects.toMatchObject({ code: "TakenDown" });
+    } finally {
+      pipeline.closeAllConnections();
+      await new Promise((resolve) => pipeline.close(resolve));
+    }
   });
 
   it("survives a new store instance (no in-process state)", async () => {

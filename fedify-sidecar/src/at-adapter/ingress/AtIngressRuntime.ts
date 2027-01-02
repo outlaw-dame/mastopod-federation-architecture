@@ -2,6 +2,7 @@ import { MANUAL_RESOLVE_COMMIT_POLICY } from "../../streams/kafka-commit-policy.
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
 import type { AtFirehoseRawEnvelope } from "./AtIngressEvents.js";
 import type { AtFirehoseConsumer, AtFirehoseSource } from "./AtFirehoseConsumer.js";
+import type { AtRelaySelector } from "./AtRelaySelector.js";
 import type { AtIngressFrameStats, AtIngressVerifier } from "./AtIngressVerifier.js";
 import { metrics } from "../../metrics/index.js";
 import { ensureRedpandaCompressionCodec } from "../../streams/kafka-compression.js";
@@ -46,6 +47,13 @@ export interface AtIngressRuntimeOptions {
   config: AtIngressRuntimeConfig;
   firehoseConsumer: AtFirehoseConsumer;
   verifier: AtIngressVerifier;
+  /**
+   * Runs the relays among the sources, one at a time. Without it every
+   * source is connected at once.
+   */
+  relaySelector?: Pick<AtRelaySelector, "start" | "stop" | "active">;
+  /** Background repo re-syncs; they start and stop with intake. */
+  resyncWorker?: { start(): void; stop(): Promise<void> };
   logger?: AtIngressRuntimeLogger;
   consumerFactory?: (groupId: string) => AtIngressRuntimeConsumerLike;
   /** First pause before retrying a frame the verifier could not handle. */
@@ -130,7 +138,9 @@ export class AtIngressRuntime {
     // when no source at all connects does startup fail.
     this.stopping = false;
     const failed: Array<{ source: AtFirehoseSource; error: unknown }> = [];
+    const { relaySelector } = this.options;
     for (const source of this.options.config.sources) {
+      if (relaySelector && source.sourceType === "relay") continue;
       try {
         await this.options.firehoseConsumer.start(source);
         this.startedSourceIds.add(source.id);
@@ -138,11 +148,13 @@ export class AtIngressRuntime {
         failed.push({ source, error });
       }
     }
-    if (this.startedSourceIds.size === 0 && failed.length > 0) {
+    const relayConnected = await relaySelector?.start() ?? false;
+    if (this.startedSourceIds.size === 0 && !relayConnected && (failed.length > 0 || relaySelector)) {
+      await relaySelector?.stop().catch(() => undefined);
       await consumer.stop().catch(() => undefined);
       await consumer.disconnect().catch(() => undefined);
       this.consumer = null;
-      throw failed[0]!.error;
+      throw failed[0]?.error ?? new Error("No ATProto relay could be reached");
     }
     for (const { source, error } of failed) {
       this.logger.warn("AT firehose source failed to connect; retrying in the background", {
@@ -154,9 +166,11 @@ export class AtIngressRuntime {
 
     this.consumer = consumer;
     this.started = true;
+    this.options.resyncWorker?.start();
     this.logger.info("AT ingress runtime started", {
       rawTopic: this.options.config.rawTopic,
       sources: this.options.config.sources.map((source) => source.id),
+      ...(relaySelector ? { relay: relaySelector.active?.id ?? null } : {}),
     });
   }
 
@@ -195,19 +209,24 @@ export class AtIngressRuntime {
     this.stopping = true;
     for (const timer of this.sourceRetryTimers) clearTimeout(timer);
     this.sourceRetryTimers.clear();
+    // Begins now: it takes no more repos while the rest shuts down.
+    const resyncStop = this.options.resyncWorker?.stop().catch((error: unknown) => {
+      this.logger.warn("AT re-sync worker did not stop cleanly", { error: asErrorMessage(error) });
+    });
     // Stop every source at once. Each source terminates its socket as soon as
     // its stop() is called, so a slow checkpoint flush or lease release on one
     // source (for example during a Redis outage) cannot keep another source
     // ingesting while it waits its turn.
-    const sourceStops = await Promise.allSettled(
-      Array.from(this.startedSourceIds, async (sourceId) => {
+    const sourceStops = await Promise.allSettled([
+      ...Array.from(this.startedSourceIds, async (sourceId) => {
         try {
           await this.options.firehoseConsumer.stop(sourceId);
         } finally {
           this.startedSourceIds.delete(sourceId);
         }
       }),
-    );
+      ...(this.options.relaySelector ? [this.options.relaySelector.stop()] : []),
+    ]);
 
     if (this.consumer) {
       try {
@@ -221,6 +240,7 @@ export class AtIngressRuntime {
       }
     }
 
+    await resyncStop;
     this.started = false;
     const failure = sourceStops.find(
       (result): result is PromiseRejectedResult => result.status === "rejected",

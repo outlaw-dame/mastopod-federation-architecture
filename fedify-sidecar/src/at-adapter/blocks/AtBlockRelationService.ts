@@ -91,6 +91,12 @@ export interface AtBlockRecordObserver {
   observe(observation: AtBlockRecordObservation): Promise<void>;
 }
 
+/** Records of one of our repos (`rkeys`) that a commit deleted because it wrote `by` for the same subject. */
+export interface AtBlockRecordsReplaced {
+  by: AtBlockRecordObservation;
+  rkeys: string[];
+}
+
 export interface AtBlockChangeEvent {
   event: 'block.created' | 'block.deleted';
   blockerDid: string;
@@ -253,6 +259,32 @@ export class AtBlockRelationService implements AtBlockRecordObserver {
         source: observation.source,
         error: errorMessage(error),
       });
+    }
+  }
+
+  /**
+   * A block or block-list record took the place of earlier ones. The new record is known before the old ones are
+   * forgotten, so the block holds throughout, and ActivityPods is not told that it ended. Never throws.
+   */
+  async replaced({ by, rkeys }: AtBlockRecordsReplaced): Promise<void> {
+    const { repoDid, collection } = by;
+    const store = collection === AT_BLOCK_COLLECTION
+      ? this.deps.store
+      : collection === AT_LISTBLOCK_COLLECTION ? this.deps.listSubscriptions : undefined;
+    if (!store) return;
+    await this.observe(by);
+    for (const rkey of rkeys) {
+      try {
+        await this.serialized(recordLockKey(collection, repoDid, rkey), async () => {
+          await store.remove(repoDid, rkey);
+        });
+      } catch (error) {
+        this.deps.logger?.warn('[at-blocks] could not forget a replaced block record', {
+          repoDid,
+          rkey,
+          error: errorMessage(error),
+        });
+      }
     }
   }
 

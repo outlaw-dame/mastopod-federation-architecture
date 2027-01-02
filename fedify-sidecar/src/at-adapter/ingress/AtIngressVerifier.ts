@@ -24,7 +24,7 @@
  * Ref: https://atproto.com/specs/event-stream (verification rules)
  */
 
-import { POST_COLLECTION, replyRefsOf, type AtPostCounts, type AtThreadBackfill, type AtThreadPost } from './AtThreadBackfill.js';
+import { POST_COLLECTION, quotedUriOf, replyRefsOf, type AtPostCounts, type AtThreadBackfill, type AtThreadPost } from './AtThreadBackfill.js';
 import {
   AtAccountStatus,
   AtFirehoseRawEnvelope,
@@ -32,8 +32,12 @@ import {
   AtVerifyFailedEvent,
 } from './AtIngressEvents.js';
 import { AtFirehoseDecoder, FirehoseDecodeError } from './AtFirehoseDecoder.js';
+import type { AtResyncIntake } from './AtIngressResyncQueue.js';
+import type { AtResyncProcessor, AtResyncReplay, AtResyncResult } from './AtIngressResyncWorker.js';
 import type { AtCrossSourceCommitDedupe } from './AtCrossSourceCommitDedupe.js';
 import { metrics } from '../../metrics/index.js';
+import { isFederationLimited, isFederationSuspended } from '../../federation-blocks/active.js';
+import { bridgedRecordHost } from '../../federation-blocks/bridged.js';
 import { AtIngressEventClassifier } from './AtIngressEventClassifier.js';
 import { AtIngressAuditPublisher } from './AtIngressAuditPublisher.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
@@ -43,7 +47,7 @@ import type {
   AtIngressRelevanceDecision,
   AtIngressRelevancePolicy,
 } from './AtIngressRelevancePolicy.js';
-import { LONG_FORM_DOCUMENT_COLLECTIONS } from './AtIngressRelevancePolicy.js';
+import { FOLLOWED_TAG_REASON, LONG_FORM_DOCUMENT_COLLECTIONS, STARTER_PACK_REASON, TOPIC_SAMPLE_REASON } from './AtIngressRelevancePolicy.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -114,6 +118,16 @@ export interface AtIdentityResolver {
     didDocument?: Record<string, unknown>;
     reason?: string;
   }>;
+  /**
+   * The DID document without checking its handle, for the signing key or the
+   * PDS. Checking a handle waits on servers its owner runs, so callers that
+   * don't need the handle use this one where the resolver has it.
+   */
+  resolveDidDocument?(did: string): Promise<{
+    success: boolean;
+    didDocument?: Record<string, unknown>;
+    reason?: string;
+  }>;
   /** Drop anything cached for this DID, so the next lookup asks the authority. */
   invalidate?(did: string): Promise<void>;
 }
@@ -133,15 +147,38 @@ export interface AtVerifiedCommitObserver {
   }): Promise<void>;
 }
 
+export interface AtSyncRebuildOptions {
+  source?: string | null;
+  recoverOnly?: boolean;
+  /**
+   * Publishes the records found written since the old head. Called before
+   * the new head is stored, so an interrupted rebuild never skips them.
+   */
+  publishRecovered?(recovery: {
+    rev: string;
+    records: Array<{ collection: string; rkey: string; cid: string; record: Record<string, unknown> }>;
+    truncated: boolean;
+  }): Promise<void>;
+  /** Longest the rebuild may take, all requests together. */
+  timeoutMs?: number;
+  /** Fail when the records in between can't be read right now, instead of moving the head past them. */
+  requireDiff?: boolean;
+  /** Once false, nothing more is published or stored. */
+  mayContinue?(): boolean;
+}
+
 export interface AtSyncRebuilder {
-  rebuildRepo(did: string, options?: { source?: string | null; recoverOnly?: boolean }): Promise<{
+  rebuildRepo(did: string, options?: AtSyncRebuildOptions): Promise<{
     success: boolean;
     reason?: string;
     /** The repo revision the head now stands at. */
     rev?: string;
-    /** Records written while we weren't listening, to publish like a commit's ops. */
+    /** Records written while we weren't listening, as given to publishRecovered. */
     recovered?: Array<{ collection: string; rkey: string; cid: string; record: Record<string, unknown> }>;
+    /** Records recovered may be incomplete: the gap was larger than one recovery takes. */
     recoveryTruncated?: boolean;
+    /** The old head recovered counts from, set only when it holds every record written since and still there. */
+    recoveredSince?: string;
     upToDate?: boolean;
   }>;
 }
@@ -150,7 +187,22 @@ export interface AtSyncRebuilder {
 // Implementation
 // ---------------------------------------------------------------------------
 
-export class DefaultAtIngressVerifier implements AtIngressVerifier {
+/**
+ * What became of a frame. deferred: it waits behind its repo's re-sync and
+ * must not be marked as processed. needs_resync: only during a replay.
+ */
+type FrameOutcome = 'handled' | 'failed' | 'deferred' | 'needs_resync';
+
+const FOLLOWED_REPO: AtIngressRelevanceDecision = {
+  relevant: true, scope: 'author', reason: 'followed_or_local_external',
+};
+
+/** Why a post nobody here follows or was named in is taken: a sample for feeds, tags and Explore. */
+const PUBLIC_SAMPLE_REASONS: ReadonlySet<string> = new Set([
+  'standard_site_document', STARTER_PACK_REASON, FOLLOWED_TAG_REASON, TOPIC_SAMPLE_REASON,
+]);
+
+export class DefaultAtIngressVerifier implements AtIngressVerifier, AtResyncProcessor {
   constructor(
     private readonly decoder: AtFirehoseDecoder,
     private readonly classifier: AtIngressEventClassifier,
@@ -176,7 +228,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
 
   private async rebuildLimited(
     did: string,
-    options: { source?: string | null; recoverOnly?: boolean },
+    options: AtSyncRebuildOptions,
     stats?: AtIngressFrameStats,
   ): ReturnType<AtSyncRebuilder['rebuildRepo']> {
     const waitStarted = performance.now();
@@ -195,11 +247,118 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     }
   }
 
+  private resyncQueue: AtResyncIntake | null = null;
+
+  /**
+   * Re-syncs run in the background, with the repo's frames parked behind
+   * them (see AtIngressResyncQueue). Without a queue they run in place.
+   */
+  setResyncQueue(queue: AtResyncIntake | null, options: { acceptNew?: boolean } = {}): void {
+    this.resyncQueue = queue;
+    this.acceptNewResyncs = options.acceptNew !== false;
+  }
+
+  /** False: repos already in the queue are finished, others are re-synced in place. */
+  private acceptNewResyncs = true;
+
+  async resyncRepo(
+    did: string,
+    source: string,
+    options: { timeoutMs: number; requireDiff: boolean; mayContinue: () => boolean },
+  ): Promise<AtResyncResult> {
+    const nothing = { coveredRev: null, published: new Set<string>(), completeSince: null };
+    // A job can wait for hours: by now nobody here may follow this account.
+    if (!(await this.isRepoAdmitted(did))) return { success: true, ...nothing };
+    const result = await this.rebuildLimited(did, {
+      ...options,
+      source,
+      publishRecovered: (recovery) =>
+        this.publishRecovered(rebuildEnvelope(did, source), did, recovery, FOLLOWED_REPO, options.mayContinue),
+    });
+    if (!result.success) {
+      return { success: false, ...(result.reason !== undefined ? { reason: result.reason } : {}), ...nothing };
+    }
+    return {
+      success: true,
+      coveredRev: result.rev ?? null,
+      published: new Set((result.recovered ?? []).map((r) => `${r.collection}/${r.rkey}`)),
+      completeSince: result.recoveredSince ?? null,
+    };
+  }
+
+  /** Whether we take in this repo as a whole, not only single records of it. */
+  private async isRepoAdmitted(did: string): Promise<boolean> {
+    if (!this.relevancePolicy) return this.classifier.isRelevantDid(did);
+    const decision = await this.relevancePolicy.classifyFrame({ eventType: '#sync', did, body: { did } });
+    return decision.relevant && decision.scope !== 'interaction';
+  }
+
+  async replayFrame(envelope: AtFirehoseRawEnvelope, replay: AtResyncReplay): Promise<'handled' | 'needs_resync' | 'retry'> {
+    const outcome = await this.processFrame(envelope, undefined, replay);
+    if (outcome === null) return 'retry';
+    return outcome === 'needs_resync' ? 'needs_resync' : 'handled';
+  }
+
+  /**
+   * A frame whose repo must be re-synced first. While replaying, the re-sync
+   * already happened: a frame up to the new head is covered by it.
+   */
+  private async resyncFor(
+    envelope: AtFirehoseRawEnvelope,
+    did: string,
+    rev: unknown,
+    decision: AtIngressRelevanceDecision,
+    reason: string,
+    stats?: AtIngressFrameStats,
+    replay?: AtResyncReplay,
+  ): Promise<FrameOutcome> {
+    if (replay) {
+      if (replay.giveUp) {
+        await this.publishFailure(envelope, 'sync_rebuild_failed', { reason });
+        return 'failed';
+      }
+      return replay.coveredRev !== null && (typeof rev !== 'string' || rev <= replay.coveredRev)
+        ? 'handled'
+        : 'needs_resync';
+    }
+    if (this.resyncQueue && this.acceptNewResyncs) {
+      const opened = await this.resyncQueue.open(did, envelope);
+      if (opened !== 'full') {
+        metrics.atIngressResyncFrames.inc({ outcome: opened });
+        if (opened === 'parked') return 'deferred';
+        await this.publishFailure(envelope, 'sync_rebuild_failed', {
+          reason: opened === 'waiting' ? `${reason}; the last re-sync failed and the next one is scheduled` : TOO_MANY_WAITING,
+        });
+        return 'failed';
+      }
+    }
+    // No queue, or no room in it: re-sync in place, which slows intake down.
+    const result = await this.rebuildLimited(did, {
+      source: envelope.source,
+      publishRecovered: (recovery) => this.publishRecovered(envelope, did, recovery, decision),
+    }, stats);
+    if (!result.success) {
+      await this.publishFailure(envelope, 'sync_rebuild_failed', { reason: result.reason ?? reason });
+      return 'failed';
+    }
+    return 'handled';
+  }
+
   private threadBackfill: AtThreadBackfill | null = null;
 
   /** Conversation backfill, started by verified replies (see AtThreadBackfill). */
   setThreadBackfill(threadBackfill: AtThreadBackfill | null): void {
     this.threadBackfill = threadBackfill;
+  }
+
+  private scheduleRecheck: ((uri: string) => void) | null = null;
+
+  /**
+   * A second look, later, at first posts taken in only for a followed hashtag:
+   * nobody here follows their authors, so their replies won't reach us otherwise.
+   */
+  setConversationRecheck(schedule: ((uri: string) => void) | null): void {
+    this.scheduleRecheck = schedule;
   }
 
   /**
@@ -226,15 +385,26 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
    * publish what it wrote meanwhile. 'current' when nothing was missed.
    */
   async recoverRepo(did: string, source: string): Promise<'recovered' | 'current' | 'failed'> {
-    const result = await this.rebuildLimited(did, { source, recoverOnly: true });
+    const result = await this.rebuildLimited(did, {
+      source,
+      recoverOnly: true,
+      publishRecovered: (recovery) =>
+        this.publishRecovered(rebuildEnvelope(did, source), did, recovery, FOLLOWED_REPO),
+    });
     if (!result.success) return 'failed';
-    if (result.upToDate) return 'current';
-    const envelope = { seq: 0, source, did, eventType: '#commit' } as unknown as AtFirehoseRawEnvelope;
-    await this.publishRecovered(envelope, did, result, { relevant: true, scope: 'author', reason: 'followed_or_local_external' });
-    return 'recovered';
+    return result.upToDate ? 'current' : 'recovered';
   }
 
   async handleRawEvent(envelope: AtFirehoseRawEnvelope, stats?: AtIngressFrameStats): Promise<boolean> {
+    return (await this.processFrame(envelope, stats)) !== null;
+  }
+
+  /** Null when the frame should be retried (a storage or broker outage). */
+  private async processFrame(
+    envelope: AtFirehoseRawEnvelope,
+    stats?: AtIngressFrameStats,
+    replay?: AtResyncReplay,
+  ): Promise<FrameOutcome | null> {
     try {
       // 2. Decode full payload
       let decoded: any;
@@ -245,7 +415,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         await this.publishFailure(envelope, 'decode_failed', {
           error: err instanceof Error ? err.message : String(err),
         });
-        return true;
+        return 'handled';
       }
 
       const { header, body } = decoded;
@@ -281,14 +451,14 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           // could repeat: skip the per-source replay bookkeeping, which
           // would otherwise cost two Redis round trips for nearly every
           // frame on a full relay.
-          return true;
+          return 'handled';
         }
       }
 
       // Replay guard: a frame this source already delivered and we handled.
       if (await this.classifier.isDuplicate(envelope.source, envelope.seq)) {
         await this.publishFailure(envelope, 'dedupe_rejected', { reason: 'already processed' });
-        return true;
+        return 'handled';
       }
 
       // The same commit arrives once per relay or PDS we take it from.
@@ -296,14 +466,28 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       if (commitRev && did && this.commitDedupe && await this.commitDedupe.seen(did, commitRev)) {
         metrics.atIngressCrossSourceDuplicates.inc({ source_host: sourceHostLabel(envelope.source) });
         await this.classifier.markProcessed(envelope.source, envelope.seq);
-        return true;
+        return 'handled';
       }
 
+      // Frames of a repo that is being re-synced wait for it, in order.
+      if (did && !replay && this.resyncQueue) {
+        const parked = await this.resyncQueue.park(did, envelope);
+        if (parked !== 'not_pending') metrics.atIngressResyncFrames.inc({ outcome: parked });
+        if (parked === 'parked') return 'deferred';
+        if (parked === 'overflow') {
+          await this.publishFailure(envelope, 'sync_rebuild_failed', { reason: TOO_MANY_WAITING });
+          await this.classifier.markProcessed(envelope.source, envelope.seq);
+          return 'failed';
+        }
+      }
+
+      let outcome: FrameOutcome = 'handled';
       switch (eventType) {
         case '#commit':
           // Only a commit that verified and was handled stops later copies:
           // a bad or failed copy from one source must not hide a good one.
-          if (await this.handleCommit(envelope, did, body, decision, stats) && commitRev && did && this.commitDedupe) {
+          outcome = await this.handleCommit(envelope, did, body, decision, stats, replay);
+          if (outcome === 'handled' && commitRev && did && this.commitDedupe) {
             await this.commitDedupe.remember(did, commitRev);
           }
           break;
@@ -315,7 +499,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           break;
         case '#sync':
           if (decision.scope !== 'interaction' && await this.sourceSpeaksFor(envelope, did)) {
-            await this.handleSync(envelope, did, stats);
+            outcome = await this.handleSync(envelope, did, body, stats, replay);
           }
           break;
         case '#info':
@@ -327,8 +511,9 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       }
 
       // 6. Mark processed to prevent replay
+      if (outcome === 'deferred' || outcome === 'needs_resync') return outcome;
       await this.classifier.markProcessed(envelope.source, envelope.seq);
-      return true;
+      return outcome;
 
     } catch (err) {
       if (isPoisonError(err)) {
@@ -345,15 +530,15 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
               ? { code: (err as { code: string }).code }
               : {}),
           });
-          return true;
+          return 'handled';
         } catch (publishErr) {
           console.error(`[AtIngressVerifier] Could not record poison frame seq ${envelope.seq}:`, publishErr);
-          return false;
+          return null;
         }
       }
       console.error(`[AtIngressVerifier] Unhandled error processing seq ${envelope.seq}:`, err);
-      // Return false to indicate the message should be retried by the consumer group.
-      return false;
+      // The caller retries this frame.
+      return null;
     }
   }
 
@@ -367,10 +552,11 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     body: any,
     decision: AtIngressRelevanceDecision,
     stats?: AtIngressFrameStats,
-  ): Promise<boolean> {
+    replay?: AtResyncReplay,
+  ): Promise<FrameOutcome> {
     if (!did) {
       await this.publishFailure(envelope, 'decode_failed', { reason: 'missing DID in commit' });
-      return false;
+      return 'failed';
     }
 
     const interactionOnly = decision.scope === 'interaction';
@@ -390,24 +576,16 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         result.failureReason ?? 'signature_invalid',
         { reason: result.reason },
       );
-      return false;
+      return 'failed';
     }
 
     if (result.requiresSync) {
       // A full repo rebuild is only worth it for repos admitted as a whole.
-      if (interactionOnly) return false;
-      const syncResult = await this.rebuildLimited(did, {
-        source: envelope.source,
-      }, stats);
-
-      if (!syncResult.success) {
-        await this.publishFailure(envelope, 'sync_rebuild_failed', {
-          reason: syncResult.reason ?? result.reason ?? 'commit verification requested repo rebuild',
-        });
-        return false;
-      }
-      await this.publishRecovered(envelope, did, syncResult, decision);
-      return true;
+      if (interactionOnly) return 'failed';
+      return this.resyncFor(
+        envelope, did, body.rev, decision,
+        result.reason ?? 'commit verification requested repo rebuild', stats, replay,
+      );
     }
 
     // Emit a trusted event for each operation in the commit
@@ -415,9 +593,9 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
       const ops = this.relevancePolicy && interactionOnly
         ? await this.relevancePolicy.filterVerifiedOps(did, decision, result.ops)
         : result.ops;
-      await this.publishVerifiedOps(envelope, did, body.rev, ops, decision, interactionOnly, false);
+      await this.publishVerifiedOps(envelope, did, body.rev, replay ? stillCurrent(ops, body.rev, replay) : ops, decision, interactionOnly, false);
     }
-    return true;
+    return 'handled';
   }
 
   /**
@@ -428,23 +606,32 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
   private async publishRecovered(
     envelope: AtFirehoseRawEnvelope,
     did: string,
-    rebuild: Awaited<ReturnType<AtSyncRebuilder['rebuildRepo']>>,
+    recovery: Parameters<NonNullable<AtSyncRebuildOptions['publishRecovered']>>[0],
     decision: AtIngressRelevanceDecision,
+    mayContinue?: () => boolean,
   ): Promise<void> {
-    const recovered = rebuild.recovered ?? [];
+    const recovered = recovery.records;
     if (recovered.length === 0) return;
     metrics.atIngressRecoveredRecords.inc(recovered.length);
-    if (rebuild.recoveryTruncated) {
+    if (recovery.truncated) {
       console.warn(`[AtIngressVerifier] Recovery for ${did} stopped at ${recovered.length} records; the rest of the gap is not filled`);
     }
-    const ops = recovered.map((r) => ({
-      action: 'create' as const,
-      collection: r.collection,
-      rkey: r.rkey,
-      cid: r.cid,
-      record: r.record,
-    }));
-    await this.publishVerifiedOps(envelope, did, rebuild.rev ?? '', ops, decision, false, true);
+    for (const r of recovered) {
+      if (mayContinue && !mayContinue()) throw new Error('The re-sync was stopped');
+      const op = { action: 'create' as const, collection: r.collection, rkey: r.rkey, cid: r.cid, record: r.record };
+      try {
+        await this.publishVerifiedOps(envelope, did, recovery.rev, [op], decision, false, true);
+      } catch (err) {
+        // The head moves only after every record went out, so one that can
+        // never be published must not fail this repo's re-sync for good.
+        if (!isPoisonError(err)) throw err;
+        await this.publishFailure(envelope, 'processing_failed', {
+          collection: r.collection,
+          rkey: r.rkey,
+          error: err instanceof Error ? err.message.slice(0, 512) : String(err).slice(0, 512),
+        });
+      }
+    }
   }
 
   private async publishVerifiedOps(
@@ -460,6 +647,26 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     {
       let publishedInteraction = false;
       for (const op of ops) {
+        // A bridged copy of a fediverse post: blocked with the server it came from, and out of public samples with a
+        // limited one. The bridge's own name is allowed, so nothing else would stop it.
+        const copiedFrom = op.record ? bridgedRecordHost(op.record) : null;
+        if (copiedFrom && (isFederationSuspended(copiedFrom) ||
+          (isFederationLimited(copiedFrom) && PUBLIC_SAMPLE_REASONS.has(decision.reason)))) {
+          continue;
+        }
+
+        // Content terms on post edits (creates go through the full spam evaluation below).
+        if (this.spamEvaluator && op.record && op.action === 'update' && op.collection === 'app.bsky.feed.post') {
+          const edited = buildEnvelopeFromAT({ did, collection: op.collection, rkey: op.rkey, record: op.record });
+          const termDecision = edited
+            ? await this.spamEvaluator.screenAtContentTerms(edited, op.record as Record<string, unknown>)
+            : null;
+          if (termDecision) {
+            console.info('[AtIngressVerifier] AT post edit suppressed by content terms', { did, rkey: op.rkey });
+            continue;
+          }
+        }
+
         // Spam evaluation: post creates and long-form document writes.
         if (
           this.spamEvaluator &&
@@ -478,7 +685,7 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           if (envelope_) {
             let spamDecision: import('../../mrf/SpamEvaluator.js').SpamDecision | null = null;
             try {
-              spamDecision = await this.spamEvaluator.evaluateAt(envelope_);
+              spamDecision = await this.spamEvaluator.evaluateAt(envelope_, { record: op.record as Record<string, unknown> });
             } catch (err) {
               // Fail-open: spam check errors must not drop legitimate content.
               console.warn(`[AtIngressVerifier] Spam evaluation error for ${did}/${op.rkey}:`, err);
@@ -501,7 +708,10 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
           source: envelope.source,
           ...(backfill
             ? { admission: 'thread_backfill' as const }
-            : decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const } : {}),
+            : decision.reason === 'standard_site_document' ? { admission: 'standard_site' as const }
+              : decision.reason === 'followed_tag_post' ? { admission: 'followed_tag' as const }
+                : decision.reason === STARTER_PACK_REASON ? { admission: 'starter_pack' as const }
+                  : decision.reason === TOPIC_SAMPLE_REASON ? { admission: 'topic_sample' as const } : {}),
           ...(recovered ? { recovered: true as const } : {}),
           commit: {
             rev,
@@ -519,16 +729,27 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
         if (interactionOnly) publishedInteraction = true;
 
         // A reply brings in the rest of its conversation (not for posts that
-        // were themselves brought in that way).
+        // were themselves brought in that way, nor for the topic sample, which is capped).
+        const sampled = decision.reason === TOPIC_SAMPLE_REASON;
         if (
           this.threadBackfill &&
           !backfill &&
+          !sampled &&
           op.action === 'create' &&
           op.collection === POST_COLLECTION &&
           op.record &&
           replyRefsOf(op.record)
         ) {
           void this.threadBackfill.triggerFromReply({ did, rkey: op.rkey, record: op.record });
+        }
+
+        // The post it quotes, from its author's PDS (one step), and a later look
+        // at a tagged first post's replies.
+        if (this.threadBackfill && !backfill && !sampled && op.action === 'create' && op.collection === POST_COLLECTION && op.record) {
+          if (quotedUriOf(op.record)) void this.threadBackfill.fetchQuoted(op.record);
+          if (decision.reason === 'followed_tag_post' && !replyRefsOf(op.record) && this.scheduleRecheck) {
+            this.scheduleRecheck(`at://${did}/${POST_COLLECTION}/${op.rkey}`);
+          }
         }
 
         if (this.commitObserver) {
@@ -600,7 +821,8 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
   private async sourceSpeaksFor(envelope: AtFirehoseRawEnvelope, did: string | null): Promise<boolean> {
     if (envelope.sourceType !== 'pds' || !did) return true;
     const sourceHost = hostOf(envelope.source);
-    const result = await this.identityResolver.resolveIdentity(did);
+    const result = await (this.identityResolver.resolveDidDocument?.(did)
+      ?? this.identityResolver.resolveIdentity(did));
     if (!result.success || !result.didDocument) {
       await this.publishFailure(envelope, 'did_resolution_failed', result.reason ? { reason: result.reason } : {});
       return false;
@@ -642,22 +864,20 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
     await this.eventPublisher.publish(INGRESS_TOPIC, ingressEvent as any);
   }
 
-  private async handleSync(envelope: AtFirehoseRawEnvelope, did: string | null, stats?: AtIngressFrameStats): Promise<void> {
+  private async handleSync(
+    envelope: AtFirehoseRawEnvelope,
+    did: string | null,
+    body: any,
+    stats?: AtIngressFrameStats,
+    replay?: AtResyncReplay,
+  ): Promise<FrameOutcome> {
     if (!did) {
       await this.publishFailure(envelope, 'decode_failed', { reason: 'missing DID in sync event' });
-      return;
+      return 'failed';
     }
 
     // Sync events trigger a full repo rebuild; they are NOT forwarded to ingress.v1
-    const result = await this.rebuildLimited(did, {
-      source: envelope.source,
-    }, stats);
-
-    if (!result.success) {
-      await this.publishFailure(envelope, 'sync_rebuild_failed', { reason: result.reason });
-      return;
-    }
-    await this.publishRecovered(envelope, did, result, { relevant: true, scope: 'author', reason: 'followed_or_local_external' });
+    return this.resyncFor(envelope, did, body?.rev, FOLLOWED_REPO, 'the source announced a new repo state', stats, replay);
   }
 
   // -------------------------------------------------------------------------
@@ -681,6 +901,31 @@ export class DefaultAtIngressVerifier implements AtIngressVerifier {
 
     await this.auditPublisher.publishVerifyFailed(failureEvent);
   }
+}
+
+const TOO_MANY_WAITING = 'too many frames of this repo are waiting for its re-sync';
+
+/** The envelope of records that came from a repo's PDS, not from a frame. */
+function rebuildEnvelope(did: string, source: string): AtFirehoseRawEnvelope {
+  return { seq: 0, source, did, eventType: '#commit' } as unknown as AtFirehoseRawEnvelope;
+}
+
+/**
+ * The ops of a parked commit to publish. The re-sync already published the
+ * latest version of what changed up to the new head, so for a commit up to
+ * that head an op on such a record is a repeat or out of date. Where the
+ * re-sync saw every change, a record it did not find is gone again: its
+ * create must not bring it back. What the re-sync can't see are deletions.
+ */
+function stillCurrent<T extends { action: string; collection: string; rkey: string }>(
+  ops: T[],
+  rev: unknown,
+  replay: AtResyncReplay,
+): T[] {
+  if (typeof rev !== 'string' || replay.coveredRev === null || rev > replay.coveredRev) return ops;
+  const allSeen = replay.completeSince !== null && rev > replay.completeSince;
+  return ops.filter((op) =>
+    !replay.published.has(`${op.collection}/${op.rkey}`) && (op.action === 'delete' || !allSeen));
 }
 
 const ACCOUNT_STATUS_PATTERN = /^[a-z][a-zA-Z0-9]{0,63}$/;

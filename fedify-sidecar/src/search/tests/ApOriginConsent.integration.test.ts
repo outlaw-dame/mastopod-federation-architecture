@@ -6,6 +6,7 @@ const enabled=process.env['PAPEL_AP_ORIGIN_PROOF']==='confirmed';
 const restarting=process.env['PAPEL_CONSENT_PG_RESTART']==='confirmed';
 const actorUri='https://origin.example/users/alice';
 const marker='https://origin.example/notes/papel-restart';
+const beforeCreateMarker='https://origin.example/notes/papel-before-create-restart';
 const observation=(objectUri:string,decision:'allow'|'deny',digest:string):ApOriginEvidence=>({actorUri,objectUri,decision,digest:digest.repeat(64)});
 const pool=(role:string)=>new pg.Pool({connectionString:process.env['PAPEL_CONSENT_'+role.toUpperCase()+'_TEST_URL'],max:2,connectionTimeoutMillis:3000,statement_timeout:5000});
 describe.skipIf(!enabled)('durable AP origin consent observation',()=>{
@@ -34,11 +35,18 @@ describe.skipIf(!enabled)('durable AP origin consent observation',()=>{
     await expect(p.query('SELECT * FROM papel_search_consent.ap_origin')).rejects.toMatchObject({code:'42501'});
   });
   it.skipIf(restarting)('retains a withdrawal across restart',async()=>{
+    const initialDenial=await first.observe(observation(beforeCreateMarker,'deny','c'),null);
+    expect(initialDenial).toMatchObject({decision:'deny',generation:'1',digest:'c'.repeat(64)});
+    expect(await second.observe(observation(beforeCreateMarker,'allow','d'),null)).toEqual(initialDenial);
+    expect(await second.observe(observation(beforeCreateMarker,'allow','d'),'1')).toEqual(initialDenial);
+    expect(matchesApOriginConsent(await read.read(observation(beforeCreateMarker,'allow','d')),observation(beforeCreateMarker,'allow','d'))).toBe(false);
     await first.observe(observation(marker,'allow','a'),null);
     expect(await first.observe(observation(marker,'deny','b'),'1')).toMatchObject({decision:'deny',generation:'2'});
   });
   it.skipIf(!restarting)('refuses an old allow after restart',async()=>{
     expect(await read.read(observation(marker,'allow','a'))).toMatchObject({decision:'deny',generation:'2'});
     expect(await second.observe(observation(marker,'allow','a'),null)).toMatchObject({decision:'deny',generation:'2'});
+    expect(await read.read(observation(beforeCreateMarker,'allow','d'))).toMatchObject({decision:'deny',generation:'1',digest:'c'.repeat(64)});
+    expect(await second.observe(observation(beforeCreateMarker,'allow','d'),'1')).toMatchObject({decision:'deny',generation:'1'});
   });
 });

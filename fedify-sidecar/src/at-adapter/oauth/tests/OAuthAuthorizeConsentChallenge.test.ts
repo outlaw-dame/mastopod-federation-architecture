@@ -65,6 +65,7 @@ class StubAuthorizationServer implements OAuthAuthorizationServer {
       issuer: 'https://as.example',
       authorization_endpoint: 'https://as.example/oauth/authorize',
       token_endpoint: 'https://as.example/oauth/token',
+      revocation_endpoint: 'https://as.example/oauth/revoke',
       pushed_authorization_request_endpoint: 'https://as.example/oauth/par',
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
@@ -119,6 +120,8 @@ class StubAuthorizationServer implements OAuthAuthorizationServer {
     throw new Error('not implemented');
   }
 
+  async revokeToken(): Promise<void> {}
+
   async mintDpopNonce(): Promise<string> {
     return 'nonce-1';
   }
@@ -140,6 +143,14 @@ class StubSessionService implements AtSessionService {
         did: 'did:plc:testalice',
         handle: 'alice.test',
         scope: 'full',
+      };
+    }
+    if (jwt === 'app-password-token') {
+      return {
+        canonicalAccountId: 'https://pods.test/users/alice',
+        did: 'did:plc:testalice',
+        handle: 'alice.test',
+        scope: 'app_password_restricted',
       };
     }
     return null;
@@ -287,5 +298,36 @@ describe('OAuth authorize consent challenge flow', () => {
     expect(postResponse.statusCode).toBe(302);
     expect(postResponse.headers.location).toContain('code=auth-code-1');
     expect(postResponse.headers.location).toContain('state=state-1');
+  });
+
+  it('refuses to approve with an app-password session', async () => {
+    const app = await buildApp();
+
+    const getResponse = await app.inject({
+      method: 'GET',
+      url: '/oauth/authorize?request_uri=urn:ietf:params:oauth:request_uri:req-1',
+      headers: { 'user-agent': 'app-password-agent/1.0' },
+    });
+
+    expect(getResponse.statusCode).toBe(200);
+    const getBody = getResponse.json() as { consent_challenge: string };
+
+    const postResponse = await app.inject({
+      method: 'POST',
+      url: '/oauth/authorize',
+      headers: {
+        'user-agent': 'app-password-agent/1.0',
+        authorization: 'Bearer app-password-token',
+      },
+      payload: {
+        request_uri: 'urn:ietf:params:oauth:request_uri:req-1',
+        consent_challenge: getBody.consent_challenge,
+        decision: 'approve',
+      },
+    });
+
+    expect(postResponse.statusCode).toBe(403);
+    expect(postResponse.json()).toMatchObject({ error: 'access_denied' });
+    expect(postResponse.headers.location).toBeUndefined();
   });
 });

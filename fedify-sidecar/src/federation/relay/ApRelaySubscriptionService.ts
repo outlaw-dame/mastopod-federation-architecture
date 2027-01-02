@@ -46,6 +46,18 @@ export interface ApRelaySubscriptionConfig {
   /** Validated relay actor URLs to follow. */
   relayActorUrls: string[];
   /**
+   * More relays to follow, asked again on every pass: the fedi.buzz tag relays
+   * for the hashtags people follow. A relay that drops out of this list is
+   * unfollowed like one removed from the configuration.
+   */
+  dynamicRelayActorUrls?: () => Promise<string[]>;
+  /**
+   * Accounts (not relays) to follow, asked again on every pass, for their own new posts: Loops creators. They are followed
+   * like anyone follows an account, once: never again after a Reject, a few times at most without an answer. Our posts are
+   * never sent to them. One that drops out of the list is unfollowed.
+   */
+  followedAccounts?: () => Promise<{ uri: string; inbox: string }[]>;
+  /**
    * The local ActivityPub actor URI used as the Follow sender.
    * Must be an actor whose private key is held by ActivityPods so the
    * outbound worker can sign the delivery.
@@ -77,6 +89,13 @@ export interface ApRelaySubscriptionConfig {
    * All others are followed the Mastodon way (Follow{object: as:Public}).
    */
   litePubRelayActorUrls?: string[];
+  /**
+   * Relays that Akkoma and Pleroma servers run for their own posts (serverRelayActorUrls), followed as well, the LitePub
+   * way. Our posts are never sent to them. One that says no isn't asked again, nor is one that never answers.
+   */
+  serverRelayActorUrls?: string[];
+  /** Whether our block lists block or limit this server. Its relay is then not followed, or unfollowed. */
+  isServerBlocked?: (relayActorUrl: string) => boolean;
   /** User-Agent for outbound HTTP requests to fetch relay actor documents. */
   userAgent?: string;
   /** Timeout (ms) for fetching a relay actor document. Default: 10 000. */
@@ -112,6 +131,12 @@ interface RelayState {
    * The Undo must repeat it, even after the relay's `litepub:` prefix is removed from the list.
    */
   dialect?: RelayDialect;
+  /** An account from followedAccounts, not a relay. */
+  account?: boolean;
+  /** A server's own relay (serverRelayActorUrls). */
+  server?: boolean;
+  /** Follows sent to an account, or a server's own relay, that hasn't answered. */
+  unanswered?: number;
 }
 
 type RelayDialect = "litepub" | "mastodon";
@@ -144,6 +169,8 @@ const DEFAULT_MAX_FETCH_ATTEMPTS = 5;
 const DEFAULT_ACTOR_FETCH_TIMEOUT_MS = 10_000;
 /** Accepted relays are re-followed weekly rather than daily. */
 const DEFAULT_ACCEPTED_REFOLLOW_MS = 7 * 24 * 60 * 60 * 1_000;
+/** An account, or a server's own relay, that never answers a Follow is asked this many times, a week apart. */
+const MAX_UNANSWERED_FOLLOWS = 3;
 /** How long the accepted-relay target list may be served from memory. */
 const ACCEPTED_TARGETS_CACHE_MS = 30_000;
 
@@ -153,7 +180,7 @@ const ACCEPTED_TARGETS_CACHE_MS = 30_000;
  */
 export const DEFAULT_FEED_RELAY_ACTOR_URLS: readonly string[] = [
   "mastodon.social", "mastodon.online", "flipboard.social", "cosocial.ca",
-  "web.brid.gy", "sigmoid.social", "twit.social", "blacktwitter.io",
+  "web.brid.gy", "twit.social", "blacktwitter.io",
   "social.coop", "mstdn.games", "werd.social", "beige.party", "glammr.us",
   "dmv.community", "mastodon.mit.edu", "c.im", "channel.org",
   "dair-community.social", "macaw.social", "ursal.zone", "geekdom.social",
@@ -164,6 +191,56 @@ export const DEFAULT_FEED_RELAY_ACTOR_URLS: readonly string[] = [
   "social.lol", "mstdn.social", "iosdev.space", "mastodon.gamedev.place",
   "indieweb.social", "masto.art", "catodon.rocks", "ani.work", "masto.ai",
 ].map((host) => `https://relay.fedi.buzz/instance/${host}`);
+
+/** Servers made for short videos (Loops), whose posts Clips is made of. */
+export const DEFAULT_VIDEO_SERVERS = "loops.video";
+
+/**
+ * Loops' own relay: every public video of loops.video as it is posted, for any server that follows its actor. The
+ * fedi.buzz feed has only those that reached a Mastodon server it reads.
+ */
+export const LOOPS_RELAY_ACTOR_URL = "https://relay.loopsplatform.com/actor";
+
+/**
+ * The feeds of the servers named in AP_VIDEO_RELAY_HOSTS (comma separated; "none" for no server): the fedi.buzz one of
+ * each, and Loops' own relay with loops.video.
+ */
+export function videoServerRelays(hosts: string | undefined, base = "https://relay.fedi.buzz"): string[] {
+  const named = hosts?.trim() || DEFAULT_VIDEO_SERVERS;
+  return [...new Set(named.split(",").map((host) => host.trim().toLowerCase()))]
+    .filter((host) => host !== "none" && HOSTNAME.test(host))
+    .flatMap((host) => [`${base.replace(/\/+$/u, "")}/instance/${host}`, ...(host === "loops.video" ? [LOOPS_RELAY_ACTOR_URL] : [])]);
+}
+
+/**
+ * Akkoma and Pleroma servers followed through the relay each one runs itself (https://<host>/relay), which carries every
+ * public post written there. Only servers whose own nodeinfo lists the "relay" feature belong here: Akkoma leaves it off
+ * unless the admin turns it on. Checked Jan 1, 2027: in use, and on none of the block lists this sidecar reads or keeps.
+ */
+export const DEFAULT_SERVER_RELAY_HOSTS: readonly string[] = [
+  "fe.disroot.org", // Disroot's community server
+  "genserver.social", // Erlang and Elixir
+  "infosec.place", // security
+  "bdx.town", // Bordeaux, in French
+  "akkoma.noellabo.jp", // in Japanese
+  "pleroma.debian.social", // Debian (Pleroma)
+];
+
+const HOSTNAME = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/u;
+
+/**
+ * The relays of the servers named in AP_SERVER_RELAY_HOSTS (comma separated; empty for the list above, "none" for no
+ * server). They come on top of AP_RELAY_ACTOR_URLS, except one named there too; that set to "none" means none of these.
+ */
+export function serverRelayActorUrls(hosts: string | undefined, relayList?: string): string[] {
+  if (isRelayListOff(relayList)) return [];
+  const named = hosts?.trim() ? hosts.split(",") : DEFAULT_SERVER_RELAY_HOSTS;
+  const listed = new Set(parseRelayActorUrls(relayList));
+  return [...new Set(named.map((host) => host.trim().toLowerCase()))]
+    .filter((host) => host !== "none" && HOSTNAME.test(host))
+    .map((host) => `https://${host}/relay`)
+    .filter((url) => !listed.has(url));
+}
 
 /**
  * Open relays that pass our public posts on to their subscribers.
@@ -188,6 +265,8 @@ const REDIS_KEY_PREFIX = "ap:relay:state:";
 /** Set of every relay actor URL we have sent a Follow to. */
 const KNOWN_RELAYS_KEY = "ap:relay:known";
 const REDIS_STATE_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
+/** What an account answered is kept longer, also once it is no longer on the list. */
+const ACCOUNT_STATE_TTL_SECONDS = 60 * 60 * 24 * 365;
 
 /** Base delay for backoff: 5 min → 10 → 20 → 40 → 80 → max 4 h */
 const BACKOFF_BASE_MS = 5 * 60 * 1_000;
@@ -242,9 +321,9 @@ function isPrivateIpv4(address: string): boolean {
 /**
  * Relays that only send. buzzrelay (relay.fedi.buzz) describes itself as "a follow-only ActivityPub
  * relay that connects to Mastodon's Streaming API": it streams the instances and hashtags it is
- * asked for and does not pass on posts its subscribers send it.
+ * asked for and does not pass on posts its subscribers send it. Loops' relay carries loops.video's videos only.
  */
-const FOLLOW_ONLY_RELAY_HOSTS: ReadonlySet<string> = new Set(["relay.fedi.buzz"]);
+const FOLLOW_ONLY_RELAY_HOSTS: ReadonlySet<string> = new Set(["relay.fedi.buzz", new URL(LOOPS_RELAY_ACTOR_URL).hostname]);
 
 export function isFollowOnlyRelay(relayActorUrl: string): boolean {
   try {
@@ -279,9 +358,7 @@ export function validateRelayActorUrl(raw: string): URL | null {
  * validated set of relay actor URLs.
  */
 export function parseRelayActorUrls(raw: string | undefined): string[] {
-  if (!raw || raw.trim().length === 0) return [];
-  const lowered = raw.trim().toLowerCase();
-  if (lowered === "none" || lowered === "off" || lowered === "false") return [];
+  if (!raw || raw.trim().length === 0 || isRelayListOff(raw)) return [];
   const seen = new Set<string>();
   const result: string[] = [];
   for (const segment of raw.split(",")) {
@@ -293,6 +370,10 @@ export function parseRelayActorUrls(raw: string | undefined): string[] {
     result.push(href);
   }
   return result;
+}
+
+function isRelayListOff(raw: string | undefined): boolean {
+  return ["none", "off", "false"].includes(raw?.trim().toLowerCase() ?? "");
 }
 
 const LITEPUB_PREFIX = "litepub:";
@@ -338,7 +419,15 @@ export function resolveRelayActorUrls(raw: string | undefined): string[] {
 // ---------------------------------------------------------------------------
 
 export class ApRelaySubscriptionService {
-  private readonly relayActorUrls: string[];
+  private readonly staticRelayActorUrls: string[];
+  private readonly dynamicRelayActorUrls: (() => Promise<string[]>) | null;
+  private readonly followedAccounts: ApRelaySubscriptionConfig["followedAccounts"] | null;
+  /** The inbox of each account from the last good read of followedAccounts; null before the first. */
+  private accounts: Map<string, string> | null = null;
+  /** The configured relays plus the dynamic ones and the accounts from the last pass. */
+  private relayActorUrls: string[];
+  private passTimer: ReturnType<typeof setTimeout> | null = null;
+  private passRunning: Promise<void> | null = null;
   private readonly localActorUri: string;
   private readonly domain: string;
   private readonly resubscribeIntervalMs: number;
@@ -354,6 +443,8 @@ export class ApRelaySubscriptionService {
   private started = false;
   private readonly acceptedRefollowMs: number;
   private readonly litePubRelays: Set<string>;
+  private readonly serverRelays: ReadonlySet<string>;
+  private readonly isServerBlocked: (relayActorUrl: string) => boolean;
   private acceptedTargetsCache: { at: number; targets: AcceptedRelayTarget[] } | null = null;
 
   constructor(
@@ -366,13 +457,18 @@ export class ApRelaySubscriptionService {
     this.queue = queue;
     this.localActorUri = config.localActorUri;
     this.domain = config.domain;
-    this.relayActorUrls = config.relayActorUrls;
+    this.staticRelayActorUrls = config.relayActorUrls;
+    this.dynamicRelayActorUrls = config.dynamicRelayActorUrls ?? null;
+    this.followedAccounts = config.followedAccounts ?? null;
+    this.serverRelays = new Set(config.serverRelayActorUrls ?? []);
+    this.isServerBlocked = config.isServerBlocked ?? (() => false);
+    this.relayActorUrls = [...config.relayActorUrls, ...this.serverRelays];
     this.resubscribeIntervalMs = config.resubscribeIntervalMs ?? DEFAULT_RESUBSCRIBE_INTERVAL_MS;
     this.followStalenessMs = config.followStalenessMs ?? DEFAULT_FOLLOW_STALENESS_MS;
     this.maxFetchAttempts = config.maxFetchAttempts ?? DEFAULT_MAX_FETCH_ATTEMPTS;
     this.userAgent = config.userAgent ?? "Fedify-Sidecar/1.0 (ActivityPods) relay-subscriber";
     this.actorFetchTimeoutMs = config.actorFetchTimeoutMs ?? DEFAULT_ACTOR_FETCH_TIMEOUT_MS;
-    this.litePubRelays = new Set(config.litePubRelayActorUrls ?? []);
+    this.litePubRelays = new Set([...(config.litePubRelayActorUrls ?? []), ...this.serverRelays]);
     this.acceptedRefollowMs = Math.max(
       this.followStalenessMs,
       config.acceptedRefollowMs ?? DEFAULT_ACCEPTED_REFOLLOW_MS,
@@ -423,11 +519,31 @@ export class ApRelaySubscriptionService {
     }
   }
 
+  /**
+   * Runs a subscription pass soon (once, however often it is asked within the
+   * delay), so a newly followed hashtag's relay is followed within a minute
+   * rather than at the next daily pass.
+   */
+  requestPass(delayMs = 30_000): void {
+    if (!this.started || this.passTimer) return;
+    this.passTimer = setTimeout(() => {
+      this.passTimer = null;
+      this.runSubscriptionPass().catch((err) => {
+        this.logger.error("[relay] Requested subscription pass error", { err: String(err) });
+      });
+    }, delayMs);
+    if (this.passTimer.unref) this.passTimer.unref();
+  }
+
   /** Stop the periodic re-subscription timer. */
   shutdown(): void {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.passTimer) {
+      clearTimeout(this.passTimer);
+      this.passTimer = null;
     }
     this.started = false;
   }
@@ -441,7 +557,40 @@ export class ApRelaySubscriptionService {
    * (either first-time or stale) and, if so, send it.
    */
   private async runSubscriptionPass(): Promise<void> {
+    // One pass at a time: a requested pass that lands during the daily one waits for it.
+    while (this.passRunning) await this.passRunning.catch(() => undefined);
+    this.passRunning = this.subscriptionPass();
+    try {
+      await this.passRunning;
+    } finally {
+      this.passRunning = null;
+    }
+  }
+
+  private async subscriptionPass(): Promise<void> {
     const now = Date.now();
+    let relays = this.relayActorUrls.filter((url) => !this.accounts?.has(url) && !this.serverRelays.has(url));
+    if (this.dynamicRelayActorUrls) {
+      try {
+        const dynamic = await this.dynamicRelayActorUrls();
+        relays = [...new Set([...this.staticRelayActorUrls, ...dynamic])];
+      } catch (err) {
+        // Keep the last list: unfollowing every tag relay because Valkey was slow would lose posts.
+        this.logger.warn("[relay] Could not read the tag relays; keeping the last list", { err: String(err) });
+      }
+    }
+    relays = [...new Set([...relays, ...[...this.serverRelays].filter((url) => !this.isServerBlocked(url))])];
+    if (this.followedAccounts) {
+      try {
+        const found = await this.followedAccounts();
+        this.accounts = new Map(found.filter(({ uri }) => !relays.includes(uri)).map(({ uri, inbox }) => [uri, inbox]));
+      } catch (err) {
+        // As for the tag relays: a list that can't be read is not an empty one.
+        this.logger.warn("[relay] Could not read the accounts to follow; keeping the last list", { err: String(err) });
+      }
+    }
+    this.relayActorUrls = [...relays, ...(this.accounts?.keys() ?? [])];
+    this.acceptedTargetsCache = null;
     await this.unsubscribeRemovedRelays();
     for (const relayActorUrl of this.relayActorUrls) {
       try {
@@ -458,6 +607,8 @@ export class ApRelaySubscriptionService {
 
   private async maybeSubscribe(relayActorUrl: string, now: number): Promise<void> {
     const state = await this.loadState(relayActorUrl);
+    const accountInbox = this.accounts?.get(relayActorUrl);
+    if (accountInbox !== undefined) return this.maybeFollowAccount(relayActorUrl, accountInbox, state, now);
 
     // Backoff: relay has errored too many times recently — skip until nextRetryAt.
     if (state.nextRetryAt > now) {
@@ -473,7 +624,14 @@ export class ApRelaySubscriptionService {
     // needs an occasional refresh; one that has not answered is retried on
     // the shorter staleness window.
     const accepted = isAccepted(state);
-    const staleAfter = accepted ? this.acceptedRefollowMs : this.followStalenessMs;
+    const unanswered = state.unanswered ?? 0;
+    const serverRelay = this.serverRelays.has(relayActorUrl);
+    if (serverRelay && !accepted && ((state.rejectedAt ?? 0) > 0 || unanswered >= MAX_UNANSWERED_FOLLOWS)) {
+      // Written again so that its no, or its silence, doesn't expire.
+      await this.saveState(relayActorUrl, state);
+      return;
+    }
+    const staleAfter = accepted || serverRelay ? this.acceptedRefollowMs : this.followStalenessMs;
     if (state.lastFollowAt > 0 && now - state.lastFollowAt < staleAfter) {
       metrics.apRelaySubscriptionAttempts.inc({ relay: relayActorUrl, status: "fresh_skip" });
       this.logger.info("[relay] Relay follow is still fresh, skipping", {
@@ -504,10 +662,33 @@ export class ApRelaySubscriptionService {
       inboxUrl,
       followId,
       dialect: this.litePubRelays.has(relayActorUrl) ? "litepub" : "mastodon",
+      ...(serverRelay ? { server: true, unanswered: accepted ? 0 : unanswered + 1 } : {}),
     });
     this.acceptedTargetsCache = null;
 
     this.logger.info("[relay] Enqueued Follow to relay", { relayActorUrl, inboxUrl });
+  }
+
+  /** Follows an account once. An answer is kept for good, so a creator is not asked, or told of a follower, again. */
+  private async maybeFollowAccount(uri: string, inboxUrl: string, state: RelayState, now: number): Promise<void> {
+    const answered = isAccepted(state) || (state.rejectedAt ?? 0) > 0;
+    const unanswered = state.unanswered ?? 0;
+    if (answered || unanswered >= MAX_UNANSWERED_FOLLOWS) {
+      // Written again so that it doesn't expire and have them asked anew.
+      await this.saveState(uri, { ...state, account: true });
+      return;
+    }
+    if (state.lastFollowAt > 0 && now - state.lastFollowAt < this.acceptedRefollowMs) return;
+    const followId = await this.enqueueFollow(uri, inboxUrl);
+    if (!followId) return;
+    metrics.apRelaySubscriptionAttempts.inc({ relay: uri, status: "follow_enqueued" });
+    await this.saveState(uri, { ...state, account: true, lastFollowAt: now, unanswered: unanswered + 1, inboxUrl, followId, dialect: "litepub" });
+    this.logger.info("[relay] Enqueued Follow to account", { uri });
+  }
+
+  /** Followed with the account itself as the Follow's object, not Public. */
+  private followsActorItself(url: string): boolean {
+    return this.litePubRelays.has(url) || this.accounts?.has(url) === true;
   }
 
   // --------------------------------------------------------------------------
@@ -620,7 +801,7 @@ export class ApRelaySubscriptionService {
     // Mastodon form: object Public and no addressing. A Follow addressed to
     // Public reads to Activity-Relay as a public post to pass on, and it
     // drops it without subscribing us. LitePub form: addressed to the relay.
-    const litePub = this.litePubRelays.has(relayActorUrl);
+    const litePub = this.followsActorItself(relayActorUrl);
     const followActivity = {
       "@context": "https://www.w3.org/ns/activitystreams",
       id: activityId,
@@ -720,6 +901,10 @@ export class ApRelaySubscriptionService {
       // A follow-only relay never passes on what is sent to it: posting there would only cost a
       // signed request per post.
       if (isFollowOnlyRelay(relayActorUrl)) continue;
+      // A server's own relay only sends its own posts.
+      if (this.serverRelays.has(relayActorUrl)) continue;
+      // Nor does a person we follow: our posts are not theirs to receive.
+      if (this.accounts?.has(relayActorUrl)) continue;
       const state = await this.loadState(relayActorUrl);
       if (!isAccepted(state) || !state.inboxUrl) continue;
       let inbox: URL;
@@ -843,7 +1028,12 @@ export class ApRelaySubscriptionService {
       if (configured.has(relayActorUrl)) continue;
       try {
         const state = await this.loadState(relayActorUrl);
-        if (state.inboxUrl && state.followId && (state.lastFollowAt > 0 || isAccepted(state))) {
+        // An account stays while the list of accounts hasn't been read since the start.
+        if (state.account && this.followedAccounts && !this.accounts) continue;
+        // An account, or a server's own relay, that said no has nothing to undo.
+        const askedSparingly = state.account === true || state.server === true;
+        const refused = askedSparingly && (state.rejectedAt ?? 0) > 0 && !isAccepted(state);
+        if (!refused && state.inboxUrl && state.followId && (state.lastFollowAt > 0 || isAccepted(state))) {
           const undone = await this.enqueueUndoFollow(
             relayActorUrl,
             state.inboxUrl,
@@ -852,7 +1042,17 @@ export class ApRelaySubscriptionService {
           );
           if (!undone) continue; // try again on the next pass
         }
-        await this.redis.del(this.redisKey(relayActorUrl));
+        if (askedSparingly && !isAccepted(state)) {
+          // Its no, or how often it was asked, still counts if it comes back on the list.
+          const { lastFollowAt, rejectedAt, unanswered } = state;
+          await this.writeState(relayActorUrl, {
+            ...(state.account ? { account: true } : { server: true }), lastFollowAt, errorCount: 0, lastErrorAt: 0, nextRetryAt: 0,
+            ...(rejectedAt === undefined ? {} : { rejectedAt }),
+            ...(unanswered === undefined ? {} : { unanswered }),
+          });
+        } else {
+          await this.redis.del(this.redisKey(relayActorUrl));
+        }
         await this.redis.srem(KNOWN_RELAYS_KEY, relayActorUrl);
         this.acceptedTargetsCache = null;
         metrics.apRelaySubscriptionAttempts.inc({ relay: relayActorUrl, status: "unsubscribed" });
@@ -919,6 +1119,9 @@ export class ApRelaySubscriptionService {
         ...(typeof parsed.acceptedAt === "number" ? { acceptedAt: parsed.acceptedAt } : {}),
         ...(typeof parsed.rejectedAt === "number" ? { rejectedAt: parsed.rejectedAt } : {}),
         ...(parsed.dialect === "litepub" || parsed.dialect === "mastodon" ? { dialect: parsed.dialect } : {}),
+        ...(parsed.account === true ? { account: true } : {}),
+        ...(parsed.server === true ? { server: true } : {}),
+        ...(typeof parsed.unanswered === "number" ? { unanswered: parsed.unanswered } : {}),
       };
     } catch {
       return blank;
@@ -927,18 +1130,22 @@ export class ApRelaySubscriptionService {
 
   private async saveState(relayActorUrl: string, state: RelayState): Promise<void> {
     try {
-      await this.redis.set(
-        this.redisKey(relayActorUrl),
-        JSON.stringify(state),
-        "EX",
-        REDIS_STATE_TTL_SECONDS,
-      );
+      await this.writeState(relayActorUrl, state);
     } catch (err) {
       this.logger.error("[relay] Failed to persist relay state", {
         relayActorUrl,
         err: String(err),
       });
     }
+  }
+
+  private async writeState(relayActorUrl: string, state: RelayState): Promise<void> {
+    await this.redis.set(
+      this.redisKey(relayActorUrl),
+      JSON.stringify(state),
+      "EX",
+      state.account || state.server ? ACCOUNT_STATE_TTL_SECONDS : REDIS_STATE_TTL_SECONDS,
+    );
   }
 }
 

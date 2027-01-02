@@ -19,8 +19,10 @@ import {
   OAuthParStore,
   OAuthRefreshTokenStore,
 } from './OAuthRedisStores.js';
+import type { SessionRevocationStore } from '../auth/SessionRevocationStore.js';
 import { OAuthAsKeyManager } from './OAuthAsKeyManager.js';
 import { OAuthClientMetadataFetcher } from './OAuthClientMetadataFetcher.js';
+import { LexiconResolutionError, OAuthScopeExpander } from './OAuthScopeExpander.js';
 import { OAuthError, ensureNonEmptyString } from './OAuthErrors.js';
 
 export interface OAuthAuthorizationServerDeps {
@@ -34,10 +36,39 @@ export interface OAuthAuthorizationServerDeps {
   refreshStore: OAuthRefreshTokenStore;
   grantStore: OAuthGrantStore;
   nonceStore: OAuthDpopNonceStore;
+  /** Resolves `include:` permission sets and bare `space:` grants from their lexicons when the account grants them. */
+  scopeExpander?: Pick<OAuthScopeExpander, 'expand'>;
+  /**
+   * The account-wide sign-out cutoff that ActivityPods raises on a password reset or change
+   * (POST /api/internal/atproto/sessions/revoke). OAuth sign-ins made at or before it are refused, as password
+   * sessions are (auth/SessionRevocationStore). Without it OAuth sign-ins would outlive a password reset.
+   */
+  revocationStore?: Pick<SessionRevocationStore, 'cutoffFor'>;
   accessTokenTtlSec?: number;
   refreshTokenTtlSec?: number;
   parTtlSec?: number;
   authCodeTtlSec?: number;
+}
+
+/**
+ * The scopes a client may request are the ones its metadata document declares
+ * (ATProto OAuth client metadata `scope`; the Pod's own PAR service applies the
+ * same rule). A request for any scope the client did not register is refused,
+ * so an app can never be granted more than it published for users to see.
+ * Values are compared as exact, space-separated tokens.
+ */
+export function assertScopeRegistered(requested: string, registered: string | undefined): void {
+  const registeredScopes = new Set((registered ?? '').split(/\s+/g).filter(Boolean));
+  if (!registeredScopes.has('atproto')) {
+    throw new OAuthError('invalid_client', 400, 'client metadata scope must include atproto');
+  }
+  const unregistered = requested
+    .split(/\s+/g)
+    .filter(Boolean)
+    .filter((item) => !registeredScopes.has(item));
+  if (unregistered.length > 0) {
+    throw new OAuthError('invalid_scope', 400, 'requested scope is not registered in the client metadata');
+  }
 }
 
 export class OAuthAuthorizationServer implements OAuthAuthorizationServerContract {
@@ -62,13 +93,14 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
       issuer: this.deps.issuer,
       authorization_endpoint: `${this.deps.authorizationServerOrigin}/oauth/authorize`,
       token_endpoint: `${this.deps.authorizationServerOrigin}/oauth/token`,
+      revocation_endpoint: `${this.deps.authorizationServerOrigin}/oauth/revoke`,
       pushed_authorization_request_endpoint: `${this.deps.authorizationServerOrigin}/oauth/par`,
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: ['none', 'private_key_jwt'],
       dpop_signing_alg_values_supported: ['ES256'],
-      scopes_supported: ['atproto', 'blob:*/*', 'transition:generic'],
+      scopes_supported: ['atproto', 'blob:*/*', 'transition:generic', 'transition:chat.bsky'],
       client_id_metadata_document_supported: true,
     };
   }
@@ -98,6 +130,7 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
     if (!metadata.redirect_uris.includes(redirectUri)) {
       throw new OAuthError('invalid_request', 400, 'redirect_uri is not registered');
     }
+    assertScopeRegistered(scope, metadata.scope);
 
     const requestUri = `urn:ietf:params:oauth:request_uri:${randomUUID()}`;
     const now = Math.floor(Date.now() / 1000);
@@ -147,12 +180,23 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
       throw new OAuthError('invalid_request', 400, 'request_uri is invalid or expired');
     }
 
+    // As Bluesky's authorization server (buildTokenScope): the granted scope holds only concrete permissions.
+    let scope = par.scope;
+    if (this.deps.scopeExpander && OAuthScopeExpander.needsExpansion(scope)) {
+      try {
+        scope = await this.deps.scopeExpander.expand(scope, subjectDid);
+      } catch (error) {
+        if (error instanceof LexiconResolutionError) throw new OAuthError('invalid_scope', 400, error.message);
+        throw error;
+      }
+    }
+
     const now = Math.floor(Date.now() / 1000);
     const grant = await this.deps.grantStore.createOrUpdate({
       subjectDid,
       canonicalAccountId,
       clientId: par.client_id,
-      scope: par.scope,
+      scope,
     });
 
     const code = randomUUID();
@@ -162,7 +206,7 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
       redirectUri: par.redirect_uri,
       subjectDid,
       canonicalAccountId,
-      scope: par.scope,
+      scope,
       codeChallenge: par.code_challenge,
       codeChallengeMethod: par.code_challenge_method,
       grantId: grant.grantId,
@@ -226,7 +270,15 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
     if (codeRecord.dpopJkt && codeRecord.dpopJkt !== dpopJkt) {
       throw new OAuthError('invalid_dpop_proof', 401, 'DPoP key binding mismatch');
     }
+    if (await this.signedOutSince(codeRecord.canonicalAccountId, codeRecord.createdAtEpochSec)) {
+      throw new OAuthError('invalid_grant', 400, 'the account signed out every app after this approval');
+    }
 
+    // The family starts at the approval, not at this exchange, so a password reset that overlaps the exchange
+    // still ends every renewal of it.
+    const issuedAt = Number.isFinite(codeRecord.createdAtEpochSec)
+      ? codeRecord.createdAtEpochSec
+      : Math.floor(Date.now() / 1000);
     return this.issueTokenPair({
       subjectDid: codeRecord.subjectDid,
       canonicalAccountId: codeRecord.canonicalAccountId,
@@ -235,6 +287,7 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
       grantId: codeRecord.grantId,
       dpopJkt,
       familyId: randomUUID(),
+      familyIssuedAtEpochSec: issuedAt,
     });
   }
 
@@ -267,7 +320,18 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
     }
 
     const current = await this.deps.refreshStore.get(refreshTokenId);
-    if (!current || current.revokedAtEpochSec) {
+    if (!current) {
+      throw new OAuthError('invalid_grant', 400, 'refresh_token is revoked or unknown');
+    }
+    if (current.revokedAtEpochSec) {
+      // A renewal token works once. Seeing a used one again means two parties hold it, so the whole sign-in
+      // ends, as on Bluesky's servers (@atproto/oauth-provider, "Refresh token replayed").
+      if (!current.familyRevoked) {
+        await this.deps.refreshStore.revokeFamily(current.familyId, Math.floor(Date.now() / 1000));
+      }
+      throw new OAuthError('invalid_grant', 400, 'refresh_token is revoked or unknown');
+    }
+    if (await this.deps.refreshStore.isFamilyRevoked(current.familyId)) {
       throw new OAuthError('invalid_grant', 400, 'refresh_token is revoked or unknown');
     }
     if (current.clientId !== input.client_id) {
@@ -275,6 +339,11 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
     }
     if (current.dpopJkt && current.dpopJkt !== dpopJkt) {
       throw new OAuthError('invalid_dpop_proof', 401, 'DPoP key binding mismatch');
+    }
+    const familyIssuedAt = current.familyIssuedAtEpochSec ?? current.issuedAtEpochSec;
+    if (await this.signedOutSince(current.canonicalAccountId, familyIssuedAt)) {
+      await this.deps.refreshStore.revokeFamily(current.familyId, Math.floor(Date.now() / 1000));
+      throw new OAuthError('invalid_grant', 400, 'refresh_token is revoked or unknown');
     }
 
     const now = Math.floor(Date.now() / 1000);
@@ -288,8 +357,47 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
       grantId: current.grantId,
       dpopJkt,
       familyId: current.familyId,
+      familyIssuedAtEpochSec: familyIssuedAt,
       replacedTokenId: current.refreshTokenId,
     });
+  }
+
+  /**
+   * RFC 7009 token revocation: the app signs itself out. Either token ends its whole sign-in (the refresh
+   * family), as on Bluesky's servers. A token that is not ours, not valid, already revoked or another app's is
+   * ignored: the answer is the same either way (RFC 7009 section 2.2), so the endpoint tells a caller nothing.
+   */
+  async revokeToken(token: string, clientId: string): Promise<void> {
+    if (typeof token !== 'string' || token.length === 0 || token.length > 8192) return;
+    const key = await importJWK(await this.deps.keyManager.getPublicJwk(), 'ES256');
+    let payload: Partial<OAuthTokenPayload> | null = null;
+    for (const audience of [this.deps.authorizationServerOrigin, this.deps.resourceServerOrigin]) {
+      try {
+        const verified = await jwtVerify(token, key, { issuer: this.deps.issuer, audience, algorithms: ['ES256'] });
+        payload = verified.payload as unknown as Partial<OAuthTokenPayload>;
+        break;
+      } catch {
+        // try the other audience
+      }
+    }
+    if (!payload || payload.client_id !== clientId) return;
+
+    let familyId: string | undefined;
+    if (payload.token_use === 'refresh' && typeof payload.jti === 'string') {
+      const record = await this.deps.refreshStore.get(payload.jti);
+      if (record && record.clientId === clientId && !record.familyRevoked) familyId = record.familyId;
+    } else if (payload.token_use === 'access' && typeof payload.fid === 'string' && payload.fid.length <= 64) {
+      familyId = payload.fid;
+    }
+    if (familyId) await this.deps.refreshStore.revokeFamily(familyId, Math.floor(Date.now() / 1000));
+  }
+
+  /** Whether the account signed every app out at or after this time (an unreadable time counts as before). */
+  private async signedOutSince(canonicalAccountId: string, issuedAtEpochSec: number | undefined): Promise<boolean> {
+    if (!this.deps.revocationStore) return false;
+    const cutoff = await this.deps.revocationStore.cutoffFor(canonicalAccountId);
+    if (cutoff <= 0) return false;
+    return !Number.isFinite(issuedAtEpochSec) || (issuedAtEpochSec as number) <= cutoff;
   }
 
   private async issueTokenPair(input: {
@@ -300,6 +408,7 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
     grantId: string;
     dpopJkt: string;
     familyId: string;
+    familyIssuedAtEpochSec: number;
     replacedTokenId?: string;
   }): Promise<OAuthTokenPair> {
     const accessJti = randomUUID();
@@ -312,6 +421,7 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
       grant_id: input.grantId,
       client_id: input.clientId,
       cnf: { jkt: input.dpopJkt },
+      fid: input.familyId,
     };
 
     const refreshPayload: Omit<OAuthTokenPayload, 'iss' | 'sub' | 'aud' | 'jti'> = {
@@ -342,7 +452,7 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
     );
 
     const now = Math.floor(Date.now() / 1000);
-    await this.deps.refreshStore.put({
+    const stored = await this.deps.refreshStore.put({
       refreshTokenId: refreshJti,
       familyId: input.familyId,
       grantId: input.grantId,
@@ -354,7 +464,12 @@ export class OAuthAuthorizationServer implements OAuthAuthorizationServerContrac
       expiresAtEpochSec: now + this.refreshTokenTtlSec,
       dpopJkt: input.dpopJkt,
       replacedByTokenId: input.replacedTokenId,
+      familyIssuedAtEpochSec: input.familyIssuedAtEpochSec,
     });
+    if (!stored) {
+      // The sign-in was revoked while this renewal ran: hand out nothing.
+      throw new OAuthError('invalid_grant', 400, 'refresh_token is revoked or unknown');
+    }
 
     return {
       access_token,

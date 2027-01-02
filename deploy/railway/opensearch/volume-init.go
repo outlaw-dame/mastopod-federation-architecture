@@ -16,7 +16,8 @@ const (
 	dataPath = "/usr/share/opensearch/data"
 	stagingPath = "/usr/share/opensearch/data/papel-staging-v1"
 	stagingOptIn = "PAPEL_OPENSEARCH_FRESH_STAGING_DATA"
-	upstream = "/usr/share/opensearch/opensearch-docker-entrypoint.sh"
+	// Managed security (a no-op unless enabled) then the upstream entrypoint.
+	upstream = "/usr/local/bin/papel-opensearch-security"
 	uid = 1000
 	gid = 1000
 	prSetNoNewPrivs = 38

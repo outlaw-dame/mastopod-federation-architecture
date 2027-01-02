@@ -11,6 +11,7 @@ import {
   RegistryErrorCode,
   type AtprotoRepoRegistry,
 } from "../../atproto/repo/AtprotoRepoRegistry.js";
+import { HttpAtIdentityResolver } from "../ingress/HttpAtIdentityResolver.js";
 import { ProductionAtCommitVerifier } from "../ingress/ProductionAtCommitVerifier.js";
 
 const DID = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
@@ -129,6 +130,51 @@ describe("ProductionAtCommitVerifier", () => {
     expect(result.requiresSync).toBeFalsy();
     expect(result.ops).toHaveLength(1);
     expect(await repoRegistry.getRepoState(DID)).toBeNull();
+  });
+
+  it("verifies a commit without waiting for the servers behind the author's handle", async () => {
+    const signer = createDidSigner();
+    const { didDocument } = await createIdentityResolver(DID, signer.publicJwk).resolveIdentity(DID);
+    const fetched: string[] = [];
+    const verifier = new ProductionAtCommitVerifier({
+      identityResolver: new HttpAtIdentityResolver({
+        fetchImpl: ((input: RequestInfo | URL) => {
+          fetched.push(String(input));
+          return String(input).startsWith("https://plc.directory/")
+            ? Promise.resolve(new Response(JSON.stringify({ ...didDocument, alsoKnownAs: ["at://dead.example.com"] })))
+            : new Promise<Response>(() => undefined);
+        }) as unknown as typeof fetch,
+        resolveTxtImpl: vi.fn(() => new Promise<string[][]>(() => undefined)),
+      }),
+      repoRegistry: new InMemoryAtprotoRepoRegistry(),
+    });
+
+    const path = `app.bsky.feed.post/${TID.nextStr()}`;
+    const recordBlock = await createDagCborBlock({
+      $type: "app.bsky.feed.post",
+      text: "my handle's name servers are gone",
+      createdAt: "2026-12-22T06:32:00.000Z",
+    });
+    const rootBlock = await createMstRoot([{ key: path, value: recordBlock.cid }]);
+    const rev = TID.nextStr();
+    const commitBlock = await createSignedCommitBlock({
+      signer: signer.privateKey, did: DID, rev, data: rootBlock.cid, prev: null,
+    });
+
+    const result = await verifier.verifyCommit({
+      repo: DID,
+      rev,
+      since: null,
+      commit: commitBlock.cid,
+      prevData: null,
+      tooBig: false,
+      blocks: await encodeCar(commitBlock.cid, [commitBlock, rootBlock, recordBlock]),
+      ops: [{ action: "create", path, cid: recordBlock.cid }],
+    });
+
+    expect(result).toMatchObject({ isValid: true });
+    expect(result.ops).toHaveLength(1);
+    expect(fetched).toEqual([`https://plc.directory/${encodeURIComponent(DID)}`]);
   });
 
   it("rejects commits whose signature does not match the DID signing key", async () => {

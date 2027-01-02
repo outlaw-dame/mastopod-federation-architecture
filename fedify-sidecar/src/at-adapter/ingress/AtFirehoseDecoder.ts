@@ -55,6 +55,9 @@ export interface AtFirehoseDecoder {
    * @throws {FirehoseDecodeError} if the frame cannot be parsed.
    */
   decodeFull(frame: Uint8Array): unknown;
+
+  /** decodeHeader plus the decoded body, in one pass. */
+  decodeHeaderAndBody?(frame: Uint8Array): DecodedFirehoseHeader & { body: unknown };
 }
 
 // ---------------------------------------------------------------------------
@@ -126,6 +129,11 @@ function validateSeq(value: unknown): number {
 
 export class DefaultAtFirehoseDecoder implements AtFirehoseDecoder {
   decodeHeader(frame: Uint8Array): DecodedFirehoseHeader {
+    const { eventType, seq, did } = this.decodeHeaderAndBody(frame);
+    return { eventType, seq, did };
+  }
+
+  decodeHeaderAndBody(frame: Uint8Array): DecodedFirehoseHeader & { body: unknown } {
     if (!frame || frame.length === 0) {
       throw new FirehoseDecodeError('Empty frame received');
     }
@@ -157,7 +165,7 @@ export class DefaultAtFirehoseDecoder implements AtFirehoseDecoder {
       }
       const did = validateDid(bodyMap['did'] ?? bodyMap['repo']);
 
-      return { eventType, seq, did };
+      return { eventType, seq, did, body: bodyMap };
     } catch (err) {
       if (err instanceof FirehoseDecodeError) throw err;
       throw new FirehoseDecodeError('Failed to decode frame header', err);

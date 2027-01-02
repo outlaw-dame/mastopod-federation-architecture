@@ -12,6 +12,10 @@
  * - Shared inbox optimization
  */
 
+import { notePeerDomain } from "../federation-blocks/active.js";
+import { HandlerProgress } from "./handler-progress.js";
+import { MAX_ACCEPTED_RETRY_AFTER_MS, parseRetryAfterMs } from "../utils/http-retry-after.js";
+export { parseRetryAfterMs } from "../utils/http-retry-after.js";
 import { isRedisStreamCapacityError } from "../queue/redis-stream-retention.js";
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
@@ -21,7 +25,14 @@ import {
   OutboundJob,
   backoffMs,
 } from "../queue/sidecar-redis-queue.js";
-import { SigningClient, SignResult, SignErrorResult } from "../signing/signing-client.js";
+import { SigningClient, SignResult, SignErrorResult, signatureRequestHeaders } from "../signing/signing-client.js";
+import {
+  isOutboundRfc9421Enabled,
+  sendWithSignatureFormatFallback,
+  type HttpSignatureFormat,
+  type SignatureFormatAttempt,
+  type SignatureFormatMemory,
+} from "../signing/signature-format-memory.js";
 import { RedPandaProducer } from "../streams/redpanda-producer.js";
 import {
   FederationRuntimeAdapter,
@@ -77,6 +88,14 @@ export interface OutboundWorkerConfig {
    * to extract the actor identifier from an actorUri for FEP-8fcf.
    */
   domain?: string;
+  /**
+   * Sign deliveries RFC 9421 first and knock once more with draft-cavage when
+   * refused (see signing/signature-format-memory.ts). Defaults to
+   * OUTBOUND_RFC9421_SIGNATURES (on unless "false").
+   */
+  outboundRfc9421Signatures?: boolean;
+  /** Per-host signature format memory; defaults to the process-wide one. */
+  signatureFormatMemory?: SignatureFormatMemory;
 }
 
 type NormalizedOutboundWorkerConfig = OutboundWorkerConfig & {
@@ -91,7 +110,6 @@ type NormalizedOutboundWorkerConfig = OutboundWorkerConfig & {
 
 export interface DeliveryResult extends OutboundDeliveryResult {}
 
-const MAX_RETRY_AFTER_MS = 60 * 60 * 1000;
 const MAX_ERROR_TEXT_LENGTH = 512;
 const MAX_RESPONSE_BODY_LOG_LENGTH = 2048;
 export const MAX_RESPONSE_BODY_READ_BYTES = 8 * 1024;
@@ -167,22 +185,46 @@ export async function readBoundedResponseBody(
   return Buffer.concat(chunks, totalBytes).toString("utf8");
 }
 
-export function parseRetryAfterMs(
-  retryAfterHeader: string | undefined,
-  nowMs: number = Date.now(),
-): number | undefined {
-  if (!retryAfterHeader) return undefined;
+/**
+ * Preserve ordinary tier minima (except the preceding-minute jitter at the
+ * two-hour tier cap). A valid origin floor may extend the ordinary cap, up to
+ * twelve hours; bounded additive jitter never shortens it.
+ */
+export function outboundRetryDelayMs(attempt: number, retryAfterMs = 0, random = Math.random): number {
+  const base = backoffMs(attempt);
+  const originFloor = Number.isFinite(retryAfterMs) ? Math.max(0, retryAfterMs) : 0;
+  if (originFloor > MAX_ACCEPTED_RETRY_AFTER_MS) throw Error("Retry-After exceeds automatic policy");
+  const ordinaryCap = backoffMs(7);
+  const nominal = Math.max(base, originFloor);
+  const spread = Math.min(60_000, Math.ceil(nominal * 0.1));
+  const floor = nominal === ordinaryCap && originFloor < ordinaryCap ? Math.max(originFloor, nominal - spread) : nominal;
+  const cap = originFloor >= ordinaryCap ? MAX_ACCEPTED_RETRY_AFTER_MS : ordinaryCap;
+  const ceiling = Math.min(cap, nominal + spread);
+  const sampled = random();
+  const sample = Number.isFinite(sampled) ? Math.min(1, Math.max(0, sampled)) : 0;
+  return floor + Math.floor((ceiling - floor) * sample);
+}
 
-  const asSeconds = Number.parseInt(retryAfterHeader, 10);
-  if (Number.isFinite(asSeconds) && asSeconds >= 0) {
-    return Math.min(asSeconds * 1000, MAX_RETRY_AFTER_MS);
+/** Expiry-only work uses the existing durable delayed store; its original
+ * first-enqueue timestamp is unchanged. The residence guard is strictly
+ * exceeded before promotion can lead to an external POST. If the DLQ is
+ * full, the expired original stays pending and no origin attempt occurs.
+ * Tradeoff: a valid beyond-policy floor may occupy the existing delayed
+ * lane for the remaining bounded residence (<=48h plus accepted clock
+ * skew). Immediate DLQ is unsafe on full-DLQ replay under the existing
+ * contract because there is no owner-fenced terminal marker for Fedify. */
+export function planOutboundRetry(
+  attempt: number, retryAfterMs: number | undefined, nowMs: number, firstQueuedAtMs: number, random = Math.random,
+): { notBeforeMs: number; expiryOnly: boolean; reason?: string } {
+  const expiredAtMs = firstQueuedAtMs + APDM_OUTBOUND_MESSAGE_MAX_RESIDENCE_MS + 1;
+  if (retryAfterMs !== undefined && retryAfterMs > MAX_ACCEPTED_RETRY_AFTER_MS) {
+    return { notBeforeMs: expiredAtMs, expiryOnly: true, reason: "Retry-After exceeds twelve-hour automatic policy" };
   }
-
-  const asDateMs = Date.parse(retryAfterHeader);
-  if (Number.isNaN(asDateMs)) return undefined;
-
-  const delta = Math.max(0, asDateMs - nowMs);
-  return Math.min(delta, MAX_RETRY_AFTER_MS);
+  const retryAtMs = nowMs + outboundRetryDelayMs(attempt, retryAfterMs, random);
+  if (retryAtMs >= expiredAtMs) {
+    return { notBeforeMs: expiredAtMs, expiryOnly: true, reason: "Retry-After or retry tier exceeds remaining queue residence" };
+  }
+  return { notBeforeMs: retryAtMs, expiryOnly: false };
 }
 
 export function isSafeTargetInboxUrl(targetInbox: string): boolean {
@@ -240,6 +282,9 @@ export class OutboundWorker {
   private ownsDeliveryClaimStore: boolean;
   private isRunning = false;
   private activeJobs = 0;
+  private readonly handlerProgress = new HandlerProgress();
+
+  getHandlerProgress() { return this.handlerProgress.snapshot(); }
   private telemetryTimer: NodeJS.Timeout | null = null;
 
   constructor(
@@ -311,11 +356,14 @@ export class OutboundWorker {
     for await (const { messageId, job } of this.queue.consumeOutbound()) {
       if (!this.isRunning) break;
 
-      while (this.activeJobs >= this.config.concurrency) {
+      while (this.isRunning && this.activeJobs >= this.config.concurrency) {
         await this.sleep(100);
       }
+      // The read may already be pending in Valkey. Leave it unacknowledged
+      // for recovery rather than dispatching new work during shutdown.
+      if (!this.isRunning) break;
 
-      this.processJob(messageId, job).catch(err => {
+      this.handlerProgress.observe(() => this.processJob(messageId, job)).catch(err => {
         logger.error("Unhandled error in job processing", { jobId: job.jobId, error: err.message });
       });
     }
@@ -470,6 +518,8 @@ export class OutboundWorker {
         logger.info("Delivery to blocked domain skipped", { jobId: job.jobId, domain: job.targetDomain });
         return;
       }
+      // A server we deliver to has a relationship with us: a new block-list entry for it waits for review.
+      notePeerDomain(job.targetDomain);
 
       if (!await this.queue.checkDomainRateLimit(job.targetDomain)) {
         await this.deliveryClaimStore.release(job.jobId, claimToken);
@@ -612,23 +662,25 @@ export class OutboundWorker {
               lastError: result.error,
             });
           } else {
-            const delay = result.retryAfterMs != null
-              ? Math.max(backoffMs(nextAttempt), result.retryAfterMs)
-              : backoffMs(nextAttempt);
+            const retryPlan = planOutboundRetry(nextAttempt, result.retryAfterMs, Date.now(),
+              typeof firstQueuedAtMs === "number" ? firstQueuedAtMs : deliveryStartedAt);
             const retryJob: OutboundJob = {
               ...job,
               attempt: nextAttempt,
-              notBeforeMs: Date.now() + delay,
-              lastError: result.error,
+              notBeforeMs: retryPlan.notBeforeMs,
+              lastError: retryPlan.expiryOnly ? retryPlan.reason : result.error,
             };
+            // The existing delayed store retains the replacement before ACK.
+            // Expiry-only entries can only reach the residence/DLQ guard, not
+            // the origin; there is no second retry/terminal queue.
             await this.queue.enqueueOutbound(retryJob);
             await this.queue.ack("outbound", messageId);
-            metrics.deliveryRetries.inc({ domain: job.targetDomain });
-            logger.info("Delivery failed, scheduled retry", {
+            if (!retryPlan.expiryOnly) metrics.deliveryRetries.inc({ domain: job.targetDomain });
+            logger.info(retryPlan.expiryOnly ? "Delivery failed, scheduled expiry-only disposition" : "Delivery failed, scheduled retry", {
               jobId: job.jobId,
               attempt: nextAttempt,
               retryAt: new Date(retryJob.notBeforeMs).toISOString(),
-              error: sanitizeErrorText(result.error),
+              error: sanitizeErrorText(retryJob.lastError),
             });
           }
         }
@@ -661,7 +713,12 @@ export class OutboundWorker {
     }
   }
 
-  /** Deliver an activity to a remote inbox. */
+  /**
+   * Deliver an activity to a remote inbox. Signed RFC 9421 first; a 400, 401
+   * or 403 from a host not known to take RFC 9421 is retried once, within
+   * this one delivery attempt, signed draft-cavage, and the host remembered.
+   * The job's attempt count and retry schedule see one delivery either way.
+   */
   protected async deliver(job: OutboundJob): Promise<DeliveryResult> {
     if (!isSafeTargetInboxUrl(job.targetInbox)) {
       return {
@@ -672,8 +729,22 @@ export class OutboundWorker {
       };
     }
 
+    return sendWithSignatureFormatFallback({
+      url: job.targetInbox,
+      enabled: this.config.outboundRfc9421Signatures ?? isOutboundRfc9421Enabled(),
+      ...(this.config.signatureFormatMemory ? { memory: this.config.signatureFormatMemory } : {}),
+      send: format => this.deliverSigned(job, format),
+    });
+  }
+
+  private async deliverSigned(
+    job: OutboundJob,
+    format: HttpSignatureFormat,
+  ): Promise<SignatureFormatAttempt<DeliveryResult>> {
+    const formatAsk = format === "rfc9421" ? { signatureFormat: "rfc9421" as const } : {};
     if (this.adapter.enabled && this.adapter.deliverOutbound) {
-      return await this.adapter.deliverOutbound({
+      let usedFormat: HttpSignatureFormat = "cavage";
+      const result = await this.adapter.deliverOutbound({
         jobId: job.jobId,
         actorUri: job.actorUri,
         activityId: job.activityId,
@@ -686,7 +757,7 @@ export class OutboundWorker {
         userAgent: this.config.userAgent,
         assertExternalPostAllowed: () => this.assertExternalPostAllowed(job),
         signHttpRequest: async ({ actorUri, method, targetUrl, body }) => {
-          const signResult = await this.signingClient.signOne({ actorUri, method, targetUrl, body });
+          const signResult = await this.signingClient.signOne({ actorUri, method, targetUrl, body, ...formatAsk });
           if (!signResult.ok) {
             const errorResult = signResult as SignErrorResult;
             return {
@@ -699,16 +770,24 @@ export class OutboundWorker {
             };
           }
 
+          usedFormat = signResult.format ?? "cavage";
           return {
             ok: true as const,
             signedHeaders: {
               date: signResult.signedHeaders.date,
               digest: signResult.signedHeaders.digest,
               signature: signResult.signedHeaders.signature,
+              ...(signResult.signedHeaders.signatureInput
+                ? { signatureInput: signResult.signedHeaders.signatureInput }
+                : {}),
+              ...(signResult.signedHeaders.contentDigest
+                ? { contentDigest: signResult.signedHeaders.contentDigest }
+                : {}),
             },
           };
         },
       });
+      return { result, ...(result.statusCode !== undefined ? { status: result.statusCode } : {}), usedFormat };
     }
 
     const targetUrl = new URL(job.targetInbox);
@@ -717,33 +796,34 @@ export class OutboundWorker {
       method: "POST",
       targetUrl: job.targetInbox,
       body: job.activity,
+      ...formatAsk,
     });
 
     if (!signResult.ok) {
       const errorResult = signResult as SignErrorResult;
       return {
-        jobId: job.jobId,
-        success: false,
-        error: `Signing failed: ${errorResult.error.code} - ${errorResult.error.message}`,
-        permanent: SigningClient.isPermanentError(errorResult),
+        result: {
+          jobId: job.jobId,
+          success: false,
+          error: `Signing failed: ${errorResult.error.code} - ${errorResult.error.message}`,
+          permanent: SigningClient.isPermanentError(errorResult),
+        },
+        usedFormat: format,
+        // An RFC 9421 ask the signer found invalid (nothing was sent) is signed draft-cavage instead.
+        ...(format === "rfc9421" && errorResult.error.code === "INVALID_REQUEST" ? { signerRefusedFormat: true } : {}),
       };
     }
 
-    const successResult = signResult as { ok: true; signedHeaders: { date: string; digest?: string; signature: string } };
+    const usedFormat: HttpSignatureFormat = signResult.format ?? "cavage";
 
     try {
       const headers: Record<string, string> = {
         "content-type": "application/activity+json",
         "accept": "application/activity+json, application/ld+json",
         "user-agent": this.config.userAgent,
-        "date": successResult.signedHeaders.date,
-        "signature": successResult.signedHeaders.signature,
+        ...signatureRequestHeaders(signResult.signedHeaders),
         "host": targetUrl.host,
       };
-
-      if (successResult.signedHeaders.digest) {
-        headers["digest"] = successResult.signedHeaders.digest;
-      }
 
       if (
         this.followersSyncService
@@ -775,49 +855,54 @@ export class OutboundWorker {
       }, () => this.assertExternalPostAllowed(job));
 
       const statusCode = response.statusCode;
-      const retryAfterMs = parseRetryAfterMs(
-        typeof response.headers["retry-after"] === "string"
-          ? response.headers["retry-after"]
-          : Array.isArray(response.headers["retry-after"])
-            ? response.headers["retry-after"][0]
-            : undefined,
-      );
+      const retryAfterMs = parseRetryAfterMs(response.headers["retry-after"]);
       const responseBody = sanitizeResponseBodySnippet(
         await readBoundedResponseBody(response.body as DestroyableResponseBody),
       );
 
       if (statusCode >= 200 && statusCode < 300) {
-        return { jobId: job.jobId, success: true, statusCode };
+        return { result: { jobId: job.jobId, success: true, statusCode }, status: statusCode, usedFormat };
       }
 
       if (statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429) {
         return {
+          result: {
+            jobId: job.jobId,
+            success: false,
+            statusCode,
+            error: `HTTP ${statusCode}`,
+            responseBody,
+            permanent: true,
+          },
+          status: statusCode,
+          usedFormat,
+        };
+      }
+
+      return {
+        result: {
           jobId: job.jobId,
           success: false,
           statusCode,
           error: `HTTP ${statusCode}`,
           responseBody,
-          permanent: true,
-        };
-      }
-
-      return {
-        jobId: job.jobId,
-        success: false,
-        statusCode,
-        error: `HTTP ${statusCode}`,
-        responseBody,
-        retryAfterMs,
-        permanent: false,
+          retryAfterMs,
+          permanent: false,
+        },
+        status: statusCode,
+        usedFormat,
       };
     } catch (err: any) {
       if (err instanceof OutboundResidenceExpiredError) throw err;
       const unsafeTarget = isUnsafeActivityPubTargetError(err);
       return {
-        jobId: job.jobId,
-        success: false,
-        error: `${unsafeTarget ? "Unsafe target" : "Network error"}: ${sanitizeErrorText(err?.message ?? err)}`,
-        permanent: unsafeTarget,
+        result: {
+          jobId: job.jobId,
+          success: false,
+          error: `${unsafeTarget ? "Unsafe target" : "Network error"}: ${sanitizeErrorText(err?.message ?? err)}`,
+          permanent: unsafeTarget,
+        },
+        usedFormat,
       };
     }
   }
@@ -957,6 +1042,7 @@ export function createOutboundWorker(
     deliveryCompletedTtlMs: parsePositiveIntEnv("OUTBOUND_DELIVERY_COMPLETED_TTL_MS", 86400000),
     fedifyRuntimeIntegrationEnabled: process.env["ENABLE_FEDIFY_RUNTIME_INTEGRATION"] === "true",
     domain: process.env["DOMAIN"],
+    outboundRfc9421Signatures: isOutboundRfc9421Enabled(),
     ...overrides,
   };
 

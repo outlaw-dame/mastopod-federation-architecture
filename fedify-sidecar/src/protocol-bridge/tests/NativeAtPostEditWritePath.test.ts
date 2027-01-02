@@ -13,8 +13,7 @@ describe("native AT post edit bridge write path", () => {
         cid: "bafy-post-1",
         lastRev: "4",
       }),
-      listByDid: vi.fn().mockResolvedValue([
-        {
+      getByRecord: vi.fn().mockResolvedValue({
           canonicalRefId: "canonical-post-1",
           canonicalType: "post",
           did: "did:plc:alice",
@@ -23,8 +22,7 @@ describe("native AT post edit bridge write path", () => {
           atUri: "at://did:plc:alice/app.bsky.feed.post/3kpost",
           createdAt: "2026-04-03T10:00:00.000Z",
           updatedAt: "2026-04-03T10:00:00.000Z",
-        },
-      ]),
+        }),
     };
     const resultStore = {
       publishResult: vi.fn().mockResolvedValue(undefined),
@@ -69,7 +67,7 @@ describe("native AT post edit bridge write path", () => {
       source: "xrpc_client",
     });
 
-    expect(aliasStore.listByDid).toHaveBeenCalledWith("did:plc:alice");
+    expect(aliasStore.getByRecord).toHaveBeenCalledWith("did:plc:alice", "app.bsky.feed.post", "3kpost");
     expect(projectionWorker.onPostUpdated).toHaveBeenCalledWith(
       expect.objectContaining({
         canonicalPost: expect.objectContaining({
@@ -98,7 +96,7 @@ describe("native AT post edit bridge write path", () => {
       onPostDeleted: vi.fn().mockResolvedValue(undefined),
     };
     const aliasStore = {
-      listByDid: vi.fn(),
+      getByRecord: vi.fn(),
     };
     const resultStore = {
       publishResult: vi.fn(),
@@ -136,7 +134,7 @@ describe("native AT post edit bridge write path", () => {
       source: "xrpc_client",
     });
 
-    expect(aliasStore.listByDid).not.toHaveBeenCalled();
+    expect(aliasStore.getByRecord).not.toHaveBeenCalled();
     expect(projectionWorker.onPostDeleted).toHaveBeenCalledWith(
       expect.objectContaining({
         canonicalPostId: "canonical-post-1",
@@ -158,7 +156,7 @@ describe("native AT post edit bridge write path", () => {
     };
     const aliasStore = {
       getByCanonicalRefId: vi.fn().mockResolvedValue(null),
-      listByDid: vi.fn(),
+      getByRecord: vi.fn(),
     };
     const resultStore = {
       publishResult: vi.fn(),
@@ -198,7 +196,7 @@ describe("native AT post edit bridge write path", () => {
       source: "xrpc_client",
     });
 
-    expect(aliasStore.listByDid).not.toHaveBeenCalled();
+    expect(aliasStore.getByRecord).not.toHaveBeenCalled();
     expect(projectionWorker.onPostUpdated).toHaveBeenCalledWith(
       expect.objectContaining({
         canonicalPost: expect.objectContaining({

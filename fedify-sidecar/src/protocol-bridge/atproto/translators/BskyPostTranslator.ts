@@ -3,7 +3,7 @@ import { sha256HexFromRawBlobCid } from "../../../at-adapter/blob/BlobCid.js";
 import { z } from "zod";
 import type { CanonicalIntent, CanonicalPostCreateIntent, CanonicalPostEditIntent } from "../../canonical/CanonicalIntent.js";
 import type { CanonicalProvenance } from "../../canonical/CanonicalEnvelope.js";
-import { createParagraphBlocks } from "../../canonical/CanonicalContent.js";
+import { createParagraphBlocks, type CanonicalCaptions } from "../../canonical/CanonicalContent.js";
 import { buildCanonicalIntentId } from "../../idempotency/CanonicalIntentIdBuilder.js";
 import type { TranslationContext } from "../../ports/ProtocolBridgePorts.js";
 import type { ProtocolTranslator } from "../../registry/TranslatorRegistry.js";
@@ -13,6 +13,14 @@ import { looksLikeMarkdown, renderMarkdownToHtml } from "../../../utils/markdown
 import { fetchOpenGraph } from "../../../utils/opengraph.js";
 import { keepCardImage } from "../../runtime/CardImagePins.js";
 import { cleanText, truncateGraphemes } from "../../../utils/textSanitize.js";
+import {
+  ACTIVITYPODS_CONTENT_WARNING_FIELD,
+  buildContentSafety,
+  contentSafetyTranslationEnabled,
+  liftAtContentWarning,
+  selfLabelsFromAtRecord,
+  shiftAtFacetsBack,
+} from "../../canonical/CanonicalContentSafety.js";
 import {
   ACTIVITYPODS_CUSTOM_EMOJIS_FIELD,
   activityPodsEmbeddedCustomEmojiFieldSchema,
@@ -39,6 +47,11 @@ const recordSchema = z.object({
   reply: replySchema.optional(),
   embed: z.unknown().optional(),
   [ACTIVITYPODS_CUSTOM_EMOJIS_FIELD]: activityPodsEmbeddedCustomEmojiFieldSchema.optional(),
+  // Self-labels (com.atproto.label.defs#selfLabels) and our own copy of a content warning.
+  labels: z.unknown().optional(),
+  // Optional and read through boundAtContentWarningField: an oversized or odd value from
+  // another server is cut or ignored there, never a reason to reject the whole post.
+  [ACTIVITYPODS_CONTENT_WARNING_FIELD]: z.unknown().optional(),
 });
 
 const directEnvelopeSchema = z.object({
@@ -107,6 +120,7 @@ export class BskyPostTranslator implements ProtocolTranslator<unknown> {
 async function translateDirectEnvelope(
   envelope: DirectEnvelope,
   ctx: TranslationContext,
+  observedCommitAt?: string | null,
 ): Promise<CanonicalPostCreateIntent | CanonicalPostEditIntent> {
   const now = (ctx.now ?? (() => new Date()))();
   const sourceAccountRef = await ctx.resolveActorRef({ did: envelope.repoDid });
@@ -117,9 +131,22 @@ async function translateDirectEnvelope(
     cid: envelope.cid ?? null,
     canonicalUrl: toBskyUrl(envelope.repoDid, envelope.rkey),
   });
+  // A content warning written in our fixed form ("CW: …" then a blank line) is lifted out of
+  // the text, and the facets moved back with it; self-labels are read from the record.
+  const safetyEnabled = contentSafetyTranslationEnabled();
+  const lifted = safetyEnabled
+    ? liftAtContentWarning(envelope.record.text, envelope.record[ACTIVITYPODS_CONTENT_WARNING_FIELD])
+    : null;
+  const postText = lifted ? lifted.text : envelope.record.text;
+  const contentSafety = safetyEnabled
+    ? buildContentSafety({
+        contentWarning: lifted?.contentWarning ?? null,
+        selfLabels: selfLabelsFromAtRecord(envelope.record),
+      })
+    : undefined;
   const facets = await atFacetsToCanonicalFacets(
-    envelope.record.text,
-    envelope.record.facets ?? [],
+    postText,
+    lifted ? shiftAtFacetsBack(envelope.record.facets ?? [], lifted.removedBytes) : envelope.record.facets ?? [],
     async (did) => ctx.resolveActorRef({ did }),
   );
   const inReplyTo = envelope.record.reply?.parent
@@ -161,7 +188,7 @@ async function translateDirectEnvelope(
   );
 
   // Markdown rendering (no MFM) — only when text contains Markdown syntax.
-  const rawText = envelope.record.text;
+  const rawText = postText;
   const renderedHtml = looksLikeMarkdown(rawText)
     ? renderMarkdownToHtml(rawText)
     : null;
@@ -216,7 +243,7 @@ async function translateDirectEnvelope(
       kind: "note" as const,
       title: null,
       summary: null,
-      plaintext: envelope.record.text,
+      plaintext: postText,
       html: renderedHtml,
       language: envelope.record.langs?.[0] ?? null,
       blocks,
@@ -225,13 +252,17 @@ async function translateDirectEnvelope(
       attachments,
       externalUrl: null,
       linkPreview,
+      ...(contentSafety ? { contentSafety } : {}),
     },
   };
 
   if (envelope.operation === "update") {
+    // A post record keeps its createdAt when it is edited; the edit's own time is when the
+    // commit was seen (the firehose time Bluesky's AppView also uses for editedAt).
     const draft: Omit<CanonicalPostEditIntent, "canonicalIntentId"> = {
       kind: "PostEdit",
       ...baseDraft,
+      editedAt: toIsoTimestamp(observedCommitAt) ?? now.toISOString(),
     };
     return {
       ...draft,
@@ -331,6 +362,7 @@ async function translateIngressEnvelope(
       record: envelope.commit.record,
     },
     ctx,
+    envelope.verifiedAt ?? null,
   );
 }
 
@@ -386,11 +418,28 @@ async function parseEmbedAttachments(
         ...(width != null ? { width } : {}),
         ...(height != null ? { height } : {}),
         ...(gif ? { presentation: "gif" as const } : {}),
+        ...await captionsOf(entry.captions, repoDid, ctx),
       };
     }),
   );
 
   return attachments;
+}
+
+const MAX_CAPTIONS = 20;
+
+/** A video's captions: files of the repo, served like its other media. */
+async function captionsOf(value: unknown, repoDid: string, ctx: TranslationContext): Promise<{ captions?: CanonicalCaptions[] }> {
+  if (!ctx.resolveBlobUrl) return {};
+  const captions: CanonicalCaptions[] = [];
+  for (const entry of toObjectArray(value).slice(0, MAX_CAPTIONS)) {
+    const file = toPlainObject(entry["file"]);
+    const cid = file?.["mimeType"] === "text/vtt" ? extractCid(file) : null;
+    const url = cid ? await ctx.resolveBlobUrl(repoDid, cid) : null;
+    const language = typeof entry["lang"] === "string" && /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/.test(entry["lang"]) ? entry["lang"] : null;
+    if (url && language) captions.push({ language, url });
+  }
+  return captions.length > 0 ? { captions } : {};
 }
 
 function collectMediaEmbeds(embed: unknown): Array<{
@@ -399,6 +448,7 @@ function collectMediaEmbeds(embed: unknown): Array<{
   alt: unknown;
   aspectRatio: Record<string, unknown> | null;
   presentation?: unknown;
+  captions?: unknown;
 }> {
   const obj = toPlainObject(embed);
   if (!obj) {
@@ -406,8 +456,8 @@ function collectMediaEmbeds(embed: unknown): Array<{
   }
 
   const type = typeof obj["$type"] === "string" ? obj["$type"] : "";
-  if (type === "app.bsky.embed.images") {
-    return toObjectArray(obj["images"]).map((entry) => ({
+  if (type === "app.bsky.embed.images" || type === "app.bsky.embed.gallery") {
+    return toObjectArray(type === "app.bsky.embed.gallery" ? obj["items"] : obj["images"]).map((entry) => ({
       blob: toPlainObject(entry["image"]),
       defaultMediaType: "image/*",
       alt: entry["alt"],
@@ -423,6 +473,7 @@ function collectMediaEmbeds(embed: unknown): Array<{
         alt: obj["alt"],
         aspectRatio: toPlainObject(obj["aspectRatio"]),
         presentation: obj["presentation"],
+        captions: obj["captions"],
       },
     ];
   }
@@ -512,4 +563,10 @@ function normalizeAlt(value: unknown): string | null {
     return null;
   }
   return cleaned.length >= 1000 ? `${truncateGraphemes(cleaned, 999)}…` : cleaned;
+}
+
+function toIsoTimestamp(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const millis = Date.parse(value);
+  return Number.isFinite(millis) ? new Date(millis).toISOString() : null;
 }

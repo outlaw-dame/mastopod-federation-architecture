@@ -99,6 +99,48 @@ test('cached remote media redirects to the processed copy; thumbnails too', asyn
   assert.equal(thumb.headers.get('location'), `https://media.example/${SHA}-thumb.webp`);
 });
 
+test('a proxy link or our own media is answered with the URL unchanged, never wrapped again', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const link = await proxyLink(SOURCE);
+  const ownMedia = `https://media.example/${SHA}.webp`;
+  const response = await fetch(`${baseUrl}/internal/remote-media/links`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ items: [{ url: link }, { url: ownMedia, account: 'https://mastodon.example/users/carol' }, { url: SOURCE }] })
+  });
+  const { items } = await response.json() as { items: Array<{ url: string; link: string }> };
+  assert.equal(items.find((item) => item.url === link)?.link, link);
+  assert.equal(items.find((item) => item.url === ownMedia)?.link, ownMedia);
+  assert.match(items.find((item) => item.url === SOURCE)?.link || '', /^https:\/\/media\.example\/media\/proxy\//);
+});
+
+test('a source that is over is forgotten at once, and a pinned one is kept', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const { loadAsset, saveAsset } = await import('../src/storage/assetStore.ts');
+  const remote = await remoteMediaCache();
+  const sha = 'c'.repeat(64);
+  const story = 'https://pixel.example/story-over-test.jpg';
+  await saveAsset({
+    assetId: sha, ownerId: 'remote:pixel.example', ownerIds: ['remote:pixel.example'], sha256: sha,
+    mimeType: 'image/webp', size: 10, canonicalUrl: `https://media.example/${sha}.webp`, visibility: 'public',
+    variants: { original: `https://media.example/${sha}.webp` }, createdAt: new Date().toISOString()
+  });
+  await remote.record(story, sha, 'image/webp');
+  const forget = (urls: unknown[]) => fetch(`${baseUrl}/internal/remote-media/forget`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ urls })
+  }).then((response) => response.json());
+  await remote.pin(story, 'https://pixel.example/posts/that-has-it');
+  assert.deepEqual(await forget([story]), { forgotten: 0 });
+  assert.ok(await remote.lookup(story));
+  await remote.unpinHolder('https://pixel.example/posts/that-has-it');
+  assert.deepEqual(await forget([story, 'not an address', 'file:///etc/passwd', 7]), { forgotten: 1 });
+  assert.equal(await remote.lookup(story), null);
+  assert.equal(await loadAsset(sha), null);
+});
+
 test('a takedown wins over the cache, and links need the internal token', async (t) => {
   if (!redisUp) return t.skip('no local Redis');
   const path = new URL(await proxyLink(SOURCE)).pathname;
@@ -342,6 +384,85 @@ test('pinning a link-card image gives a proxy link, starts the fetch now and is 
   assert.equal((await post('/internal/remote-media/pin', { url: fresh, holder }, 'wrong')).status, 401);
 });
 
+/** A cached asset of its own: earlier tests take SOURCE's copy down, which removes the shared one. */
+async function savedAsset(fill: string): Promise<string> {
+  const { saveAsset } = await import('../src/storage/assetStore.ts');
+  const sha = fill.repeat(64);
+  await saveAsset({
+    assetId: sha, ownerId: 'remote:social.example', ownerIds: ['remote:social.example'], sha256: sha,
+    mimeType: 'image/webp', size: 10, canonicalUrl: `https://media.example/${sha}.webp`, visibility: 'public',
+    variants: { original: `https://media.example/${sha}.webp`, thumbnail: `https://media.example/${sha}-thumb.webp` },
+    createdAt: new Date().toISOString()
+  });
+  return sha;
+}
+
+test('refreshing a profile picture fetches it now, again when the copy is old, and skips a fresh copy', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const post = (body: unknown, token = TOKEN) =>
+    fetch(`${baseUrl}/internal/remote-media/refresh`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  const ASSET = await savedAsset('d');
+  const avatar = `https://social.example/avatars/${Date.now()}.png`;
+  const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const remote = await remoteMediaCache();
+  const recent = `https://social.example/avatars/recent-${Date.now()}.png`;
+  await remote.record(recent, ASSET, 'image/webp');
+  const answer = (await (await post({ items: [
+    { url: avatar, account: 'https://social.example/users/bob' },
+    { url: recent },
+    { url: 'file:///etc/passwd' }
+  ] })).json()) as { items: Array<{ url: string; status: string }> };
+  assert.deepEqual(answer.items.map((item) => item.status), ['fetching', 'fresh', 'invalid']);
+
+  // Copy older than the refresh window: fetched again while the old copy stays served.
+  const old = `https://social.example/headers/${Date.now()}.png`;
+  await remote.record(old, ASSET, 'image/webp');
+  const entry = (await remote.lookup(old))!;
+  const { redis } = await import('../src/queue/redisClient.ts');
+  const { remoteSourceId } = await import('../src/remote/remoteMediaCache.ts');
+  await redis.set(`media:remote:src:${remoteSourceId(old)}`, JSON.stringify({ ...entry, cachedAt: new Date(Date.now() - 3_600_000).toISOString() }));
+  const again = (await (await post({ items: [{ url: old }] })).json()) as { items: Array<{ status: string }> };
+  assert.equal(again.items[0].status, 'fetching');
+  assert.equal((await remote.lookup(old))?.sha256, ASSET, 'the old copy is still the one served');
+
+  // A pinned copy (a post's card image) stays as it was, however old.
+  const pinnedOld = `https://social.example/cards/${Date.now()}.png`;
+  await remote.record(pinnedOld, ASSET, 'image/webp');
+  await remote.pin(pinnedOld, `https://pod.example/alice/data/notes/pin-${Date.now()}`);
+  const pinnedEntry = (await remote.lookup(pinnedOld))!;
+  await redis.set(`media:remote:src:${remoteSourceId(pinnedOld)}`, JSON.stringify({ ...pinnedEntry, cachedAt: new Date(Date.now() - 3_600_000).toISOString() }));
+  const kept = (await (await post({ items: [{ url: pinnedOld }] })).json()) as { items: Array<{ status: string }> };
+  assert.equal(kept.items[0].status, 'fresh');
+  assert.equal(await remote.claimFetch(pinnedOld), true, 'no fetch was started');
+
+  assert.equal((await post({ items: [{ url: avatar }] }, 'wrong')).status, 401);
+});
+
+test('a view of a week-old copy serves it and re-checks the source once in the background', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const { redis } = await import('../src/queue/redisClient.ts');
+  const { remoteSourceId } = await import('../src/remote/remoteMediaCache.ts');
+  const remote = await remoteMediaCache();
+  const ASSET = await savedAsset('e');
+  const avatar = `https://social.example/avatars/old-${Date.now()}.png`;
+  await remote.record(avatar, ASSET, 'image/webp');
+  const entry = (await remote.lookup(avatar))!;
+  await redis.set(`media:remote:src:${remoteSourceId(avatar)}`, JSON.stringify({ ...entry, cachedAt: new Date(Date.now() - 8 * 24 * 3_600_000).toISOString() }));
+
+  const path = new URL(await proxyLink(avatar)).pathname;
+  const first = await fetch(`${baseUrl}${path}`, { redirect: 'manual' });
+  assert.equal(first.status, 302, 'the cached copy is served at once');
+  assert.equal(first.headers.get('location'), `https://media.example/${ASSET}.webp`);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(await remote.claimRevalidation(avatar), false, 'the view claimed the re-check');
+  assert.equal(await remote.claimFetch(avatar), false, 'and started the fetch');
+});
+
 test("a pinned card image is linked to the posting account, so suspending it by actor or DID reaches the copy", async (t) => {
   if (!redisUp) return t.skip('no local Redis');
   const post = (route: string, body: unknown) =>
@@ -372,4 +493,29 @@ test("a pinned card image is linked to the posting account, so suspending it by 
     await post('/internal/remote-media/unblock-account', { accounts: [actor, did] });
     await post('/internal/remote-media/unpin', { holder });
   }
+});
+
+test('a video link says how to show it once the file is here, and nothing before', async (t) => {
+  if (!redisUp) return t.skip('no Redis');
+  const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const { saveAsset } = await import('../src/storage/assetStore.ts');
+  const remote = await remoteMediaCache();
+  const sources = { gif: ['c', 'gif'], video: ['d', undefined] } as const;
+  for (const [name, [digit, presentation]] of Object.entries(sources)) {
+    const sha = digit.repeat(64);
+    await saveAsset({
+      assetId: sha, ownerId: 'remote:mastodon.example', ownerIds: ['remote:mastodon.example'], sha256: sha,
+      mimeType: 'video/mp4', size: 10, canonicalUrl: `https://media.example/${sha}.mp4`, visibility: 'public',
+      ...(presentation ? { presentation } : {}), variants: { original: `https://media.example/${sha}.mp4` }, createdAt: new Date().toISOString()
+    });
+    await remote.record(`https://mastodon.example/media/${name}.mp4`, sha, 'video/mp4');
+  }
+  const response = await fetch(`${baseUrl}/internal/remote-media/links`, {
+    method: 'POST', headers: { authorization: `Bearer ${TOKEN}` },
+    body: JSON.stringify({ items: ['gif', 'video', 'never-seen'].map((name) => ({ url: `https://mastodon.example/media/${name}.mp4`, kind: 'video' }))
+      .concat([{ url: 'https://mastodon.example/media/gif.mp4' } as never]) })
+  });
+  const { items } = await response.json() as { items: Array<{ link: string; presentation?: string }> };
+  assert.deepEqual(items.map((item) => item.presentation), ['gif', 'video', undefined, undefined]);
+  assert.ok(items.every((item) => item.link.startsWith('https://media.example/media/proxy/')));
 });

@@ -2,7 +2,8 @@
  * DirectMessageTranslator — unit + cross-protocol integration tests
  *
  * Covers:
- *   - supports() filtering (single vs multi recipient, public addressing)
+ *   - supports() filtering (one or more people vs public, unlisted and
+ *     followers-only addressing)
  *   - translate() happy path → CanonicalDirectMessageIntent
  *   - translate() edge cases: missing object, too-long text, null bytes
  *   - E2E AP DM → ActivityPubToCanonicalTranslator pipeline (does not produce
@@ -79,8 +80,53 @@ describe("DirectMessageTranslator.supports()", () => {
     expect(t.supports(makeDmActivity({ to: PUBLIC }))).toBe(false);
   });
 
-  it("returns false for two recipients (group DM — not yet supported as AP inbound)", () => {
-    expect(t.supports(makeDmActivity({ to: [BOB_URI, CAROL_URI] }))).toBe(false);
+  it("returns true for a group DM to two people", () => {
+    expect(t.supports(makeDmActivity({ to: [BOB_URI, CAROL_URI] }))).toBe(true);
+  });
+
+  it("returns false for an unlisted post (public audience in cc)", () => {
+    expect(t.supports(makeDmActivity({ to: [`${ALICE_URI}/followers`], cc: [PUBLIC] }))).toBe(false);
+    expect(t.supports(makeDmActivity({ to: [BOB_URI], cc: [PUBLIC] }))).toBe(false);
+  });
+
+  it("returns false for a followers-only post", () => {
+    expect(t.supports(makeDmActivity({ to: [`${ALICE_URI}/followers`] }))).toBe(false);
+    expect(t.supports(makeDmActivity({ to: [`${ALICE_URI}/followers`], cc: [BOB_URI] }))).toBe(false);
+    expect(t.supports(makeDmActivity({ to: [BOB_URI], cc: [`${ALICE_URI}/followers`] }))).toBe(false);
+  });
+
+  it("returns false when the followers collection has a non-standard address on the actor", () => {
+    const actor = { id: ALICE_URI, followers: "https://alice.example.com/collections/fans" };
+    expect(t.supports(makeDmActivity({ actor, to: ["https://alice.example.com/collections/fans"] }))).toBe(false);
+  });
+
+  it("returns false for a post to the sender's following collection", () => {
+    expect(t.supports(makeDmActivity({ to: [`${ALICE_URI}/following`] }))).toBe(false);
+  });
+
+  it("returns false for the compact forms of the public audience", () => {
+    expect(t.supports(makeDmActivity({ to: ["as:Public"] }))).toBe(false);
+    expect(t.supports(makeDmActivity({ to: [BOB_URI], cc: ["as:Public"] }))).toBe(false);
+  });
+
+  it("reads the object's addressing when the activity carries none", () => {
+    const pub = makeDmActivity({ to: undefined });
+    (pub.object as Record<string, unknown>)["to"] = [PUBLIC];
+    expect(t.supports(pub)).toBe(false);
+
+    const dm = makeDmActivity({ to: undefined });
+    (dm.object as Record<string, unknown>)["to"] = [BOB_URI];
+    expect(t.supports(dm)).toBe(true);
+  });
+
+  it("returns false when the object is public though the activity looks direct", () => {
+    const activity = makeDmActivity();
+    (activity.object as Record<string, unknown>)["cc"] = [PUBLIC];
+    expect(t.supports(activity)).toBe(false);
+  });
+
+  it("returns false when the only recipient is the sender", () => {
+    expect(t.supports(makeDmActivity({ to: [ALICE_URI] }))).toBe(false);
   });
 
   it("returns false when the 'to' field is absent", () => {
@@ -134,14 +180,14 @@ describe("translateDirectMessageActivity()", () => {
     expect(result!.visibility).toBe("direct");
   });
 
-  it("falls back to a generated messageId when the object has no id", async () => {
+  it("uses the activity id as the messageId when the object has no id", async () => {
     const ctx = makeCtx();
     const activity = makeDmActivity();
     delete (activity.object as Record<string, unknown>)["id"];
 
     const result = await translateDirectMessageActivity(activity, ctx);
     expect(result).not.toBeNull();
-    expect(result!.messageId).toMatch(/^https:\/\/alice\.example\.com\/users\/alice#dm-\d+/);
+    expect(result!.messageId).toBe("https://alice.example.com/activities/1");
   });
 
   it("strips null bytes from the message text", async () => {
@@ -196,10 +242,21 @@ describe("translateDirectMessageActivity()", () => {
     expect(result).toBeNull();
   });
 
-  it("returns null for multi-recipient input", async () => {
+  it("translates a group DM with every recipient, including those in cc", async () => {
     const ctx = makeCtx();
     const result = await translateDirectMessageActivity(
-      makeDmActivity({ to: [BOB_URI, CAROL_URI] }),
+      makeDmActivity({ to: [BOB_URI], cc: [CAROL_URI, BOB_URI] }),
+      ctx,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.recipient.activityPubActorUri).toBe(BOB_URI);
+    expect(result!.additionalRecipients.map((r) => r.activityPubActorUri)).toEqual([CAROL_URI]);
+  });
+
+  it("returns null for a followers-only post", async () => {
+    const ctx = makeCtx();
+    const result = await translateDirectMessageActivity(
+      makeDmActivity({ to: [`${ALICE_URI}/followers`], cc: [BOB_URI] }),
       ctx,
     );
     expect(result).toBeNull();
@@ -253,14 +310,25 @@ describe("ActivityPubToCanonicalTranslator: DirectMessage routing", () => {
     expect(result!.kind).toBe("PostCreate");
   });
 
-  it("does not produce DirectMessage for a multi-recipient Note", async () => {
+  it("routes a group DM to DirectMessage", async () => {
     const ctx = makeCtx();
-    const activity = makeDmActivity({ to: [BOB_URI, CAROL_URI] });
+    const result = await registry.translate(makeDmActivity({ to: [BOB_URI, CAROL_URI] }), ctx);
+    expect(result?.kind).toBe("DirectMessage");
+  });
 
-    const result = await registry.translate(activity, ctx);
-    if (result !== null) {
-      expect(result.kind).not.toBe("DirectMessage");
-    }
+  it("routes followers-only and unlisted Notes to PostCreate, not DirectMessage", async () => {
+    const ctx = makeCtx();
+    const followersOnly = await registry.translate(
+      makeDmActivity({ to: [`${ALICE_URI}/followers`], cc: [BOB_URI] }),
+      ctx,
+    );
+    expect(followersOnly?.kind).toBe("PostCreate");
+
+    const unlisted = await registry.translate(
+      makeDmActivity({ to: [`${ALICE_URI}/followers`], cc: [PUBLIC] }),
+      ctx,
+    );
+    expect(unlisted?.kind).toBe("PostCreate");
   });
 });
 

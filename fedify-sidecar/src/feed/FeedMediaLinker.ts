@@ -26,7 +26,12 @@ export interface HydratedMediaLink {
   width?: number;
   height?: number;
   alt?: string;
+  /** "gif": a short video without sound, to be shown as a GIF. Known once the pipeline has fetched the file. */
+  presentation?: "gif" | "video";
 }
+
+/** How long a video the pipeline hasn't fetched yet waits before it is asked about again. */
+const PRESENTATION_RETRY_MS = 60_000;
 
 export interface FeedMediaLinkerDeps {
   /** Origins whose media is ours: CDN, pods, PDS. */
@@ -50,6 +55,8 @@ export interface FeedMediaLinkerDeps {
 export class FeedMediaLinker {
   private readonly localOrigins: Set<string>;
   private readonly cache = new Map<string, string>();
+  /** How each remote video is shown, or when to ask again. */
+  private readonly presentations = new Map<string, "gif" | "video" | number>();
   private readonly fetchImpl: typeof fetch;
   // Until when the pipeline is treated as unavailable, so a down pipeline
   // doesn't add its timeout to every feed request.
@@ -73,13 +80,16 @@ export class FeedMediaLinker {
   /** For inline article media, missing links must not shift later positions. */
   async linkSlots(posts: Array<{ items: PublicContentMediaItem[]; account?: string }>): Promise<Array<Array<HydratedMediaLink | null>>> {
     const sources = await Promise.all(posts.map((post) => Promise.all(post.items.map((item) => this.source(item)))));
-    const remote = new Map<string, { url: string; account?: string }>();
+    const remote = new Map<string, ProxyEntry>();
     posts.forEach((post, postIndex) => {
-      for (const source of sources[postIndex]!) {
-        if (!source || source.local) continue;
+      sources[postIndex]!.forEach((source, itemIndex) => {
+        if (!source || source.local) return;
         const key = cacheKey(source.url, post.account);
-        if (!this.cache.has(key)) remote.set(key, { url: source.url, ...(post.account ? { account: post.account } : {}) });
-      }
+        const isVideo = (post.items[itemIndex]!.mimeType ?? "").startsWith("video/");
+        if (!this.cache.has(key) || (isVideo && this.presentationDue(source.url))) {
+          remote.set(key, { url: source.url, ...(post.account ? { account: post.account } : {}), ...(isVideo ? { kind: "video" } : {}) });
+        }
+      });
     });
     if (remote.size > 0) await this.fetchProxyLinks([...remote.values()]);
 
@@ -98,9 +108,20 @@ export class FeedMediaLinker {
           width: item.width,
           height: item.height,
           alt: item.alt,
+          presentation: local ? undefined : this.presentationOf(source.url),
         });
       }),
     );
+  }
+
+  private presentationOf(url: string): "gif" | "video" | undefined {
+    const known = this.presentations.get(url);
+    return typeof known === "string" ? known : undefined;
+  }
+
+  private presentationDue(url: string): boolean {
+    const known = this.presentations.get(url);
+    return known === undefined || (typeof known === "number" && known <= (this.deps.now ?? Date.now)());
   }
 
   private async source(item: PublicContentMediaItem): Promise<{ url: string; local: boolean } | null> {
@@ -126,7 +147,7 @@ export class FeedMediaLinker {
     return origin !== null && this.localOrigins.has(origin);
   }
 
-  private async fetchProxyLinks(entries: Array<{ url: string; account?: string }>): Promise<void> {
+  private async fetchProxyLinks(entries: ProxyEntry[]): Promise<void> {
     if (!this.deps.pipelineBaseUrl || !this.deps.pipelineToken) return;
     const now = this.deps.now ?? Date.now;
     if (now() < this.unavailableUntil) return;
@@ -148,12 +169,18 @@ export class FeedMediaLinker {
           this.deps.logger?.warn({ status: response.status }, "remote media links unavailable; remote media left out of the feed");
           return;
         }
-        const body = (await response.json()) as { items?: Array<{ url?: unknown; account?: unknown; link?: unknown }> };
-        const requested = new Set(batch.map(item => cacheKey(item.url, item.account)));
+        const body = (await response.json()) as { items?: Array<{ url?: unknown; account?: unknown; link?: unknown; presentation?: unknown }> };
+        const requested = new Map(batch.map(item => [cacheKey(item.url, item.account), item]));
         for (const item of body.items ?? []) {
           if (typeof item.url !== "string" || typeof item.link !== "string" || !item.link.startsWith("https://") || !originOf(item.link)) continue;
           const key = cacheKey(item.url, typeof item.account === "string" ? item.account : undefined);
-          if (requested.has(key)) this.remember(key, item.link);
+          const asked = requested.get(key);
+          if (!asked) continue;
+          this.keep(this.cache, key, item.link);
+          if (asked.kind === "video") {
+            const shown = item.presentation === "gif" || item.presentation === "video" ? item.presentation : now() + PRESENTATION_RETRY_MS;
+            this.keep(this.presentations, item.url, shown);
+          }
         }
       } catch (error) {
         markUnavailable();
@@ -166,15 +193,17 @@ export class FeedMediaLinker {
     }
   }
 
-  private remember(source: string, link: string): void {
+  private keep<T>(map: Map<string, T>, key: string, value: T): void {
     const max = this.deps.cacheSize ?? 10_000;
-    if (this.cache.size >= max) {
-      const oldest = this.cache.keys().next().value;
-      if (oldest !== undefined) this.cache.delete(oldest);
+    if (map.size >= max && !map.has(key)) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
     }
-    this.cache.set(source, link);
+    map.set(key, value);
   }
 }
+
+type ProxyEntry = { url: string; account?: string; kind?: "video" };
 
 function cacheKey(url: string, account?: string): string {
   return account ? `${url}\n${account}` : url;

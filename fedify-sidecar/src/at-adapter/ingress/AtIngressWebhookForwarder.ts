@@ -17,7 +17,7 @@
  *   - Webhook URLs are validated before registration.
  *   - Legacy X-Bridge-Secret is a raw shared secret, NOT an HMAC signature.
  *     Replacing it requires coordinated downstream signature verification.
- *   - HTTPS is required except explicit loopback-only development.
+ *   - HTTPS is required except on Railway's private network and for loopback-only development.
  *   - Request timeouts prevent slow consumers from blocking the pipeline.
  *
  * Ref: Phase 5.5 spec — downstream integration
@@ -228,7 +228,9 @@ function validateWebhookUrl(url: string): void {
     const loopback = process.env["NODE_ENV"] !== 'production' &&
       parsed.protocol === 'http:' &&
       ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
-    if ((!loopback && parsed.protocol !== 'https:') ||
+    // Railway's private network: the request never leaves the project.
+    const internal = parsed.protocol === 'http:' && parsed.hostname.endsWith('.railway.internal');
+    if ((!loopback && !internal && parsed.protocol !== 'https:') ||
         parsed.username || parsed.password || parsed.hash ||
         parsed.href !== url) {
       throw new Error('Webhook URL must be canonical HTTPS (HTTP allowed for local tests only)');

@@ -34,6 +34,8 @@ export interface Fep3ab2RouteOptions {
   cookieDomain?: string;
   allowedOrigins?: string[];
   maxStreamBufferBytes?: number;
+  /** False when no public events come in, so only private topics can be subscribed to. Default true. */
+  publicTopics?: boolean;
 }
 
 export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2RouteOptions): void {
@@ -57,7 +59,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       return;
     }
 
-    const principal = await resolvePrincipal(request, reply, options.authorityClient);
+    const principal = await resolvePrincipal(request, reply, options.authorityClient, options.publicBaseUrl);
     if (!principal) {
       return;
     }
@@ -73,7 +75,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
         subscriptions_url: buildAbsoluteUrl(request, options.publicBaseUrl, "/streaming/control/subscriptions"),
         stream_url: buildAbsoluteUrl(request, options.publicBaseUrl, "/streaming/stream"),
         expires_at: session.expiresAt,
-        wildcard_support: true,
+        wildcard_support: options.publicTopics !== false,
       };
 
       reply.header("Set-Cookie", serializeCookie({
@@ -101,7 +103,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       return;
     }
 
-    const principal = await resolvePrincipal(request, reply, options.authorityClient);
+    const principal = await resolvePrincipal(request, reply, options.authorityClient, options.publicBaseUrl);
     if (!principal) {
       return;
     }
@@ -138,7 +140,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       return;
     }
 
-    const principal = await resolvePrincipal(request, reply, options.authorityClient);
+    const principal = await resolvePrincipal(request, reply, options.authorityClient, options.publicBaseUrl);
     if (!principal) {
       return;
     }
@@ -159,7 +161,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       return;
     }
 
-    const principal = await resolvePrincipal(request, reply, options.authorityClient);
+    const principal = await resolvePrincipal(request, reply, options.authorityClient, options.publicBaseUrl);
     if (!principal) {
       return;
     }
@@ -178,6 +180,20 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
         message: "topics must contain supported exact topics or bounded wildcard patterns",
       });
       return;
+    }
+
+    // A subscription that could never hear anything is refused, not accepted in silence.
+    if (options.publicTopics === false) {
+      const unavailable = parsed.data.topics.filter((topic) => !isPrivateStaticTopic(topic));
+      if (unavailable.length > 0) {
+        metrics.fepStreamingControlRequestsTotal.inc({ endpoint: "subscriptions_add", outcome: "unavailable" });
+        reply.code(422).send({
+          error: "topic_unavailable",
+          message: "Public feed topics are not streamed by this provider",
+          unavailableTopics: unavailable,
+        });
+        return;
+      }
     }
 
     try {
@@ -210,7 +226,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       return;
     }
 
-    const principal = await resolvePrincipal(request, reply, options.authorityClient);
+    const principal = await resolvePrincipal(request, reply, options.authorityClient, options.publicBaseUrl);
     if (!principal) {
       return;
     }
@@ -265,7 +281,7 @@ export function registerFep3ab2Routes(app: FastifyInstance, options: Fep3ab2Rout
       return;
     }
 
-    const principal = await resolvePrincipal(request, reply, options.authorityClient);
+    const principal = await resolvePrincipal(request, reply, options.authorityClient, options.publicBaseUrl);
     if (!principal) {
       metrics.fepStreamingConnectionsTotal.inc({ outcome: "login_required" });
       return;
@@ -427,8 +443,10 @@ async function resolvePrincipal(
   request: FastifyRequest,
   reply: FastifyReply,
   authorityClient: Fep3ab2ActivityPodsClient,
+  publicBaseUrl: string | undefined,
 ): Promise<string | null> {
   try {
+    const dpop = typeof request.headers["dpop"] === "string" ? request.headers["dpop"] : undefined;
     const resolved = await authorityClient.resolvePrincipal({
       authorization: request.headers.authorization,
       cookie: request.headers.cookie,
@@ -437,6 +455,8 @@ async function resolvePrincipal(
       xForwardedFor: typeof request.headers["x-forwarded-for"] === "string"
         ? request.headers["x-forwarded-for"]
         : undefined,
+      // A proof is only checkable against the address the app signed it for: this sidecar's public address.
+      ...(dpop ? proofTarget(request, publicBaseUrl, dpop) : {}),
     });
     return resolved.principal;
   } catch (error) {
@@ -484,7 +504,8 @@ function registerOptionsRoute(
     }
 
     reply.header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
-    reply.header("Access-Control-Allow-Headers", "Authorization,Content-Type,Last-Event-ID");
+    // DPoP: an app whose token is bound to its key sends a proof with every stream request.
+    reply.header("Access-Control-Allow-Headers", "Authorization,Content-Type,Last-Event-ID,DPoP");
     reply.code(204).send();
   });
 }
@@ -621,6 +642,32 @@ function applyNoStoreHeaders(reply: FastifyReply): void {
 function writeRawSseLine(reply: FastifyReply, data: string): void {
   if (!reply.raw.destroyed && !reply.raw.writableEnded) {
     reply.raw.write(data);
+  }
+}
+
+/**
+ * The DPoP proof, method and address (htu: origin and path, no query) of a stream request, from the configured public
+ * base URL only. Without one the address is unknown, so nothing is forwarded and ActivityPods refuses a bound token.
+ */
+export function proofTarget(
+  request: Pick<FastifyRequest, "method" | "url">,
+  publicBaseUrl: string | undefined,
+  dpop: string,
+): { dpop: string; method: string; url: string } | Record<string, never> {
+  if (!publicBaseUrl) {
+    return {};
+  }
+  try {
+    const base = new URL(publicBaseUrl);
+    // Only the path comes from the request, and it is joined to the configured origin as text, so nothing in it
+    // (a scheme-relative "//host", say) can change the origin.
+    const path = new URL(request.url, "http://request.invalid").pathname;
+    if (base.protocol !== "https:" || !path.startsWith("/")) {
+      return {};
+    }
+    return { dpop, method: request.method.toUpperCase(), url: base.origin + path };
+  } catch {
+    return {};
   }
 }
 

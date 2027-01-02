@@ -96,4 +96,21 @@ describe("canonical notification mention bound", () => {
     expect(batch.resolveOffset).not.toHaveBeenCalled();
     expect(commitOffsets).not.toHaveBeenCalled();
   });
+
+  it("forwards the reply parent, the quoted post and a bounded excerpt", async () => {
+    const { internals, sent } = makeConsumer();
+    const parent = { canonicalObjectId: "p", atUri: "at://did:plc:alice/app.bsky.feed.post/1" };
+    await internals.processBatch(
+      batchOf({
+        ...postCreate([]),
+        sourceProtocol: "atproto",
+        inReplyTo: parent,
+        quoteOf: parent,
+        content: { kind: "note", plaintext: "y".repeat(1500) },
+      }),
+    );
+    expect(sent[0]!.inReplyTo).toEqual(parent);
+    expect(sent[0]!.quoteOf).toEqual(parent);
+    expect(sent[0]!.content).toEqual({ text: "y".repeat(1000) });
+  });
 });

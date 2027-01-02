@@ -18,12 +18,22 @@ import {
   AcceptAllAtIngressRelevancePolicy,
   type AtIngressRelevancePolicy,
 } from "./AtIngressRelevancePolicy.js";
+import type { RelayFeedCounts } from "../../discovery/RelayFeedCounts.js";
+import type { RelayPostCounts } from "../../discovery/RelayPostCounts.js";
+import type { RelayTagCounts } from "../../discovery/RelayTagCounts.js";
+import type { RelayLinkCounts } from "../../discovery/RelayLinkCounts.js";
+import type { RelayTagPosts } from "../../discovery/RelayTagPosts.js";
+import { RelevanceAtFirehosePrefilter } from "./AtFirehosePrefilter.js";
 import { RedisAtCrossSourceCommitDedupe } from "./AtCrossSourceCommitDedupe.js";
 import { AtIngressRuntime, type AtIngressRuntimeConfig, type AtIngressRuntimeLogger } from "./AtIngressRuntime.js";
+import { AtRelaySelector, RedisAtRelayStore } from "./AtRelaySelector.js";
 import { HttpAtIdentityResolver, type HttpAtIdentityResolverOptions } from "./HttpAtIdentityResolver.js";
 import { HttpAtSyncRebuilder, type HttpAtSyncRebuilderOptions } from "./HttpAtSyncRebuilder.js";
 import { AtIngressGapRecovery, type AtGapRecoveryRedis } from "./AtIngressGapRecovery.js";
+import { RedisAtIngressResyncQueue, type AtResyncQueueLimits } from "./AtIngressResyncQueue.js";
+import { AtIngressResyncWorker } from "./AtIngressResyncWorker.js";
 import { AtIngressHttpClient } from "./AtIngressHttpClient.js";
+import type { ConversationRecheck } from "../../federation/conversation-backfill/ConversationRecheck.js";
 import {
   AppViewThreadIndex,
   AtThreadBackfill,
@@ -61,6 +71,37 @@ export interface AtExternalFirehoseBootstrapOptions {
    * "local" policy (see buildAtIngressRelevance); absent means accept all.
    */
   relevancePolicy?: AtIngressRelevancePolicy | null;
+  /** Counts hashtags across everything the relays send, for trending. Works where the prefilter runs. */
+  tagCounts?: Pick<RelayTagCounts, "observe">;
+  /** Counts likes and reposts across everything the relays send, for popular posts. Works where the prefilter runs. */
+  postCounts?: Pick<RelayPostCounts, "observe">;
+  /** Remembers where the newest posts of each hashtag are, so one can be opened. Works where the prefilter runs. */
+  tagPosts?: Pick<RelayTagPosts, "observe">;
+  /** Counts likes of feeds, for trending feeds. Works where the prefilter runs. */
+  feedCounts?: Pick<RelayFeedCounts, "observe">;
+  /** Counts the web pages posts link to and remembers where those posts are. Works where the prefilter runs. */
+  links?: { counts: Pick<RelayLinkCounts, "observe">; posts: Pick<RelayTagPosts, "observe"> };
+  /**
+   * Drop irrelevant frames before the raw topic instead of after it. On unless
+   * false; has no effect when every frame is relevant (AT_INGRESS_RELEVANCE=all).
+   */
+  prefilter?: boolean;
+  /**
+   * Listen to one relay at a time, with the others as backups. On unless
+   * false, which connects to every relay at once.
+   */
+  singleRelay?: boolean;
+  /** How long the relay in use may send nothing before a backup takes over (default 60 s). */
+  relayIdleMs?: number;
+  /**
+   * Repo re-syncs run in the background, so one slow PDS can't hold up other
+   * accounts. On unless enabled is false, which runs new ones in place
+   * again and only finishes what is already queued: frames left parked would
+   * otherwise be replayed over newer state one day.
+   */
+  backgroundResync?: { enabled?: boolean; concurrency?: number; limits?: Partial<AtResyncQueueLimits> };
+  /** A later look at tagged first posts' replies (ConversationRecheck). */
+  conversationRecheck?: ConversationRecheck | null;
   /**
    * Conversation backfill: a verified reply brings in its parent, the
    * thread's first post and the rest of the thread, each read from its
@@ -94,6 +135,8 @@ export type AtExternalFirehoseBootstrapResult =
       syncRebuilder: HttpAtSyncRebuilder;
       verifier: DefaultAtIngressVerifier;
       relevancePolicy: AtIngressRelevancePolicy;
+      /** Reads threads and single posts from their authors' PDSes; null when that is off. */
+      threadBackfill: AtThreadBackfill | null;
     };
 
 export function buildAtExternalFirehoseBootstrap(
@@ -125,6 +168,10 @@ export function buildAtExternalFirehoseBootstrap(
   // Set once the verifier exists; a source reports an outdated cursor only
   // after it is connected, which is after this function returns.
   let gapRecovery: AtIngressGapRecovery | null = null;
+  const relevancePolicy = options.relevancePolicy ?? new AcceptAllAtIngressRelevancePolicy();
+  const prefilter = options.prefilter !== false && relevancePolicy.mode !== "all"
+    ? new RelevanceAtFirehosePrefilter(relevancePolicy, undefined, undefined, options.tagCounts, options.postCounts, options.tagPosts, options.feedCounts, options.links)
+    : undefined;
   const firehoseConsumer = new DefaultAtFirehoseConsumer(
     decoder,
     cursorManager,
@@ -132,9 +179,9 @@ export function buildAtExternalFirehoseBootstrap(
     options.runtimeConfig.rawTopic,
     new RedisAtFirehoseSourceFence(options.redis),
     (source) => gapRecovery?.trigger(source.url),
+    prefilter,
   );
   const classifier = new Phase55AEventClassifier(options.redis);
-  const relevancePolicy = options.relevancePolicy ?? new AcceptAllAtIngressRelevancePolicy();
   const auditPublisher = new DefaultAtIngressAuditPublisher(options.eventPublisher);
   const identityResolver = options.identityResolver ?? new HttpAtIdentityResolver(options.identityResolverOptions);
   const syncRebuilder = new HttpAtSyncRebuilder({
@@ -155,6 +202,14 @@ export function buildAtExternalFirehoseBootstrap(
     relevancePolicy,
     new RedisAtCrossSourceCommitDedupe(options.redis),
   );
+  const resyncQueue = new RedisAtIngressResyncQueue(options.redis, options.backgroundResync?.limits);
+  verifier.setResyncQueue(resyncQueue, { acceptNew: options.backgroundResync?.enabled !== false });
+  const resyncWorker = new AtIngressResyncWorker({
+    queue: resyncQueue,
+    processor: verifier,
+    ...(options.backgroundResync?.concurrency ? { concurrency: options.backgroundResync.concurrency } : {}),
+    ...(options.logger ? { logger: options.logger } : {}),
+  });
   const sweepRedis = options.redis as unknown as Partial<AtGapRecoveryRedis>;
   if (typeof sweepRedis.scan === "function" && typeof sweepRedis.del === "function" && typeof sweepRedis.get === "function") {
     gapRecovery = new AtIngressGapRecovery({
@@ -163,6 +218,7 @@ export function buildAtExternalFirehoseBootstrap(
       ...(options.logger ? { logger: options.logger } : {}),
     });
   }
+  let threadBackfill: AtThreadBackfill | null = null;
   const threadRedis = options.redis as unknown as Partial<AtThreadBackfillRedis>;
   if (
     options.threadBackfill?.enabled !== false &&
@@ -179,20 +235,42 @@ export function buildAtExternalFirehoseBootstrap(
       : settings.appViewUrl === null
         ? undefined
         : new AppViewThreadIndex(indexHttp, settings.appViewUrl ?? "https://public.api.bsky.app");
-    verifier.setThreadBackfill(new AtThreadBackfill({
+    const backfill = new AtThreadBackfill({
       fetchRecord: (did, collection, rkey) => syncRebuilder.fetchProvenRecord(did, collection, rkey),
       ...(index ? { index } : {}),
       claims: new RedisAtThreadBackfillClaims(threadRedis as AtThreadBackfillRedis),
       publish: (post) => verifier.publishThreadPost(post),
       ...(settings.isLocalDid ? { isLocalDid: settings.isLocalDid } : {}),
+      onBusy: (uri) => void options.conversationRecheck?.scheduleSoon("at", uri),
       ...(settings.limits ? { limits: settings.limits } : {}),
       ...(settings.onEvent ? { onEvent: settings.onEvent } : {}),
-    }));
+    });
+    threadBackfill = backfill;
+    verifier.setThreadBackfill(backfill);
+    if (options.conversationRecheck) {
+      const recheck = options.conversationRecheck;
+      recheck.register("at", (uri) => backfill.open(uri));
+      verifier.setConversationRecheck((uri) => void recheck.schedule("at", uri));
+    }
   }
+  const relays = options.runtimeConfig.sources.filter((source) => source.sourceType === "relay");
+  const relaySelector = options.singleRelay !== false && relays.length > 1
+    ? new AtRelaySelector({
+      relays,
+      consumer: firehoseConsumer,
+      store: new RedisAtRelayStore(options.redis),
+      // What followed accounts posted while no relay was connected.
+      onSwitched: (relay) => gapRecovery?.require(relay.url),
+      ...(options.relayIdleMs ? { idleMs: options.relayIdleMs } : {}),
+      ...(options.logger ? { logger: options.logger } : {}),
+    })
+    : undefined;
   const runtime = new AtIngressRuntime({
     config: options.runtimeConfig,
     firehoseConsumer,
     verifier,
+    resyncWorker,
+    ...(relaySelector ? { relaySelector } : {}),
     logger: options.logger,
   });
 
@@ -204,6 +282,7 @@ export function buildAtExternalFirehoseBootstrap(
     syncRebuilder,
     verifier,
     relevancePolicy,
+    threadBackfill,
   };
 }
 

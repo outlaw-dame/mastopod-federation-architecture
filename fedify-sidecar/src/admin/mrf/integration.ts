@@ -1,7 +1,7 @@
 import { Redis } from "ioredis";
 import { ulid } from "ulid";
 import type { Logger } from "pino";
-import { ensureDefaultModuleConfigs, readEffectiveCommunityProfile } from "./bootstrap.js";
+import { countRetiredKeywordRules, ensureDefaultModuleConfigs, readEffectiveCommunityProfile } from "./bootstrap.js";
 import { resolveMrfBootstrapProfile } from "./community-safety-profile.js";
 import { LoggerMRFAuditSink } from "./audit-sinks.js";
 import {
@@ -86,6 +86,11 @@ export async function registerMrfAdminIntegration(options: RegisterOptions): Pro
   );
   options.logger.info({ requestedProfile: options.bootstrapProfile ?? "standard", effectiveCommunityProfile },
     "MRF persisted keyword profile verified");
+  const retiredRules = await withRetry(() => countRetiredKeywordRules(store), { retries: 4, baseMs: 100, maxMs: 2000 });
+  if (retiredRules > 0) {
+    options.logger.warn({ retiredRules },
+      "Keyword rules that match by meaning are retired and no longer match anything; replace them with exact phrases or hashtags");
+  }
 
   if (!registerAdminRoutes) {
     options.logger.info({ storeMode: options.storeMode, profile: options.bootstrapProfile ?? "standard" },

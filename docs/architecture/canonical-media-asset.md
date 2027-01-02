@@ -90,7 +90,7 @@ video service). Neither strips location metadata from the blob itself; Bluesky r
 | | ActivityPods (pod upload, local AP clients) | ATProto clients | Remote networks |
 | --- | --- | --- | --- |
 | Entry | LDP upload of `semapps:File`; pod emits an ingest to the pipeline | No `uploadBlob` route: clients cannot upload | Fediverse: attachments hot-linked; other PDSes: not projected for non-local accounts |
-| Pipeline | fetch via trusted pod resolver, `file-type` sniffing, 50 MB cap, SSRF guard, sharp re-encode to WebP (orientation applied, metadata dropped), 320px thumbnail, blurred preview, ffmpeg renditions, safety signals, assets keyed by SHA-256 of processed bytes | Bypassed | Bypassed: no fetch, no signals, no derivatives |
+| Pipeline | fetch via trusted pod resolver, `file-type` sniffing, 99 MB cap, SSRF guard, sharp re-encode to WebP (orientation applied, metadata dropped), 320px thumbnail, blurred preview, ffmpeg renditions, safety signals, assets keyed by SHA-256 of processed bytes | Bypassed | Bypassed: no fetch, no signals, no derivatives |
 | To the other protocol | Bridge fetched the **original upload** anonymously from the pod (EXIF and GPS kept, not resized) and stored it as a blob; a second copy of the same image | ATProto-origin media linked to `getBlob` (download disposition, no thumbnails or cleaned copy) | n/a |
 | Lifecycle | Pod file stays; public objects stay | Blob refs never removed; no takedown check in `getBlob` | n/a |
 
@@ -210,7 +210,8 @@ ATProto uploadBlob ─────┘   (sniff, cap, strip,     └─> ATProto:
 ### 6.2 What we do
 
 One setting, `REMOTE_MEDIA_RETENTION_DAYS` (45, chosen by the project owner): remote media not viewed for
-that long is dropped, and a view restarts the clock. Every network goes through the same path:
+that long is dropped, and a view restarts the clock. `REMOTE_MEDIA_MAX_BYTES` (50 GiB) bounds the total: over it,
+what was viewed longest ago goes sooner. Every network goes through the same path:
 
 1. A reader gets `/media/proxy/<sig>/<base64url(url)>`; the HMAC stops the proxy being used as an open
    fetcher (`MEDIA_PROXY_SECRET`, links made only through the internal API).
@@ -292,8 +293,8 @@ Each item below has a test that fails without the fix.
 - **ffmpeg.** Every input is limited to local files (`-protocol_whitelist file`), and every
   ffmpeg/ffprobe run has a hard timeout and `SIGKILL` (`runFfmpeg` had none). The bundled ffmpeg 7
   already refuses network segments in a local HLS playlist by default; the flag holds that for every
-  demuxer and build. Videos over `VIDEO_MAX_DURATION_SECONDS` (3600) or `VIDEO_MAX_PIXELS` (4K) are
-  refused before transcoding.
+  demuxer and build. Videos over `VIDEO_MAX_DURATION_SECONDS` (3600) or `VIDEO_MAX_PIXELS` (4K) or
+  `VIDEO_MAX_FRAME_RATE` (120) are refused before they are stored.
 - **Video metadata.** A public video whose metadata could not be removed is refused instead of being
   stored raw; WebM is stripped too.
 - **Private objects.** `/media//private/...`, `%2Fprivate/...` and backslash spellings served private

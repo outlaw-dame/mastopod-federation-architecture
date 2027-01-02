@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import Fastify from "fastify";
+import { activityPubTermFields, ContentTermFilter, resolveContentTermConfig } from "../content-terms/ContentTermFilter.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { RemoteFetchService, type RemoteFetchDeps } from "./RemoteFetchService.js";
 import { registerRemoteFetchRoute } from "./routes.js";
@@ -74,6 +75,24 @@ describe("RemoteFetchService", () => {
     expect(result).toMatchObject({ ok: true, status: 200, contentType: "application/activity+json", body: { type: "Person" } });
     expect(signed).toEqual([{ actor: "https://pod.example/alice", url: `${base}/users/bob` }]);
     expect(requests.at(-1)?.signature).toContain("https://pod.example/alice#main-key");
+  });
+
+  it("refuses a post with words this server keeps out, and leaves one out of a collection page, kept answers too", async () => {
+    let listed = "never";
+    const refusesPost = async (post: Record<string, unknown>) => String(post["content"] ?? "").includes(listed);
+    const post = (n: number, content: string) => ({ id: `${base}/posts/${n}`, type: "Note", attributedTo: `${base}/users/bob`, content });
+    routes.set("/posts/1", json(post(1, "a listed word")));
+    routes.set("/outbox", json({ id: `${base}/outbox`, type: "OrderedCollectionPage", orderedItems: [
+      { type: "Create", id: `${base}/posts/1/activity`, actor: `${base}/users/bob`, content: "", object: post(1, "fine") },
+      post(1, "a listed word"), post(2, "fine"), `${base}/posts/3`,
+    ] }));
+    const { svc } = service({ refusesPost });
+    expect((await svc.fetch({ url: `${base}/posts/1` })).ok).toBe(true);
+    listed = "listed word";
+    expect(await svc.fetch({ url: `${base}/posts/1` })).toEqual({ ok: false, status: 403, reason: "policy" });
+    const page = await svc.fetch({ url: `${base}/outbox` });
+    expect(page.ok && (page.body as { orderedItems: unknown[] }).orderedItems).toHaveLength(3);
+    expect((await service({ refusesPost, screenAuthors: false }).svc.fetch({ url: `${base}/posts/1` })).ok).toBe(true);
   });
 
   it("signs as the instance actor otherwise, and caches only those reads", async () => {
@@ -154,8 +173,8 @@ describe("RemoteFetchService", () => {
       res.statusCode = 500;
       res.end("stack trace");
     });
-    expect(await service().svc.fetch({ url: `${base}/broken` })).toEqual({ ok: false, status: 502, reason: "remote-status" });
-    expect(await service().svc.fetch({ url: `${base}/missing` })).toEqual({ ok: false, status: 404, reason: "remote-status" });
+    expect(await service().svc.fetch({ url: `${base}/broken` })).toEqual({ ok: false, status: 502, reason: "remote-status", remoteStatus: 500 });
+    expect(await service().svc.fetch({ url: `${base}/missing` })).toEqual({ ok: false, status: 404, reason: "remote-status", remoteStatus: 404 });
   });
 
   it("an object claiming another origin is fetched from that origin, and must agree", async () => {
@@ -165,7 +184,9 @@ describe("RemoteFetchService", () => {
 
     // A second server is a different origin (another port).
     let homeBody: unknown = null;
+    let homeStatus = 200;
     const home = createServer((_req, res) => {
+      res.statusCode = homeStatus;
       res.setHeader("content-type", "application/activity+json");
       res.end(JSON.stringify(homeBody));
     });
@@ -183,6 +204,16 @@ describe("RemoteFetchService", () => {
 
       // The home server says it is someone else: refused.
       homeBody = { id: `${homeBase}/users/dave`, type: "Person" };
+      expect(await service().svc.fetch({ url: `${base}/claims-carol` })).toEqual({ ok: false, status: 502, reason: "origin-mismatch" });
+
+      // The home server is only busy: a passing failure the caller may try again, not a mismatch.
+      homeStatus = 503;
+      expect(await service().svc.fetch({ url: `${base}/claims-carol` })).toEqual({ ok: false, status: 502, reason: "remote-status", remoteStatus: 503 });
+      homeStatus = 429;
+      expect(await service().svc.fetch({ url: `${base}/claims-carol` })).toEqual({ ok: false, status: 502, reason: "remote-status", remoteStatus: 429 });
+
+      // The home server refuses us (Forbidden): the claim stays unproven.
+      homeStatus = 403;
       expect(await service().svc.fetch({ url: `${base}/claims-carol` })).toEqual({ ok: false, status: 502, reason: "origin-mismatch" });
     } finally {
       await new Promise<void>((resolve) => home.close(() => resolve()));
@@ -347,6 +378,27 @@ describe("RemoteFetchService hardening", () => {
     );
     const note = await svc.fetch({ url: `${base}/notes/with-replies` });
     expect((note as { body: { replies: { first: { items: unknown[] } } } }).body.replies.first.items).toEqual([`${base}/notes/r2`]);
+  });
+
+  it("reads the words of a post in Turtle as it does in JSON", async () => {
+    const terms = new ContentTermFilter(resolveContentTermConfig({ CONTENT_TERMS_ALWAYS_REJECT: "forbiddenword" }));
+    const { svc } = service({ refusesPost: async (post) => terms.match(activityPubTermFields(post))?.enforced === true });
+    const turtle = (path: string, body: string) => routes.set(path, (_req, res) => {
+      res.setHeader("content-type", "text/turtle");
+      res.end(`@prefix as: <https://www.w3.org/ns/activitystreams#> .\n${body}`);
+    });
+    const read = async (path: string, body: string) => {
+      turtle(path, body);
+      return (await svc.fetch({ url: `${base}${path}`, accept: "text/turtle" })).ok;
+    };
+    expect(await read("/ttl/w1", '<#it> a as:Note ; as:content "forbidden\\u0077ord" .')).toBe(false);
+    expect(await read("/ttl/w2", '<#it> a as:Note ; as:content "hi", "forbiddenword"@en .')).toBe(false);
+    expect(await read("/ttl/w3", '<#it> a as:Note ; as:content "hi" ; as:tag [ a as:Hashtag ; as:name "#ForbiddenWord" ] .')).toBe(false);
+    expect(await read("/ttl/w4", '<#it> a as:Note ; as:content "hi" ; as:attachment [ a as:Image ; as:name "forbiddenword" ] .')).toBe(false);
+    expect(await read("/ttl/w7", '<#it> a as:Note ; as:content "hi" ; as:source [ as:content "forbiddenword" ; as:mediaType "text/plain" ] .')).toBe(false);
+    expect(await read("/ttl/w8", '<#it> a as:Question ; as:content "hi" ; as:oneOf [ a as:Note ; as:name "forbiddenword" ] .')).toBe(false);
+    expect(await read("/ttl/w5", '<#me> a as:Note ; as:content "hi" . <#p> a as:Person ; as:summary "forbiddenword" .')).toBe(true);
+    expect(await read("/ttl/w6", '<#it> a as:Note ; as:content "see" ; as:url <https://example.com/forbiddenword> .')).toBe(true);
   });
 
   it("screens the authors, actors and items named in Turtle and other RDF text", async () => {
@@ -530,6 +582,25 @@ describe("POST /internal/ap/fetch", () => {
     return instance;
   }
 
+  it("says what the remote server answered, and whether it was asked at all", async () => {
+    routes.set("/limited", (_req, res) => {
+      res.statusCode = 429;
+      res.end();
+    });
+    const instance = await app();
+    const read = (path: string) => instance.inject({
+      method: "POST",
+      url: "/internal/ap/fetch",
+      headers: { authorization: "Bearer sidecar-token" },
+      payload: { url: `${base}${path}` },
+    });
+    const limited = await read("/limited");
+    expect(limited.statusCode).toBe(502);
+    expect(limited.json()).toEqual({ error: "remote-status", remoteStatus: 429 });
+    expect((await read("/users/bob")).json()).toMatchObject({ cached: false });
+    expect((await read("/users/bob")).json()).toMatchObject({ cached: true });
+  });
+
   it("needs the sidecar token", async () => {
     const instance = await app();
     const response = await instance.inject({ method: "POST", url: "/internal/ap/fetch", payload: { url: `${base}/users/bob` } });
@@ -568,7 +639,7 @@ describe("POST /internal/ap/fetch", () => {
       payload: { url: `${base}/pod/card.ttl`, accept: "text/turtle", jsonLdContext: "{}" },
     });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ contentType: "text/turtle", text: "<#me> a <http://xmlns.com/foaf/0.1/Person> .", finalUrl: `${base}/pod/card.ttl` });
+    expect(response.json()).toEqual({ contentType: "text/turtle", text: "<#me> a <http://xmlns.com/foaf/0.1/Person> .", finalUrl: `${base}/pod/card.ttl`, cached: false });
     expect(requests.at(-1)?.context).toBe("{}");
     const bad = await instance.inject({
       method: "POST",

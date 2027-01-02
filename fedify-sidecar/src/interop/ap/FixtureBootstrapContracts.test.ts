@@ -84,7 +84,7 @@ describe("real federation fixture bootstrap contracts", () => {
     expect(prepare).toContain("172.31.240.0/24");
     expect(bootstrap).toContain('-e AP_INTEROP_SETUP_PASSWORD="${MISSKEY_SETUP_PASSWORD}"');
     expect(bootstrap).not.toContain("console.log");
-    expect(bootstrap).toContain("TARGET_ACTOR_URI=https://misskey.test/users/%s");
+    expect(bootstrap).toContain("TARGET_ACTOR_URI=https://%s/users/%s\\n' \"${MISSKEY_HOST:-misskey.test}\"");
     expect(compose).toContain("misskey/misskey:2026.7.0@sha256:2fd5c68f");
     expect(compose).toContain("postgres:18-alpine@sha256:d3e1620b");
     expect(compose).toContain("ap_interop_misskey_db:/var/lib/postgresql");
@@ -93,7 +93,7 @@ describe("real federation fixture bootstrap contracts", () => {
     expect(compose).toContain('user: "0:0"');
     expect(compose).toContain("chmod 0600 /target/default.yml");
     expect(compose).toContain("condition: service_completed_successfully");
-    expect(compose).toContain("ap_interop_misskey_config:/misskey/.config:ro");
+    expect(compose).toContain("ap_interop_misskey_config:${MISSKEY_HOME:-/misskey}/.config:ro");
   });
 
   it("uses Friendica's official installer and required background worker", () => {

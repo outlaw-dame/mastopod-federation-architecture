@@ -1,6 +1,10 @@
 /**
  * DurableStreamSubscriptionService
  *
+ * NOT the open Durable Streams protocol, despite the name: nothing here is durable, and a dropped connection can't
+ * resume. Apps hear of new posts over the real protocol, from the Memory API (AmoreTechLllc/memory, streams/ and
+ * api/src/services/newPostsStream.ts). Off unless ENABLE_PUBLIC_FEED_STREAMS=true.
+ *
  * Manages in-process fan-out of stream envelopes to SSE and WebSocket consumers.
  * Responsibilities:
  *  - Auth scope enforcement per stream + transport combination

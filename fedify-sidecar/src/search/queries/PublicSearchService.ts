@@ -1,4 +1,5 @@
 import { HybridQueryBuilder } from './HybridQueryBuilder.js';
+import { languageCode } from '../../discovery/Languages.js';
 import { isOpaqueCursor, openOpaqueCursor, sealOpaqueCursor } from '../../utils/opaqueCursor.js';
 
 export interface PublicSearchInput {
@@ -128,8 +129,10 @@ export class DefaultPublicSearchService implements PublicSearchService {
     if (typeof input.query !== 'string' || !input.query.trim() || input.query.length > 512 ||
         CONTROL.test(input.query) || !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 100 ||
         (input.cursor !== undefined && !isOpaqueCursor(input.cursor, LIMITS.maxTokenChars))) throw invalid();
-    const query = input.query.trim(), limit = input.limit;
-    const langs = strings(input.langs), tags = strings(input.tags);
+    const query = input.query.normalize('NFKC').trim(), limit = input.limit;
+    const tags = strings(input.tags);
+    // Posts are indexed under the bare code ("pt" for "pt-BR"). What is not a language still matches nothing.
+    const asked = strings(input.langs), langs = [...new Set(asked.flatMap(lang => languageCode(lang) ?? lang))].sort();
     const clock = this.now();
     if (!Number.isSafeInteger(clock) || clock < 0 || clock > Number.MAX_SAFE_INTEGER - LIMITS.ttlMs) throw unavailable();
     const scope = Buffer.from(JSON.stringify(['paper-public-lexical-search-v1', query, langs, tags, limit]));

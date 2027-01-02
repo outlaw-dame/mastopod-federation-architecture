@@ -42,6 +42,13 @@ if ! compose exec -T friendica-db /bin/sh -lc \
     "Interop Federation" "${USERNAME}" "interop@friendi.ca" en
 fi
 
+# Friendica's worker daemon runs queued deliveries only when its cron timer fires (5 minutes by
+# default): the web process cannot wake a daemon that runs in another container. So activities
+# from Friendica reached the Pod in batches up to 5 minutes apart, past every step's limit. Fire
+# it each minute, as a busy instance's own traffic would, and restart a daemon already running.
+compose exec -T -u www-data friendica-app php bin/console.php config system cron_interval 1 >/dev/null
+if [ -n "$(compose ps -q friendica-worker 2>/dev/null)" ]; then compose restart friendica-worker >/dev/null; fi
+
 # Friendica's schema install creates the reserved uid=0 system-actor row with
 # nickname='' (empty string, not NULL). User::getActorName() checks
 # isset($systemuser['nickname']) to decide whether the system actor already

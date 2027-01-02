@@ -19,6 +19,12 @@ import {
   handleRevokeMediaTakedown,
   type MediaTakedownDeps,
 } from "./media-takedowns.js";
+import {
+  handleCreatePostTakedown,
+  handleListPostTakedowns,
+  handleSetSpaceTakedown,
+  type PostTakedownDeps,
+} from "./post-takedowns.js";
 import { errorToResponse } from "../mrf/utils.js";
 import { assertRateLimit, InMemoryRateLimiter, type RateLimitRule } from "../mrf/rate-limit.js";
 import { internal } from "../mrf/errors.js";
@@ -109,6 +115,8 @@ export function registerModerationBridgeFastifyRoutes(
     clientIpResolver?: EffectiveClientIpResolver;
     /** Media takedowns for remote media and ATProto blobs; routes are off without it. */
     mediaTakedowns?: Omit<MediaTakedownDeps, "adminToken" | "authorize" | "actorFromRequest" | "now">;
+    /** Single-post takedowns and space hides; routes are off without it. */
+    postTakedowns?: Omit<PostTakedownDeps, "adminToken" | "authorize" | "actorFromRequest" | "now">;
   } = {},
 ): void {
   const limiter = new InMemoryRateLimiter();
@@ -152,6 +160,32 @@ export function registerModerationBridgeFastifyRoutes(
     app.post("/internal/admin/moderation/media-takedowns/:id/revoke",
       route("moderation-media-takedown-revoke", applyRule, (request, req) =>
         handleRevokeMediaTakedown(request, takedownDeps, (req.params as { id: string }).id)));
+  }
+
+  if (options.postTakedowns) {
+    const postDeps: PostTakedownDeps = {
+      ...options.postTakedowns,
+      adminToken: deps.adminToken,
+      authorize: deps.authorize,
+      actorFromRequest: deps.actorFromRequest,
+      now: deps.now,
+    };
+    const route = (key: string, rule: RateLimitRule, run: (request: Request) => Promise<Response>) =>
+      async (req: FastifyRequest, reply: unknown) => {
+        const request = toRequest(req);
+        try {
+          applyRateLimit(req, key, rule, limiter, resolveClientIp);
+          await sendResponse(reply, await run(request));
+        } catch (err) {
+          await sendResponse(reply, errorToResponse(err, request.headers.get("x-request-id") || undefined));
+        }
+      };
+    app.post("/internal/admin/moderation/post-takedowns",
+      route("moderation-post-takedown", applyRule, (request) => handleCreatePostTakedown(request, postDeps)));
+    app.get("/internal/admin/moderation/post-takedowns",
+      route("moderation-post-takedown-list", readRule, (request) => handleListPostTakedowns(request, postDeps)));
+    app.post("/internal/admin/moderation/space-takedowns",
+      route("moderation-space-takedown", applyRule, (request) => handleSetSpaceTakedown(request, postDeps)));
   }
 
   app.post("/internal/admin/moderation/decisions", async (req, reply) => {

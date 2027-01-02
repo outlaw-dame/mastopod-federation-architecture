@@ -81,8 +81,14 @@ describe("authoritative shared article source", () => {
     expect(await reader.read(BASE)).toEqual({ status: "not_allowed" });
     fetchAp.mockResolvedValueOnce(apOk(ID, { ...apArticle, to: [AUTHOR], cc: [PUBLIC] }));
     expect(await reader.read(BASE)).toEqual({ status: "not_allowed" });
-    fetchAp.mockResolvedValueOnce(apOk(ID, apArticle)).mockResolvedValueOnce(apOk(AUTHOR, { ...actor, indexable: false }));
+    fetchAp.mockResolvedValueOnce(apOk(ID, { ...apArticle, searchableBy: undefined }))
+      .mockResolvedValueOnce(apOk(AUTHOR, { ...actor, indexable: false }));
     expect(await reader.read(BASE)).toEqual({ status: "not_allowed" });
+    fetchAp.mockResolvedValueOnce(apOk(ID, apArticle)).mockResolvedValueOnce(apOk(AUTHOR, { ...actor, summary: "#NoIndex" }));
+    expect(await reader.read(BASE)).toEqual({ status: "not_allowed" });
+    // The article's own searchableBy goes before its author's indexable (FEP-268d).
+    fetchAp.mockResolvedValueOnce(apOk(ID, apArticle)).mockResolvedValueOnce(apOk(AUTHOR, { ...actor, indexable: false }));
+    expect((await reader.read(BASE)).status).toBe("found");
   });
 
   it("does not release a source if authorization changes during the read", async () => {

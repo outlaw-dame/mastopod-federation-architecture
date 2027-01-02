@@ -17,10 +17,13 @@ import {
   buildTeaserAtFacets,
   buildPostMetadata,
   deriveArticleTeaserRkey,
-  normalizeAtText,
+  fitAtPostText,
   parseAtUri,
+  linkedGifEmbed,
   selectPreferredAtMediaAttachments,
   toAttachmentMediaHints,
+  buildAtReplyRef,
+  applyAtContentSafety,
 } from "./post-shared.js";
 
 export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCommand> {
@@ -102,12 +105,13 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
         if (facets.length > 0) {
           teaserRecord["facets"] = facets;
         }
-        const teaserMediaSelection = selectPreferredAtMediaAttachments(intent.content.attachments);
+        const teaserGif = linkedGifEmbed(intent.content.attachments);
+        const teaserMediaSelection = selectPreferredAtMediaAttachments(teaserGif ? [] : intent.content.attachments);
         const videoEmbed = buildVideoEmbedFromAttachments(teaserMediaSelection.attachments);
         const imageEmbed = buildImageEmbedFromAttachments(teaserMediaSelection.attachments);
         const externalEmbed = buildExternalLinkEmbed(intent.content.linkPreview);
         const quoteRecord = await resolveQuotedRecordRef(intent, ctx, warnings);
-        let mediaEmbed: Record<string, unknown> | null = null;
+        let mediaEmbed = teaserGif;
         if (teaserMediaSelection.kind === "video") {
           if (videoEmbed) {
             mediaEmbed = videoEmbed;
@@ -140,7 +144,7 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
           if (teaserMediaSelection.droppedCount > 0) {
             warnings.push({
               code: "AT_IMAGE_ATTACHMENT_TRUNCATED",
-              message: "AT posts support up to four images; additional images were omitted.",
+              message: "AT posts support up to ten images; additional images were omitted.",
               lossiness: "minor",
             });
           }
@@ -191,6 +195,7 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
         } else if (externalEmbed) {
           teaserRecord["embed"] = externalEmbed;
         }
+        applyAtContentSafety(teaserRecord, intent, teaserGif !== null || teaserMediaSelection.kind !== null, warnings);
 
         commands.push({
           kind: "updateRecord",
@@ -198,7 +203,7 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
           repoDid: actor.did,
           rkey: parsedTeaserRef.rkey,
           canonicalRefIdHint: articleTeaserCanonicalRefId(intent.object.canonicalObjectId),
-          linkPreviewThumbUrlHint: intent.content.linkPreview?.thumbUrl ?? null,
+          linkPreviewThumbUrlHint: teaserGif ? null : intent.content.linkPreview?.thumbUrl ?? null,
           ...(teaserMediaSelection.kind
             ? { attachmentMediaHints: toAttachmentMediaHints(teaserMediaSelection.attachments) }
             : {}),
@@ -230,9 +235,10 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
       };
     }
 
+    const note = fitAtPostText(intent.content.plaintext, intent.content.facets, warnings);
     const record: Record<string, unknown> = {
       $type: "app.bsky.feed.post",
-      text: normalizeAtText(intent.content.plaintext),
+      text: note.text,
       createdAt: intent.createdAt,
     };
     const customEmojiField = buildActivityPodsCustomEmojiField(intent.content.customEmojis);
@@ -242,21 +248,26 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
     if (intent.content.language) {
       record["langs"] = [intent.content.language];
     }
-    const facets = canonicalFacetsToAtFacets(record["text"] as string, intent.content.facets);
+    const facets = canonicalFacetsToAtFacets(note.text, note.facets);
     if (facets.length > 0) {
       record["facets"] = facets;
     }
-    const replyRef = buildReplyRef(intent, warnings);
+    const reply = buildAtReplyRef(intent, warnings);
+    if (reply.kind === "unresolved") {
+      return { kind: "unsupported", reason: reply.reason };
+    }
+    const replyRef = reply.kind === "ref" ? reply.ref : undefined;
     if (replyRef) {
       record["reply"] = replyRef;
     }
 
-    const mediaSelection = selectPreferredAtMediaAttachments(intent.content.attachments);
+    const gif = linkedGifEmbed(intent.content.attachments);
+    const mediaSelection = selectPreferredAtMediaAttachments(gif ? [] : intent.content.attachments);
     const videoEmbed = buildVideoEmbedFromAttachments(mediaSelection.attachments);
     const imageEmbed = buildImageEmbedFromAttachments(mediaSelection.attachments);
     const externalEmbed = buildExternalLinkEmbed(intent.content.linkPreview);
     const quoteRecord = await resolveQuotedRecordRef(intent, ctx, warnings);
-    let mediaEmbed: Record<string, unknown> | null = null;
+    let mediaEmbed = gif;
     if (mediaSelection.kind === "video") {
       if (videoEmbed) {
         mediaEmbed = videoEmbed;
@@ -289,7 +300,7 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
       if (mediaSelection.droppedCount > 0) {
         warnings.push({
           code: "AT_IMAGE_ATTACHMENT_TRUNCATED",
-          message: "AT posts support up to four images; additional images were omitted.",
+          message: "AT posts support up to ten images; additional images were omitted.",
           lossiness: "minor",
         });
       }
@@ -340,6 +351,7 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
     } else if (externalEmbed) {
       record["embed"] = externalEmbed;
     }
+    applyAtContentSafety(record, intent, gif !== null || mediaSelection.kind !== null, warnings);
 
     return {
       kind: "success",
@@ -350,7 +362,7 @@ export class PostEditToAtProjector implements CanonicalProjector<AtProjectionCom
           repoDid: actor.did,
           rkey: primaryRef.rkey,
           canonicalRefIdHint: intent.object.canonicalObjectId,
-          linkPreviewThumbUrlHint: intent.content.linkPreview?.thumbUrl ?? null,
+          linkPreviewThumbUrlHint: gif ? null : intent.content.linkPreview?.thumbUrl ?? null,
           ...(mediaSelection.kind
             ? { attachmentMediaHints: toAttachmentMediaHints(mediaSelection.attachments) }
             : {}),
@@ -389,33 +401,3 @@ async function resolveQuotedRecordRef(
   };
 }
 
-function buildReplyRef(
-  intent: CanonicalPostEditIntent,
-  warnings: CanonicalPostEditIntent["warnings"],
-): Record<string, unknown> | undefined {
-  const parentUri = intent.inReplyTo?.atUri;
-  const parentCid = intent.inReplyTo?.cid;
-
-  if (!parentUri) {
-    return undefined;
-  }
-  if (!parentCid) {
-    warnings.push({
-      code: "AT_REPLY_REFERENCE_SKIPPED",
-      message: "AT reply projection requires both a parent URI and CID; the reply reference was omitted.",
-      lossiness: "minor",
-    });
-    return undefined;
-  }
-
-  return {
-    root: {
-      uri: parentUri,
-      cid: parentCid,
-    },
-    parent: {
-      uri: parentUri,
-      cid: parentCid,
-    },
-  };
-}

@@ -175,6 +175,13 @@ describe("extractAttributedTo", () => {
       .toBe("https://a.com/user/1");
   });
 
+  it("takes the first of several, as PeerTube names the account and then its channel", () => {
+    expect(extractAttributedTo({ attributedTo: [{ type: "Person", id: "https://a.com/accounts/1" }, { type: "Group", id: "https://a.com/channels/1" }] }))
+      .toBe("https://a.com/accounts/1");
+    expect(extractAttributedTo({ attributedTo: ["https://a.com/user/1"] })).toBe("https://a.com/user/1");
+    expect(extractAttributedTo({ attributedTo: [] })).toBeNull();
+  });
+
   it("falls back to actor field", () => {
     expect(extractAttributedTo({ actor: "https://a.com/user/1" }))
       .toBe("https://a.com/user/1");

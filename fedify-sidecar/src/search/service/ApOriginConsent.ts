@@ -1,5 +1,5 @@
 import { fingerprintJsonObject } from '../../federation/origin-reconciliation/OriginReconciliationService.js';
-import { AS_PUBLIC, getSearchableBy, isPublicSearchIndexable, resolvePublicSearchConsent } from '../../utils/searchConsent.js';
+import { audienceIncludesPublic, isPublicSearchIndexable, resolvePublicSearchConsent } from '../../utils/searchConsent.js';
 import type { Pool } from 'pg';
 
 export interface ApOriginIdentity { readonly actorUri:string; readonly objectUri:string; }
@@ -17,31 +17,53 @@ const origin=(v:unknown):string|null=>{
 function checkedIdentity(identity:ApOriginIdentity){
   if(!identity||!origin(identity.actorUri)||origin(identity.actorUri)!==origin(identity.objectUri)||identity.actorUri===identity.objectUri)throw invalid();
 }
+function wellFormedAudience(value:unknown):boolean{
+  if(value==null)return true;
+  return (Array.isArray(value)?value:[value]).every(entry=>{
+    const uri=record(entry)?entry['id']??entry['@id']??entry['href']:entry;
+    return typeof uri==='string'&&uri.trim().length>0;
+  });
+}
 function exactAttribution(value:unknown,actorUri:string):boolean{
   const values=Array.isArray(value)?value:[value];
   return values.length===1&&(values[0]===actorUri||(record(values[0])&&values[0]['id']===actorUri));
 }
 
-/** Only called with freshly verified, public-origin documents obtained by
- * the existing trusted source pipeline. This does not fetch URLs, authenticate
- * origin transport, or establish network freshness on its own.
- * Missing/failed transport is unavailable, not a definitive withdrawal.
- * Never infer AP revision order from published/updated or arrival time. */
-export function evaluateApOriginConsent(identity:ApOriginIdentity,object:unknown,actor:unknown):ApOriginEvidence{
+/** The caller MUST independently establish complete, current, verified object
+ * and actor documents from the existing trusted origin/provider pipeline.
+ * The availability argument is the trusted caller's classification, NOT
+ * proof of transport, owner authority or completeness in this primitive.
+ * Unavailable/partial evidence and ambiguous absence of affirmative policy
+ * do not create a sticky denial or grant admission. An old stored allow is
+ * not sufficient for disclosure without current evidence.
+ * This evaluates full-text index consent only; provider exclusions, relay
+ * eligibility, account discoverability and hashtag-only visibility remain
+ * separate gates, never inferred from this result.
+ * No timestamps establish revision order; the full-document digest may
+ * change on benign actor/object updates and must be qualified before live use.
+ * A fresh affirmative observation cannot automatically regrant a denial. */
+export function evaluateApOriginConsent(identity:ApOriginIdentity,object:unknown,actor:unknown,
+  availability:'verified-complete'|'unavailable'):ApOriginEvidence|null{
   checkedIdentity(identity);
+  if(availability!=='verified-complete')return null;
   if(!record(object)||!record(actor)||object['id']!==identity.objectUri||actor['id']!==identity.actorUri||
     typeof actor['type']!=='string'||!['Person','Service','Application','Organization','Group'].includes(actor['type']))throw invalid();
   const tombstone=object['type']==='Tombstone';
-  if(!tombstone&&(typeof object['type']!=='string'||!['Note','Article','Page'].includes(object['type'])||
+  if(!tombstone&&(typeof object['type']!=='string'||!['Note','Article','Page','Video','Audio'].includes(object['type'])||
     !exactAttribution(object['attributedTo'],identity.actorUri)))throw invalid();
   // Tombstones require independent, trusted ownership proof at the caller;
   // only an exact attributed tombstone is accepted by this primitive.
   if(tombstone&&!exactAttribution(object['attributedTo'],identity.actorUri))throw invalid();
-  const actorScope=getSearchableBy(actor);
+  // Incomplete addressing is not a definitive audience narrowing.
+  if(!tombstone&&(object['to']==null&&object['cc']==null||
+    !wellFormedAudience(object['to'])||!wellFormedAudience(object['cc'])))return null;
   const consent=resolvePublicSearchConsent(object,{attributedToActor:actor});
-  const allowed=!tombstone&&consent.actorDiscoverable!==false&&
-    (actorScope.length===0||actorScope.includes(AS_PUBLIC))&&
-    isPublicSearchIndexable(object,{attributedToActor:actor,consent});
+  // Match the incumbent FEP-268d full-text policy: object searchableBy
+  // overrides actor-level fallback; opt-out tags and Public-in-to still apply.
+  // Mere absence of any affirmative/negative policy on a public object is
+  // unresolved for this sticky store rather than a permanent denial.
+  if(!tombstone&&audienceIncludesPublic(object['to'])&&!consent.explicitlySet)return null;
+  const allowed=!tombstone&&isPublicSearchIndexable(object,{attributedToActor:actor,consent});
   const digest=fingerprintJsonObject({actor,object});
   return Object.freeze({actorUri:identity.actorUri,objectUri:identity.objectUri,decision:allowed?'allow':'deny',digest});
 }
@@ -57,7 +79,8 @@ function checkedState(state:unknown,identity:ApOriginIdentity):ApOriginState|nul
 
 /** No authorization lease: an exact current state can only serve as one
  * input to the eventual reserved writer and disclosure gate. */
-export function matchesApOriginConsent(state:ApOriginState|null,evidence:ApOriginEvidence):boolean{
+export function matchesApOriginConsent(state:ApOriginState|null,evidence:ApOriginEvidence|null):boolean{
+  if(!evidence)return false;
   try{
     checkedIdentity(evidence);
     const checked=checkedState(state,evidence);

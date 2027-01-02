@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { HttpAtIdentityResolver } from "../ingress/HttpAtIdentityResolver.js";
 
 describe("HttpAtIdentityResolver", () => {
@@ -205,6 +205,116 @@ describe("HttpAtIdentityResolver", () => {
     );
 
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("HttpAtIdentityResolver limits", () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** Settles when the request is aborted, like a server that never answers. */
+  const hang = (init?: RequestInit) => new Promise<Response>((_, reject) => {
+    init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+  });
+  const elapsed = async <T>(work: Promise<T>): Promise<{ ms: number; value: T }> => {
+    const started = Date.now();
+    let ms = -1;
+    const timed = work.then((value) => { ms = Date.now() - started; return value; });
+    await vi.advanceTimersByTimeAsync(120_000);
+    return { value: await timed, ms };
+  };
+
+  it("gives up on a handle whose DNS and web servers never answer within ten seconds", async () => {
+    vi.useFakeTimers();
+    const resolver = new HttpAtIdentityResolver({
+      fetchImpl: ((input: RequestInfo | URL, init?: RequestInit) => String(input).startsWith("https://plc.directory/")
+        ? Promise.resolve(jsonResponse({ id: "did:plc:alice", alsoKnownAs: ["at://dead.example.com"] }))
+        : hang(init)) as unknown as typeof fetch,
+      resolveTxtImpl: vi.fn(() => new Promise<string[][]>(() => undefined)),
+      maxAttempts: 5,
+    });
+    const { ms, value } = await elapsed(resolver.resolveIdentity("did:plc:alice"));
+    expect(value).toMatchObject({ success: true, handle: "handle.invalid" });
+    expect(ms).toBeLessThanOrEqual(10_100);
+  });
+
+  it("limits all attempts at a document together", async () => {
+    vi.useFakeTimers();
+    const resolver = new HttpAtIdentityResolver({
+      fetchImpl: ((_: unknown, init?: RequestInit) => hang(init)) as unknown as typeof fetch,
+      maxAttempts: 5,
+    });
+    const plc = await elapsed(resolver.resolveDidDocument("did:plc:alice"));
+    expect(plc.value.success).toBe(false);
+    expect(plc.ms).toBeLessThanOrEqual(20_100);
+    const web = await elapsed(resolver.resolveDidDocument("did:web:slow.example.com"));
+    expect(web.value.success).toBe(false);
+    expect(web.ms).toBeLessThanOrEqual(10_100);
+  });
+
+  it("gives up on a document whose body stops halfway", async () => {
+    vi.useFakeTimers();
+    const cancelled = vi.fn();
+    const resolver = new HttpAtIdentityResolver({
+      fetchImpl: (async () => new Response(new ReadableStream({
+        start: (controller) => controller.enqueue(new TextEncoder().encode('{"id":')),
+        cancel: cancelled,
+      }))) as unknown as typeof fetch,
+    });
+    const { ms, value } = await elapsed(resolver.resolveDidDocument("did:plc:alice"));
+    expect(value).toMatchObject({ success: false, reason: expect.stringContaining("body timed out") });
+    expect(ms).toBeLessThanOrEqual(8_100);
+    expect(cancelled).toHaveBeenCalled();
+  });
+
+  it("shares one document fetch between lookups with and without the handle", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ id: "did:plc:alice", alsoKnownAs: ["at://alice.example.com"] }));
+    const resolver = new HttpAtIdentityResolver({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      resolveTxtImpl: vi.fn().mockResolvedValue([["did=did:plc:alice"]]),
+    });
+    const [only, full] = await Promise.all([
+      resolver.resolveDocumentOnly("did:plc:alice"),
+      resolver.resolveDocument("did:plc:alice"),
+    ]);
+    expect(only).not.toHaveProperty("handle");
+    expect(full.handle).toBe("alice.example.com");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not bring back the old shared document once a commit fetched the new one", async () => {
+    let version = 1;
+    const shared = new Map<string, string>();
+    const resolver = new HttpAtIdentityResolver({
+      fetchImpl: (async () => jsonResponse({ id: "did:plc:alice", alsoKnownAs: [], v: version })) as unknown as typeof fetch,
+      redisCache: {
+        get: async (key) => shared.get(key) ?? null,
+        set: async (key, value) => { shared.set(key, value); },
+        del: async (...keys) => { for (const key of keys) shared.delete(key); },
+      },
+    });
+    expect((await resolver.resolveDocument("did:plc:alice")).didDocument).toMatchObject({ v: 1 });
+
+    version = 2;
+    await resolver.invalidate("did:plc:alice");
+    expect((await resolver.resolveDidDocument("did:plc:alice")).didDocument).toMatchObject({ v: 2 });
+    expect((await resolver.resolveDocument("did:plc:alice")).didDocument).toMatchObject({ v: 2 });
+  });
+
+  it("does not cache a document that was invalidated while it was being fetched", async () => {
+    const answers: Array<(response: Response) => void> = [];
+    const resolver = new HttpAtIdentityResolver({
+      fetchImpl: (() => new Promise<Response>((resolve) => answers.push(resolve))) as unknown as typeof fetch,
+    });
+    const before = resolver.resolveDidDocument("did:plc:alice");
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    await resolver.invalidate("did:plc:alice");
+    const after = resolver.resolveDidDocument("did:plc:alice");
+    await vi.waitFor(() => expect(answers).toHaveLength(2));
+    answers[1]!(jsonResponse({ id: "did:plc:alice", v: 2 }));
+    expect((await after).didDocument).toMatchObject({ v: 2 });
+    answers[0]!(jsonResponse({ id: "did:plc:alice", v: 1 }));
+    expect((await before).didDocument).toMatchObject({ v: 1 });
+    expect((await resolver.resolveDidDocument("did:plc:alice")).didDocument).toMatchObject({ v: 2 });
   });
 });
 

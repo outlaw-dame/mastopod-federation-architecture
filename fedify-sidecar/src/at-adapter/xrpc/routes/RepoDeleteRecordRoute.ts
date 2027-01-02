@@ -16,6 +16,8 @@
  */
 
 import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
+// The same collections the write routes take, so a record any app wrote can be read and deleted again.
+import { isValidCollection, isValidRecordKey } from '../../writes/UnprojectedRecordWriteGateway.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
 import type {
   AtDeleteRecordInput,
@@ -23,12 +25,11 @@ import type {
 } from '../../writes/AtWriteTypes.js';
 import type { AtSessionContext } from '../../auth/AtSessionTypes.js';
 import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
+import { assertOAuthRepoWrite } from '../../oauth/OAuthScopePolicy.js';
 
 /** Lexicon NSID: segments of [a-zA-Z0-9-], joined by dots, 2+ segments. */
-const NSID_RE = /^[a-zA-Z][a-zA-Z0-9-]*(\.[a-zA-Z][a-zA-Z0-9-]*){1,}$/;
 
 /** rkey: 1-512 chars, alphanumeric + hyphen + underscore. */
-const RKEY_RE = /^[a-zA-Z0-9_-]{1,512}$/;
 
 export class RepoDeleteRecordRoute {
   constructor(
@@ -42,6 +43,7 @@ export class RepoDeleteRecordRoute {
   ): Promise<{ headers: Record<string, string>; body: unknown }> {
     const input = this._parseInput(body);
     this._assertRepoOwnership(input.repo, auth);
+    assertOAuthRepoWrite(auth, input.collection, ['delete']);
 
     const binding = this.identityRepo
       ? await this.identityRepo.getByCanonicalAccountId(auth.canonicalAccountId)
@@ -78,13 +80,13 @@ export class RepoDeleteRecordRoute {
     if (!collection || typeof collection !== 'string') {
       throw XrpcErrors.invalidRequest('collection is required');
     }
-    if (!NSID_RE.test(collection)) {
+    if (!isValidCollection(collection)) {
       throw XrpcErrors.invalidCollection(collection);
     }
     if (!rkey || typeof rkey !== 'string') {
       throw XrpcErrors.invalidRequest('rkey is required');
     }
-    if (!RKEY_RE.test(rkey)) {
+    if (!isValidRecordKey(rkey)) {
       throw XrpcErrors.invalidRkey(rkey);
     }
 

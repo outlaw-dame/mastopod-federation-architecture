@@ -357,8 +357,18 @@ async function verifyProviderActorSurface(params: {
     signal: AbortSignal.timeout(10_000),
   });
 
-  if (inboxResponse.status !== 202) {
-    throw new Error(`POST /actor/inbox returned ${inboxResponse.status}: ${await readBodySnippet(inboxResponse)}`);
+  // The provider inbox is live and verifies before it answers: an unsigned
+  // delivery is refused with 401 (INBOUND_VERIFY_BEFORE_ACCEPT, on by default)
+  // rather than accepted and dropped later. With the escape hatch off it is
+  // accepted first (202), as before.
+  const verifyBeforeAccept = !["0", "false", "off", "no"].includes(
+    String(process.env["INBOUND_VERIFY_BEFORE_ACCEPT"] ?? "").trim().toLowerCase(),
+  );
+  const expectedStatus = verifyBeforeAccept ? 401 : 202;
+  if (inboxResponse.status !== expectedStatus) {
+    throw new Error(
+      `POST /actor/inbox (unsigned) returned ${inboxResponse.status}, expected ${expectedStatus}: ${await readBodySnippet(inboxResponse)}`,
+    );
   }
 
   return {

@@ -1,0 +1,47 @@
+name: OpenSearch staging security provisioning
+# Makes the hosted staging OpenSearch node's TLS material and service passwords
+# on the runner and sends them straight to Railway as shared variables. Nothing
+# is printed or kept: existing variables are never read out or replaced.
+# Services use them as ${{shared.NAME}} (see deploy/railway/README.md).
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  provision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: staging
+    concurrency:
+      group: opensearch-provision-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Check the environment is configured
+        # The environment id (not a secret) comes from deploy/railway/environments/staging.json,
+        # as for the federation deploy; a GitHub environment variable of the same name overrides it.
+        run: |
+          set -euo pipefail
+          [ "${HAS_TOKEN}" = true ] || { echo "::error::secret RAILWAY_TOKEN is not set for staging"; exit 1; }
+          id="${VAR_RAILWAY_ENVIRONMENT_ID:-$(jq -r '.RAILWAY_ENVIRONMENT_ID // ""' deploy/railway/environments/staging.json)}"
+          [[ "${id}" =~ ^[0-9a-f-]{36}$ ]] || { echo "::error::no Railway environment id for staging"; exit 1; }
+          echo "RAILWAY_ENVIRONMENT_ID=${id}" >> "$GITHUB_ENV"
+        env:
+          HAS_TOKEN: ${{ secrets.RAILWAY_TOKEN != '' }}
+          VAR_RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+      - name: Create missing service passwords
+        run: node deploy/railway/railway.mjs ensure-secrets --environment "${RAILWAY_ENVIRONMENT_ID}" --names "${NAMES}" --record DEPLOY_SECRETS_CREATED_OPENSEARCH
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          NAMES: OPENSEARCH_WRITER_PASSWORD,OPENSEARCH_READER_PASSWORD,OPENSEARCH_BOOTSTRAP_PASSWORD,OPENSEARCH_MEDIA_PASSWORD
+      - name: Create missing TLS material
+        run: node deploy/railway/opensearch/provision.mjs ensure-tls --environment "${RAILWAY_ENVIRONMENT_ID}"
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}

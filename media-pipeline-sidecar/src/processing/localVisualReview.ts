@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -19,6 +20,10 @@ const SIDE = 224;
 const PIXELS = SIDE * SIDE;
 const FRAME_BYTES = PIXELS * 3;
 const MAX_FRAMES = 8;
+/** For reading one frame: seconds on a busy machine, where several videos are made ready at once. */
+const FRAME_TIMEOUT_MS = 10_000;
+/** For all frames of a video together, since the next review waits. */
+const VIDEO_TIMEOUT_MS = 30_000;
 const exec = promisify(execFile);
 const VISUAL_SOURCE = 'local-visual-review-v1' as const;
 const PDQ_SOURCE = 'local-pdq-candidate-v1' as const;
@@ -27,7 +32,9 @@ export type VisualScores = { nsfl: number; nsfw: number; sfw: number };
 type Fingerprint = { hash: string; quality: number };
 type Model = { classify(rgb: Buffer): Promise<VisualScores>; hash(rgb: Buffer): Fingerprint };
 type ReviewConfig = { path: string };
-let active = false;
+// One review at a time, so the model's memory stays bounded; the image and video
+// workers share a process, and a review that arrives meanwhile waits its turn.
+let reviewQueue: Promise<void> = Promise.resolve();
 let loaded: Promise<Model> | undefined;
 let retryAfter = 0;
 
@@ -58,14 +65,35 @@ export function videoSampleSeconds(duration: number): number[] {
   const count = Math.min(MAX_FRAMES, Math.max(1, Math.ceil(duration)));
   return Array.from({ length: count }, (_, i) => duration * ((i + .5) / count));
 }
+// pdq-wasm 0.1.0 prints w[0] first. Native Hash256::format prints
+// w[15] first, preserving the byte order inside each 16-bit word.
+export function formatCandidatePdq(value: string): string {
+  if (typeof value !== 'string' || !/^[a-fA-F0-9]{64}$/.test(value)) throw Error('Invalid PDQ candidate hash');
+  return value.toLowerCase().match(/.{4}/g)!.reverse().join('');
+}
+
 async function loadModel(options: ReviewConfig): Promise<Model> {
   if (!isAbsolute(options.path)) throw Error('Review model path must be absolute');
-  const info = await stat(options.path);
-  if (!info.isFile() || info.size <= 0 || info.size > 16 * 1024 * 1024) throw Error('Review model size outside bound');
-  const bytes = await readFile(options.path);
+  // Validate and read the same descriptor. A replaced or growing file must
+  // not bypass the size bound, and a special file must not stall admission.
+  const file = await open(options.path, constants.O_RDONLY | constants.O_NONBLOCK);
+  let bytes: Buffer;
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.size <= 0 || info.size > 16 * 1024 * 1024) throw Error('Review model size outside bound');
+    const bounded = Buffer.alloc(info.size + 1);
+    let offset = 0;
+    while (offset < bounded.length) {
+      const { bytesRead } = await file.read(bounded, offset, bounded.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset !== info.size) throw Error('Review model size changed during read');
+    bytes = bounded.subarray(0, offset);
+  } finally { await file.close(); }
   if (createHash('sha256').update(bytes).digest('hex') !== VISUAL_MODEL.sha256) throw Error('Review model digest mismatch');
-  // Isolated dependency qualification supplies the exact locked WASM packages.
-  // No runtime downloads; this path is disabled until the packaged model is admitted.
+  // onnxruntime-web 1.31.1 and pdq-wasm 0.1.0 are locked dependencies, and the image
+  // bakes in the pinned model file (Dockerfile). Nothing is downloaded at run time.
   const ortName: string = 'onnxruntime-web';
   const pdqName: string = 'pdq-wasm';
   const ort = await import(ortName);
@@ -93,8 +121,8 @@ async function loadModel(options: ReviewConfig): Promise<Model> {
     },
     hash(rgb) {
       const value = PDQ.hash({ data: new Uint8Array(rgb), width: SIDE, height: SIDE, channels: 3 });
-      const hash = String(PDQ.toHex(value.hash)).toLowerCase();
-      if (!/^[a-f0-9]{64}$/.test(hash) || !Number.isInteger(value.quality) || value.quality < 0 || value.quality > 100) throw Error('Invalid PDQ candidate output');
+      const hash = formatCandidatePdq(PDQ.toHex(value.hash));
+      if (!Number.isInteger(value.quality) || value.quality < 0 || value.quality > 100) throw Error('Invalid PDQ candidate output');
       return { hash, quality: value.quality };
     },
   };
@@ -123,27 +151,72 @@ export function summarizeVisualReview(frames: Array<{ at: number; scores: Visual
   }, {
     source: PDQ_SOURCE, labels: ['review-pdq-candidate'],
     // Resized frame hashes are not qualified PDQ reference hashes or a vPDQ verdict.
-    raw: { format: 'pdq-resized-224-candidate-v1', frames: frames.map(frame => ({ at: frame.at, ...frame.fingerprint })) },
+    raw: { format: 'pdq-resized-224-candidate-v2', frames: frames.map(frame => ({ at: frame.at, ...frame.fingerprint })) },
   }];
+}
+
+function reasonOf(error: unknown): string {
+  // The message of a failed ffmpeg repeats the whole command; that it was ended, or what it printed, says more.
+  const { killed, stderr } = (error ?? {}) as { killed?: boolean; stderr?: unknown };
+  if (killed) return 'a frame took too long to read';
+  return (String(stderr ?? '').trim() || (error instanceof Error ? error.message : String(error))).slice(0, 200);
+}
+
+/** The model takes one question at a time. */
+async function inTurn<T>(work: () => Promise<T>): Promise<T> {
+  const previous = reviewQueue;
+  let release!: () => void;
+  reviewQueue = new Promise<void>(resolve => { release = resolve; });
+  await previous;
+  try { return await work(); } finally { release(); }
+}
+
+/**
+ * Tries the model once at the start of the workers, so that one that can't be loaded shows in the log then, not as
+ * media that go on unreviewed. True when it answers; null when no model is set.
+ */
+export async function checkVisualReview(): Promise<boolean | null> {
+  const options = reviewConfig();
+  if (!options) {
+    logger.warn('visual-review-off: no model is set, pictures and videos are not reviewed');
+    return null;
+  }
+  try {
+    await inTurn(async () => {
+      const model = await getModel(options);
+      const grey = Buffer.alloc(FRAME_BYTES, 128);
+      await model.classify(grey);
+      model.hash(grey);
+    });
+    logger.info({ model: VISUAL_MODEL.id }, 'visual-review-ready');
+    return true;
+  } catch (error) {
+    logger.error({ reason: reasonOf(error) }, 'visual-review-not-working: pictures and videos go on unreviewed');
+    return false;
+  }
 }
 
 async function review(visibility: string, getFrames: () => AsyncIterable<{ at: number; rgb: Buffer }>, expected: () => number): Promise<SafetySignal[]> {
   const options = reviewConfig();
   if (visibility !== 'public' || !options) return [];
-  if (active) return [{ source: VISUAL_SOURCE, labels: ['review-unavailable'], raw: { reason: 'busy' } }];
-  active = true;
-  const frames: Array<{ at: number; scores: VisualScores; fingerprint: Fingerprint }> = [];
-  try {
-    const model = await getModel(options);
-    for await (const frame of getFrames()) {
-      if (frames.length >= MAX_FRAMES) throw Error('Review frame bound');
-      frames.push({ at: frame.at, scores: await model.classify(frame.rgb), fingerprint: model.hash(frame.rgb) });
+  return inTurn(async () => {
+    const started = Date.now();
+    const frames: Array<{ at: number; scores: VisualScores; fingerprint: Fingerprint }> = [];
+    try {
+      const model = await getModel(options);
+      for await (const frame of getFrames()) {
+        if (frames.length >= MAX_FRAMES) throw Error('Review frame bound');
+        frames.push({ at: frame.at, scores: await model.classify(frame.rgb), fingerprint: model.hash(frame.rgb) });
+      }
+      const signals = summarizeVisualReview(frames, expected());
+      // What was found, never of whom: enough to count how often it finds something.
+      logger.info({ labels: signals[0].labels, frames: frames.length, ms: Date.now() - started }, 'visual-review-done');
+      return signals;
+    } catch (error) {
+      logger.warn({ reason: reasonOf(error), frames: frames.length }, 'local-visual-review-unavailable');
+      return [{ source: VISUAL_SOURCE, labels: ['review-unavailable'], raw: { sampled: frames.length } }];
     }
-    return summarizeVisualReview(frames, expected());
-  } catch {
-    logger.warn('local-visual-review-unavailable');
-    return [{ source: VISUAL_SOURCE, labels: ['review-unavailable'], raw: { sampled: frames.length } }];
-  } finally { active = false; }
+  });
 }
 
 export async function reviewPublicImage(buffer: Buffer, visibility: string): Promise<SafetySignal[]> {
@@ -159,10 +232,11 @@ export async function reviewPublicImage(buffer: Buffer, visibility: string): Pro
 export async function reviewPublicVideo(inputPath: string, visibility: string): Promise<SafetySignal[]> {
   let expected = 0;
   return review(visibility, async function* () {
+    const deadline = Date.now() + VIDEO_TIMEOUT_MS;
     const ffprobe = getFfprobePath(), ffmpeg = getFfmpegPath();
     if (!ffprobe || !ffmpeg || !isAbsolute(inputPath)) throw Error('Local video review tooling unavailable');
     const { stdout } = await exec(ffprobe, ['-protocol_whitelist', 'file', '-v', 'error', '-select_streams', 'v:0',
-      '-show_entries', 'stream=width,height:format=duration', '-of', 'json', inputPath], { timeout: 3000, killSignal: 'SIGKILL', maxBuffer: 16_384 });
+      '-show_entries', 'stream=width,height:format=duration', '-of', 'json', inputPath], { timeout: FRAME_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 16_384 });
     const metadata = JSON.parse(stdout);
     const width = Number(metadata.streams?.[0]?.width), height = Number(metadata.streams?.[0]?.height);
     if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0 ||
@@ -170,10 +244,12 @@ export async function reviewPublicVideo(inputPath: string, visibility: string): 
     const offsets = videoSampleSeconds(Number(metadata.format?.duration));
     expected = offsets.length;
     for (const at of offsets) {
+      const left = deadline - Date.now();
+      if (left <= 0) throw Error('the video took too long to read');
       const frame = await exec(ffmpeg, withLocalInputsOnly(['-hide_banner', '-loglevel', 'error', '-nostdin',
         '-threads', '1', '-ss', at.toFixed(6), '-i', inputPath, '-map', '0:v:0', '-an', '-sn', '-dn',
         '-frames:v', '1', '-vf', `scale=${SIDE}:${SIDE}:flags=bilinear`, '-pix_fmt', 'rgb24', '-threads', '1', '-f', 'rawvideo', 'pipe:1']),
-        { encoding: 'buffer', timeout: 3000, killSignal: 'SIGKILL', maxBuffer: FRAME_BYTES + 16_384 });
+        { encoding: 'buffer', timeout: Math.min(FRAME_TIMEOUT_MS, left), killSignal: 'SIGKILL', maxBuffer: FRAME_BYTES + 16_384 });
       if (frame.stdout.byteLength !== FRAME_BYTES) throw Error('Incomplete sampled video frame');
       yield { at, rgb: frame.stdout };
     }

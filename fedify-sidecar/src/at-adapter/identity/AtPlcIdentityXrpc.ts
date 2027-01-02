@@ -9,6 +9,7 @@
  *   POST /xrpc/com.atproto.identity.signPlcOperation
  *        { token?, rotationKeys?, alsoKnownAs?, verificationMethods?, services? } -> { operation }
  *   POST /xrpc/com.atproto.identity.submitPlcOperation  { operation }   -> (no body)
+ *   POST /xrpc/com.atproto.identity.updateHandle  { handle }                -> (no body)
  *   GET  /xrpc/com.atproto.identity.getRecommendedDidCredentials
  *        -> { rotationKeys?, alsoKnownAs?, verificationMethods?, services? }
  *
@@ -20,6 +21,8 @@
  *    ScopeMissingError);
  *  - submitPlcOperation takes any legacy session, app passwords included, and
  *    an OAuth token with `identity:*`;
+ *  - updateHandle ("I have my own domain" in Bluesky's app) takes any legacy
+ *    session, and an OAuth token with `identity:handle` or `identity:*`;
  *  - getRecommendedDidCredentials takes any authenticated session.
  *
  * The work is ActivityPods' (services/atproto-plc-identity.service.mts): it
@@ -37,6 +40,7 @@ export const AT_PLC_IDENTITY_POST_ROUTES = [
   '/xrpc/com.atproto.identity.requestPlcOperationSignature',
   '/xrpc/com.atproto.identity.signPlcOperation',
   '/xrpc/com.atproto.identity.submitPlcOperation',
+  '/xrpc/com.atproto.identity.updateHandle',
 ] as const;
 
 export const AT_PLC_IDENTITY_GET_ROUTES = [
@@ -47,6 +51,8 @@ export const AT_POD_PLC_IDENTITY_PATH = '/api/internal/atproto-identity/plc';
 
 /** The OAuth permissions that grant the identity methods (atproto permission spec: identity:* ). */
 const IDENTITY_SCOPES = new Set(['identity:*', 'identity?attr=*']);
+/** Those that grant a change of handle alone. */
+const HANDLE_SCOPES = new Set([...IDENTITY_SCOPES, 'identity:handle', 'identity?attr=handle']);
 
 export interface AtPlcIdentityResult {
   status: number;
@@ -60,9 +66,12 @@ export interface AtPodPlcAnswer {
   body: Record<string, unknown>;
 }
 
+/** The last part of the internal route's path. */
+export type AtPodPlcMethod = 'request-signature' | 'sign' | 'submit' | 'recommended' | 'update-handle';
+
 export interface AtPodPlcIdentityClient {
   call(
-    method: 'request-signature' | 'sign' | 'submit' | 'recommended',
+    method: AtPodPlcMethod,
     payload: Record<string, unknown>,
   ): Promise<AtPodPlcAnswer>;
 }
@@ -91,7 +100,7 @@ export class HttpAtPodPlcIdentityClient implements AtPodPlcIdentityClient {
   }
 
   async call(
-    method: 'request-signature' | 'sign' | 'submit' | 'recommended',
+    method: AtPodPlcMethod,
     payload: Record<string, unknown>,
   ): Promise<AtPodPlcAnswer> {
     const response = await this.fetchImpl(new URL(`${AT_POD_PLC_IDENTITY_PATH}/${method}`, this.base).toString(), {
@@ -132,6 +141,7 @@ const USER_FACING_SERVER_ERRORS = new Set([
   'ATPROTO_PLC_SUBMISSION_DISABLED',
   'PLC_DIRECTORY_UNAVAILABLE',
   'PLC_AUDIT_LOG_INVALID',
+  'ATPROTO_HANDLE_NOT_PROVEN',
 ]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -178,6 +188,16 @@ export class AtPlcIdentityXrpc {
           return xrpcError(400, 'InvalidRequest', 'Input must have the property "operation"');
         }
         return this.forward('submit', { ...caller, operation: input['operation'] }, () => ({ status: 200 }));
+      }
+      case '/xrpc/com.atproto.identity.updateHandle': {
+        if (session.oauthScopes && !session.oauthScopes.some((scope) => HANDLE_SCOPES.has(scope))) {
+          return xrpcError(403, 'ScopeMissingError', 'Missing required scope "identity:handle"');
+        }
+        const handle = isPlainObject(input) ? input['handle'] : undefined;
+        if (typeof handle !== 'string' || !handle || handle.length > 253) {
+          return xrpcError(400, 'InvalidRequest', 'Input must have the property "handle"');
+        }
+        return this.forward('update-handle', { ...caller, handle }, () => ({ status: 200 }));
       }
       case '/xrpc/com.atproto.identity.getRecommendedDidCredentials':
         return this.forward('recommended', caller, (answer) => ({
@@ -232,7 +252,7 @@ export class AtPlcIdentityXrpc {
   }
 
   private async forward(
-    method: 'request-signature' | 'sign' | 'submit' | 'recommended',
+    method: AtPodPlcMethod,
     payload: Record<string, unknown>,
     onSuccess: (answer: Record<string, unknown>) => AtPlcIdentityResult,
   ): Promise<AtPlcIdentityResult> {

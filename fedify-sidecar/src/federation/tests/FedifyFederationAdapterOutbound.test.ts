@@ -17,6 +17,7 @@ import { MemoryKvStore } from "@fedify/fedify";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { request } from "undici";
 import { createFedifyAdapter } from "../FedifyFederationAdapter.js";
+import { MAX_ACCEPTED_RETRY_AFTER_MS, RETRY_AFTER_EXCEEDS_POLICY_MS } from "../../utils/http-retry-after.js";
 
 function makeAdapter(overrides: Record<string, unknown> = {}) {
   return createFedifyAdapter(
@@ -119,6 +120,30 @@ describe("FedifyFederationAdapter outbound delivery", () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
+  it("sends the RFC 9421 Signature-Input and Content-Digest a signing answer carries", async () => {
+    vi.mocked(request).mockResolvedValue({ statusCode: 202, headers: {}, body: makeBody("") } as never);
+    const adapter = makeAdapter();
+    const input = makeDeliveryInput({
+      signHttpRequest: vi.fn().mockResolvedValue({
+        ok: true,
+        signedHeaders: {
+          date: "Sun, 05 Apr 2026 12:00:00 GMT",
+          signature: "sig1=:abc=:",
+          signatureInput: 'sig1=("@method" "@target-uri" "content-digest");created=1;keyid="k"',
+          contentDigest: "sha-256=:xyz=:",
+          digest: "SHA-256=xyz=",
+        },
+      }),
+    });
+    await adapter.deliverOutbound(input);
+    const headers = (vi.mocked(request).mock.calls[0]![1] as { headers: Record<string, string> }).headers;
+    expect(headers).toMatchObject({
+      signature: "sig1=:abc=:",
+      "signature-input": 'sig1=("@method" "@target-uri" "content-digest");created=1;keyid="k"',
+      "content-digest": "sha-256=:xyz=:",
+    });
+  });
+
   it("does not POST if the APDM deadline expires during ActivityPods signing", async () => {
     const adapter = makeAdapter();
     const deadlineError = new Error("APDM outbound residence expired");
@@ -215,6 +240,31 @@ describe("FedifyFederationAdapter outbound delivery", () => {
       retryAfterMs: 7_000,
       responseBody: "slow down",
     });
+  });
+
+  it.each([
+    ["7200", 7_200_000], ["43200", MAX_ACCEPTED_RETRY_AFTER_MS], ["43201", RETRY_AFTER_EXCEEDS_POLICY_MS],
+    ["7200junk", undefined], ["3.5", undefined], ["-1", undefined],
+  ] as const)("uses the same strict origin floor for actual adapter response %s", async (header, expected) => {
+    vi.mocked(request).mockResolvedValue({
+      statusCode: 429, headers: { "retry-after": header }, body: makeBody("slow down"),
+    } as never);
+    const input = makeDeliveryInput();
+    const result = await makeAdapter().deliverOutbound(input);
+    expect(result).toMatchObject({ success: false, statusCode: 429, permanent: false });
+    expect(result.retryAfterMs).toBe(expected);
+    expect(input.signHttpRequest).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not schedule a permanent response even if it contains a long Retry-After", async () => {
+    vi.mocked(request).mockResolvedValue({
+      statusCode: 410, headers: { "retry-after": "7200" }, body: makeBody("gone"),
+    } as never);
+    const result = await makeAdapter().deliverOutbound(makeDeliveryInput());
+    expect(result).toMatchObject({ success: false, statusCode: 410, permanent: true });
+    expect(result.retryAfterMs).toBeUndefined();
+    expect(request).toHaveBeenCalledTimes(1);
   });
 
   it("rejects unsafe target inbox URLs before signing or network delivery", async () => {

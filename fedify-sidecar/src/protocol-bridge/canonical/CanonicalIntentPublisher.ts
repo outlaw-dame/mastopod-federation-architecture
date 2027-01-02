@@ -69,12 +69,16 @@ export function serializeCanonicalIntent(intent: CanonicalIntent): CanonicalV1Ev
 }
 
 function serializeIntent(intent: CanonicalIntent): CanonicalV1Event {
+  // Who reported something, and in what words, stays in the moderation case on the Pod. This log is kept for a month
+  // and copied to a search index; those who pass a report on read the case itself.
+  const source: Partial<CanonicalIntent["sourceAccountRef"]> =
+    intent.kind === "ReportCreate" ? {} : intent.sourceAccountRef;
   const actor: CanonicalV1ActorRef = {
-    canonicalAccountId: intent.sourceAccountRef.canonicalAccountId ?? null,
-    did: intent.sourceAccountRef.did ?? null,
-    webId: intent.sourceAccountRef.webId ?? null,
-    activityPubActorUri: intent.sourceAccountRef.activityPubActorUri ?? null,
-    handle: intent.sourceAccountRef.handle ?? null,
+    canonicalAccountId: source.canonicalAccountId ?? null,
+    did: source.did ?? null,
+    webId: source.webId ?? null,
+    activityPubActorUri: source.activityPubActorUri ?? null,
+    handle: source.handle ?? null,
   };
 
   const base: CanonicalV1Event = {
@@ -103,6 +107,8 @@ function serializeIntent(intent: CanonicalIntent): CanonicalV1Event {
     intent.kind === "ReactionRemove" ||
     intent.kind === "ShareAdd" ||
     intent.kind === "ShareRemove" ||
+    intent.kind === "PinAdd" ||
+    intent.kind === "PinRemove" ||
     intent.kind === "ReportCreate" ||
     ((intent.kind === "FollowAdd" || intent.kind === "FollowRemove") && Boolean(intent.targetObject))
   ) {
@@ -160,7 +166,7 @@ function serializeIntent(intent: CanonicalIntent): CanonicalV1Event {
       subjectKind: intent.subject.kind,
       authoritativeProtocol: intent.subject.authoritativeProtocol,
       reasonType: intent.reasonType,
-      reason: intent.reason ?? null,
+      reason: null,
       evidence: (intent.evidenceObjectRefs ?? []).map((ref) => ({
         canonicalObjectId: ref.canonicalObjectId,
         atUri: ref.atUri ?? null,
@@ -187,6 +193,22 @@ function serializeIntent(intent: CanonicalIntent): CanonicalV1Event {
     if (mentionActorUris.length > 0) {
       base.mentions = [...new Set(mentionActorUris)];
     }
+
+    // The reply parent's and the quoted post's owners are notified too (a plain
+    // Bluesky reply carries no mention of the author it answers).
+    const toRef = (ref: typeof intent.inReplyTo): CanonicalV1ObjectRef | undefined =>
+      ref
+        ? {
+            canonicalObjectId: ref.canonicalObjectId,
+            atUri: ref.atUri ?? null,
+            activityPubObjectId: ref.activityPubObjectId ?? null,
+            canonicalUrl: ref.canonicalUrl ?? null,
+          }
+        : undefined;
+    const inReplyTo = toRef(intent.inReplyTo);
+    const quoteOf = toRef(intent.quoteOf);
+    if (inReplyTo) base.inReplyTo = inReplyTo;
+    if (quoteOf) base.quoteOf = quoteOf;
   }
 
   const content = buildContentSummary(intent);
@@ -198,6 +220,7 @@ function serializeIntent(intent: CanonicalIntent): CanonicalV1Event {
 }
 
 function resolvePartitionKey(intent: CanonicalIntent): string {
+  if (intent.kind === "ReportCreate") return intent.canonicalIntentId;
   return (
     intent.sourceAccountRef.activityPubActorUri ??
     intent.sourceAccountRef.did ??

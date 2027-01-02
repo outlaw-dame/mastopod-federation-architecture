@@ -34,6 +34,8 @@ export interface PublicContentDocument {
   };
 
   text: string;                       // normalized plaintext
+  /** text after Unicode NFKC, where that differs; for matching only. */
+  searchText?: string | null;
   contentKind?: 'post' | 'article';
   title?: string;
   summary?: string;
@@ -84,6 +86,15 @@ export interface PublicContentDocument {
    * copy's content until the original arrives from its own server.
    */
   bridge?: PublicContentBridge;
+
+  /** Searchable by the post's own searchableBy: stays when its author turns account search off. */
+  searchableByPost?: boolean;
+
+  /**
+   * Its author is out of search, so only a lookup by hashtag may return it.
+   * Every other query must leave it out (search/queries/HashtagOnlyPosts.ts).
+   */
+  hashtagOnly?: boolean;
 
   isDeleted: boolean;
   indexedAt: string;

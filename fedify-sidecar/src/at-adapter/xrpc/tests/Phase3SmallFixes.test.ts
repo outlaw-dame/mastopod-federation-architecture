@@ -13,6 +13,15 @@ import type { PodRepoClient } from '../../repo/PodRepoClient.js';
 import type { HandleResolutionReader } from '../../identity/HandleResolutionReader.js';
 
 describe('describeServer', () => {
+  it('always names the server by DID, which the lexicon requires and the Bluesky app checks', async () => {
+    const config = { hostname: 'PDS.Example.Social', inviteCodeRequired: false, acceptsNewAccounts: false };
+    expect((await new ServerDescribeServerRoute(config).handle()).body.did).toBe('did:web:pds.example.social');
+    expect((await new ServerDescribeServerRoute({ ...config, hostname: 'localhost:8080' }).handle()).body.did)
+      .toBe('did:web:localhost%3A8080');
+    expect((await new ServerDescribeServerRoute({ ...config, did: 'did:web:other.example' }).handle()).body.did)
+      .toBe('did:web:other.example');
+  });
+
   it('advertises the handle domains with a leading dot, defaulting to the PDS hostname', async () => {
     expect(parseAvailableUserDomains(undefined, 'staging.memorysns.social')).toEqual(['.staging.memorysns.social']);
     expect(parseAvailableUserDomains('', 'PDS.Example.Social')).toEqual(['.pds.example.social']);

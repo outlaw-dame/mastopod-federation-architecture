@@ -92,22 +92,49 @@ export class OAuthGrantStore {
   }
 }
 
+// Writes a renewal token unless its family has been revoked, in one step, so a renewal that started before a
+// revocation cannot add a live token to the family after the revocation has scanned it.
+const PUT_UNLESS_FAMILY_REVOKED = `
+if redis.call('EXISTS', KEYS[3]) == 1 then
+  return 0
+end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+redis.call('SADD', KEYS[2], KEYS[1])
+redis.call('EXPIRE', KEYS[2], ARGV[2])
+return 1
+`;
+
 export class OAuthRefreshTokenStore {
   constructor(
     private readonly redis: Redis,
     private readonly keyPrefix = 'at:oauth:refresh',
     private readonly familyPrefix = 'at:oauth:refresh-family',
+    private readonly revokedFamilyPrefix = 'at:oauth:refresh-family-revoked',
+    // As long as any renewal token of a family can live (the server's 30-day refresh lifetime).
+    private readonly revokedFamilyTtlSec = 60 * 60 * 24 * 30,
   ) {}
 
-  async put(record: OAuthRefreshTokenRecord): Promise<void> {
+  /** Stores a renewal token. Returns false, and stores nothing, if its family was revoked meanwhile. */
+  async put(record: OAuthRefreshTokenRecord): Promise<boolean> {
     const ttlSec = Math.max(1, record.expiresAtEpochSec - Math.floor(Date.now() / 1000));
     const key = `${this.keyPrefix}:${record.refreshTokenId}`;
     const familyKey = `${this.familyPrefix}:${record.familyId}`;
-    await this.redis.multi()
-      .set(key, JSON.stringify(record), 'EX', ttlSec)
-      .sadd(familyKey, key)
-      .expire(familyKey, ttlSec)
-      .exec();
+    const revokedKey = `${this.revokedFamilyPrefix}:${record.familyId}`;
+    const stored = await this.redis.eval(
+      PUT_UNLESS_FAMILY_REVOKED,
+      3,
+      key,
+      familyKey,
+      revokedKey,
+      JSON.stringify(record),
+      String(ttlSec),
+    );
+    return Number(stored) === 1;
+  }
+
+  /** Whether the whole family was revoked (the marker outlives every token of it). */
+  async isFamilyRevoked(familyId: string): Promise<boolean> {
+    return (await this.redis.exists(`${this.revokedFamilyPrefix}:${familyId}`)) === 1;
   }
 
   async get(tokenId: string): Promise<OAuthRefreshTokenRecord | null> {
@@ -129,6 +156,8 @@ export class OAuthRefreshTokenStore {
 
   async revokeFamily(familyId: string, revokedAtEpochSec: number): Promise<void> {
     const familyKey = `${this.familyPrefix}:${familyId}`;
+    // The marker first: from here on no new token joins the family (put), so the scan below misses none.
+    await this.redis.set(`${this.revokedFamilyPrefix}:${familyId}`, String(revokedAtEpochSec), 'EX', this.revokedFamilyTtlSec);
     let cursor = '0';
 
     do {
@@ -164,7 +193,7 @@ export class OAuthRefreshTokenStore {
           const ttlSec = Math.max(1, parsed.expiresAtEpochSec - now);
           tx.set(
             tokenKey,
-            JSON.stringify({ ...parsed, revokedAtEpochSec }),
+            JSON.stringify({ ...parsed, revokedAtEpochSec, familyRevoked: true }),
             'EX',
             ttlSec,
           );

@@ -31,6 +31,7 @@
  * Ref: https://atproto.com/specs/xrpc
  */
 
+import type { Readable } from 'node:stream';
 import type { AtBlobLifecycle } from '../blob/AtBlobLifecycle.js';
 import { SyncListBlobsRoute } from './routes/SyncListBlobsRoute.js';
 import { RepoUploadBlobRoute } from './routes/RepoUploadBlobRoute.js';
@@ -40,7 +41,7 @@ import { isExternalAtprotoBinding } from '../identity/ExternalAccountMode.js';
 import { PodRepoRecordReader, type AtRecordReader } from '../repo/AtRecordReader.js';
 import type { PodRepoClient } from '../repo/PodRepoClient.js';
 import type { AtprotoRepositoryReadiness } from '../repo/AtprotoRepositoryReadiness.js';
-import type { AtBlobStore } from '../blob/AtBlobStore.js';
+import { AT_BLOB_MAX_BYTES, type AtBlobStore } from '../blob/AtBlobStore.js';
 import { HandleResolutionReader } from '../identity/HandleResolutionReader.js';
 import { AtFirehoseSubscriptionManager } from '../firehose/AtFirehoseSubscriptionManager.js';
 import type { IdentityBindingRepository } from '../../core-domain/identity/IdentityBindingRepository.js';
@@ -52,7 +53,7 @@ import { SyncGetRepoStatusRoute } from './routes/SyncGetRepoStatusRoute.js';
 import { SyncGetRecordRoute } from './routes/SyncGetRecordRoute.js';
 import { RepoGetRecordRoute } from './routes/RepoGetRecordRoute.js';
 import { RepoListRecordsRoute } from './routes/RepoListRecordsRoute.js';
-import { IdentityResolveHandleRoute } from './routes/IdentityResolveHandleRoute.js';
+import { IdentityResolveHandleRoute, type OutsideHandleLookup } from './routes/IdentityResolveHandleRoute.js';
 import { SubscribeReposRoute } from './routes/SubscribeReposRoute.js';
 import { PodRepoRevLookup } from './middleware/AtRepoRevHeader.js';
 import { mapToXrpcError, XrpcErrors } from './middleware/XrpcErrorMapper.js';
@@ -64,6 +65,7 @@ import {
 import { ServerCreateSessionRoute } from './routes/ServerCreateSessionRoute.js';
 import { ServerRefreshSessionRoute } from './routes/ServerRefreshSessionRoute.js';
 import { RepoCreateRecordRoute } from './routes/RepoCreateRecordRoute.js';
+import { RepoApplyWritesRoute } from './routes/RepoApplyWritesRoute.js';
 import { RepoPutRecordRoute } from './routes/RepoPutRecordRoute.js';
 import { RepoDeleteRecordRoute } from './routes/RepoDeleteRecordRoute.js';
 import { RepoDescribeRepoRoute, type DidDocumentLookup } from './routes/RepoDescribeRepoRoute.js';
@@ -87,11 +89,16 @@ export interface AtXrpcServerDeps {
   blobLifecycle?: AtBlobLifecycle;
   /** Account status for blob serving; suspended, taken-down and deactivated repos serve no blobs. */
   accountStatus?: (did: string) => Promise<AtAccountStatus | null>;
+  /** getBlob: the public copy of a referenced image or video, answered with a 307 (AT_BLOB_GETBLOB_REDIRECT). */
+  blobPublicUrl?: (cid: string, mimeType: string) => Promise<string | null>;
+  blobRedirectToPublicCopy?: boolean;
   /** uploadBlob size cap (bytes). */
   uploadBlobMaxBytes?: number;
   /** Refuse uploads that carry location metadata (default true). */
   rejectLocationMetadata?: boolean;
   handleResolutionReader: HandleResolutionReader;
+  /** Looks up handles of accounts that aren't here. */
+  lookUpOutsideHandle?: OutsideHandleLookup;
   firehoseSubscriptions: AtFirehoseSubscriptionManager;
   /** Optional: enables handleIsCorrect round-trip in describeRepo */
   identityRepo?: IdentityBindingRepository;
@@ -160,6 +167,7 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
   private readonly createSessionRoute: ServerCreateSessionRoute | null;
   private readonly refreshSessionRoute: ServerRefreshSessionRoute | null;
   private readonly createRecordRoute: RepoCreateRecordRoute | null;
+  private readonly applyWritesRoute: RepoApplyWritesRoute | null;
   private readonly putRecordRoute: RepoPutRecordRoute | null;
   private readonly deleteRecordRoute: RepoDeleteRecordRoute | null;
   private readonly describeRepoRoute: RepoDescribeRepoRoute | null;
@@ -190,6 +198,8 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
           handleResolutionReader: deps.handleResolutionReader,
           ...(deps.blobLifecycle ? { blobLifecycle: deps.blobLifecycle } : {}),
           ...(deps.accountStatus ? { accountStatus: deps.accountStatus } : {}),
+          ...(deps.blobPublicUrl ? { publicUrl: deps.blobPublicUrl } : {}),
+          ...(deps.blobRedirectToPublicCopy !== undefined ? { redirectToPublicCopy: deps.blobRedirectToPublicCopy } : {}),
         })
       : null;
 
@@ -204,7 +214,7 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
     this.uploadBlobRoute = deps.blobLifecycle
       ? new RepoUploadBlobRoute({
           blobLifecycle: deps.blobLifecycle,
-          maxBytes: deps.uploadBlobMaxBytes ?? 100 * 1024 * 1024,
+          maxBytes: deps.uploadBlobMaxBytes ?? AT_BLOB_MAX_BYTES,
           rejectLocationMetadata: deps.rejectLocationMetadata ?? true,
           isExternalAccount: async (auth) => {
             const binding = deps.identityRepo ? await deps.identityRepo.getByCanonicalAccountId(auth.canonicalAccountId) : null;
@@ -232,7 +242,8 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
     );
 
     this.resolveHandleRoute = new IdentityResolveHandleRoute(
-      deps.handleResolutionReader
+      deps.handleResolutionReader,
+      deps.lookUpOutsideHandle,
     );
 
     this.subscribeReposRoute = new SubscribeReposRoute(
@@ -256,6 +267,13 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
 
     this.createRecordRoute = deps.writeGateway
       ? new RepoCreateRecordRoute(
+          deps.writeGateway,
+          deps.identityRepo
+        )
+      : null;
+
+    this.applyWritesRoute = deps.writeGateway
+      ? new RepoApplyWritesRoute(
           deps.writeGateway,
           deps.identityRepo
         )
@@ -300,14 +318,15 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
     method: string,
     path: string,
     query: Record<string, string | undefined>,
-    clientIp?: string
+    clientIp?: string,
+    options: { head?: boolean } = {}
   ): Promise<{ status: number; headers: Record<string, string>; body: any }> {
     try {
       // TODO (Phase 5): Implement rate limiting middleware here.
       // E.g., check rateLimitStore.increment(clientIp, path)
       // If exceeded, throw XrpcErrors.rateLimitExceeded()
       
-      let result: { headers: Record<string, string>; body: any };
+      let result: { status?: number; headers: Record<string, string>; body: any };
       const did = query["did"] as string | undefined;
       const since = query["since"] as string | undefined;
       const cid = query["cid"] as string | undefined;
@@ -347,7 +366,7 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
             body: { error: 'MethodNotImplemented', message: 'Blob reads are not configured' }
           };
         }
-        result = await this.getBlobRoute.handle(did as string, cid as string);
+        result = await this.getBlobRoute.handle(did as string, cid as string, { head: options.head === true });
 
       } else if (method === 'GET' && path === '/xrpc/com.atproto.sync.listBlobs') {
         if (!this.listBlobsRoute) {
@@ -394,7 +413,7 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
       }
 
       return {
-        status: 200,
+        status: result.status ?? 200,
         headers: { ...SECURITY_HEADERS, ...result.headers },
         body: result.body
       };
@@ -429,6 +448,12 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
           return { status: 501, headers: { ...SECURITY_HEADERS }, body: { error: 'MethodNotImplemented', message: 'Write endpoints not configured' } };
         }
         result = await this.createRecordRoute.handle(body, auth);
+
+      } else if (method === 'POST' && path === '/xrpc/com.atproto.repo.applyWrites') {
+        if (!this.applyWritesRoute) {
+          return { status: 501, headers: { ...SECURITY_HEADERS }, body: { error: 'MethodNotImplemented', message: 'Write endpoints not configured' } };
+        }
+        result = await this.applyWritesRoute.handle(body, auth);
 
       } else if (method === 'POST' && path === '/xrpc/com.atproto.repo.putRecord') {
         if (!this.putRecordRoute) {
@@ -481,15 +506,16 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
 
   /** com.atproto.repo.uploadBlob: the raw body is the blob. */
   async handleUploadBlob(
-    body: Buffer | undefined,
+    body: Readable | undefined,
     contentType: string | undefined,
-    auth: AtSessionContext
+    auth: AtSessionContext,
+    contentLength?: number
   ): Promise<{ status: number; headers: Record<string, string>; body: any }> {
     if (!this.uploadBlobRoute) {
       return { status: 501, headers: { ...SECURITY_HEADERS }, body: { error: 'MethodNotImplemented', message: 'Blob uploads not configured' } };
     }
     try {
-      const result = await this.uploadBlobRoute.handle(body, contentType, auth);
+      const result = await this.uploadBlobRoute.handle(body, contentType, auth, contentLength);
       return { status: 200, headers: { ...SECURITY_HEADERS, ...result.headers }, body: result.body };
     } catch (err) {
       const mapped = mapToXrpcError(err);

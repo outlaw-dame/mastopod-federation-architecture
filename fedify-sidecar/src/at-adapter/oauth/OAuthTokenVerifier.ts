@@ -3,7 +3,9 @@ import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import type { OAuthTokenPayload, OAuthTokenVerifyResult } from './OAuthTypes.js';
 import { OAuthAsKeyManager } from './OAuthAsKeyManager.js';
 import { DpopVerifier } from './DpopVerifier.js';
+import { parseAuthorizationHeader } from './oauthAuthorizationHeader.js';
 import { resolveOAuthPdsAccess, splitOAuthScope } from './OAuthScopePolicy.js';
+import type { SessionRevocationStore } from '../auth/SessionRevocationStore.js';
 
 export interface OAuthTokenVerifierDeps {
   issuer: string;
@@ -11,6 +13,11 @@ export interface OAuthTokenVerifierDeps {
   keyManager: OAuthAsKeyManager;
   dpopVerifier: DpopVerifier;
   nonceFactory: () => Promise<string>;
+  /**
+   * The account-wide sign-out cutoff (auth/SessionRevocationStore). An access token issued at or before it is
+   * refused, so a password reset ends OAuth apps' access at once instead of when their token runs out.
+   */
+  revocationStore?: Pick<SessionRevocationStore, 'cutoffFor'>;
 }
 
 export interface OAuthAccessTokenVerifier {
@@ -31,7 +38,7 @@ export class OAuthTokenVerifier implements OAuthAccessTokenVerifier {
     method: string,
     htu: string,
   ): Promise<OAuthTokenVerifyResult> {
-    const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const bearer = parseAuthorizationHeader(authHeader)?.token ?? '';
     if (!bearer) {
       return { session: null, errorCode: 'invalid_token' };
     }
@@ -100,8 +107,16 @@ export class OAuthTokenVerifier implements OAuthAccessTokenVerifier {
       return { session: null, errorCode: 'invalid_dpop_proof' };
     }
 
+    const canonicalAccountId = typeof payload.act === 'string' ? payload.act : payload.sub;
+    if (this.deps.revocationStore) {
+      const cutoff = await this.deps.revocationStore.cutoffFor(canonicalAccountId);
+      if (cutoff > 0 && !(typeof payload.iat === 'number' && payload.iat > cutoff)) {
+        return { session: null, errorCode: 'invalid_token' };
+      }
+    }
+
     const session: AtSessionContext = {
-      canonicalAccountId: typeof payload.act === 'string' ? payload.act : payload.sub,
+      canonicalAccountId,
       did: payload.sub,
       handle: payload.sub,
       scope: pdsAccess,

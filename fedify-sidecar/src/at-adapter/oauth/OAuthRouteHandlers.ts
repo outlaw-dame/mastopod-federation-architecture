@@ -353,6 +353,17 @@ export function registerOAuthRouteHandlers(app: FastifyInstance, opts: OAuthRout
       if (!session) {
         throw new OAuthError('access_denied', 401, 'Authenticated user session is invalid or expired');
       }
+      // Only the account's own full sign-in may grant an app access. An
+      // app-password session is itself a limited app grant: letting it approve
+      // would let an app widen its own access (for example to DMs or identity).
+      if (session.scope !== 'full') {
+        audit(req, 'oauth.authorize.decision', 'failure', {
+          decision,
+          reason: 'session_not_full',
+          requestUriHash: toHash(requestUri),
+        });
+        throw new OAuthError('access_denied', 403, 'Approving an app requires a full sign-in, not an app password');
+      }
 
       const result = await authorizationServer.authorize({
         requestUri,
@@ -414,6 +425,26 @@ export function registerOAuthRouteHandlers(app: FastifyInstance, opts: OAuthRout
         errorType: error instanceof Error ? error.name : 'unknown',
       });
       return writeOAuthError(reply, error, 'invalid_grant', 400);
+    }
+  });
+
+  // RFC 7009 token revocation: an app signs itself out. The answer is 200 whether or not anything was revoked
+  // (section 2.2), so it reveals nothing about a token; it shares the token endpoint's rate limits.
+  app.post('/oauth/revoke', async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const dimension = typeof body['client_id'] === 'string' ? body['client_id'] : req.ip;
+    if (!(await enforceRateLimit(req, reply, 'token', dimension))) return;
+    try {
+      const clientId = ensureNonEmptyString(body['client_id'], 2048, 'client_id');
+      const token = ensureNonEmptyString(body['token'], 8192, 'token');
+      await authorizationServer.revokeToken(token, clientId);
+      audit(req, 'oauth.token.revoke', 'success', { clientIdHash: toHash(clientId) });
+      return reply.status(200).send({});
+    } catch (error) {
+      audit(req, 'oauth.token.revoke', 'failure', {
+        errorType: error instanceof Error ? error.name : 'unknown',
+      });
+      return writeOAuthError(reply, error, 'invalid_request', 400);
     }
   });
 

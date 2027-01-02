@@ -14,12 +14,12 @@
 import { AtRecordReader } from '../../repo/AtRecordReader.js';
 import { HandleResolutionReader } from '../../identity/HandleResolutionReader.js';
 import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
+// The same collections the write routes take, so a record any app wrote can be read and deleted again.
+import { isValidCollection, isValidRecordKey } from '../../writes/UnprojectedRecordWriteGateway.js';
 import { RepoRevLookup, withRepoRevHeader } from '../middleware/AtRepoRevHeader.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
 import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
 
-const NSID_RE = /^[a-zA-Z][a-zA-Z0-9-]*(\.[a-zA-Z][a-zA-Z0-9-]*){1,}$/;
-const CURSOR_RE = /^[a-zA-Z0-9_-]{1,512}$/;
 
 const MAX_LIMIT = 100;
 const DEFAULT_LIMIT = 50;
@@ -44,7 +44,7 @@ export class RepoListRecordsRoute {
     if (!collection?.trim()) throw XrpcErrors.invalidRequest('collection parameter is required');
 
     const trimmedCollection = collection.trim();
-    if (!NSID_RE.test(trimmedCollection)) {
+    if (!isValidCollection(trimmedCollection)) {
       throw XrpcErrors.invalidCollection(trimmedCollection);
     }
 
@@ -58,7 +58,7 @@ export class RepoListRecordsRoute {
     }
 
     // 3. Validate cursor.
-    if (cursor !== undefined && cursor !== '' && !CURSOR_RE.test(cursor)) {
+    if (cursor !== undefined && cursor !== '' && !isValidRecordKey(cursor)) {
       throw XrpcErrors.invalidCursor(cursor);
     }
 

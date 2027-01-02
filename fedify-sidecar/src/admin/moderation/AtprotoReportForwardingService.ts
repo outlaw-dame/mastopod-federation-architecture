@@ -267,7 +267,9 @@ export class AtprotoReportForwardingService {
         };
       }
 
-      if (!forwardingError.retryable) {
+      // The other server's fault, even one that may pass: the report is marked failed, and the Pod asks again later.
+      // Throwing would hold every later report behind this one until that server answers.
+      if (error instanceof AtprotoReportForwardingError) {
         await this.patchAtprotoForwarding(caseRecord, {
           status: "failed",
           canonicalIntentId: event.canonicalIntentId,

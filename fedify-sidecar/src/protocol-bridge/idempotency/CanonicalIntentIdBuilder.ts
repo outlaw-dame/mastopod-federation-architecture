@@ -44,6 +44,8 @@ function normalizedTarget(intent: CanonicalIntentDraft | CanonicalIntent): strin
     case "ReactionRemove":
     case "ShareAdd":
     case "ShareRemove":
+    case "PinAdd":
+    case "PinRemove":
       return canonicalObjectIdentityKey(intent.object);
     case "FollowAdd":
     case "FollowRemove":
@@ -108,6 +110,8 @@ function normalizedContentDigest(intent: CanonicalIntentDraft | CanonicalIntent)
         .digest("hex");
     case "ShareAdd":
     case "ShareRemove":
+    case "PinAdd":
+    case "PinRemove":
       return canonicalObjectIdentityKey(intent.object);
     case "FollowAdd":
     case "FollowRemove":

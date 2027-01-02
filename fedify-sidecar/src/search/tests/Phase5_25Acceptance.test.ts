@@ -90,7 +90,8 @@ describe('Phase 5.25 Acceptance Tests', () => {
           type: 'Note',
           id: 'post1',
           content: 'Hello world',
-          to: ['as:Public']
+          to: ['as:Public'],
+          searchableBy: 'as:Public'
         }
       }
     });
@@ -240,7 +241,8 @@ describe('Phase 5.25 Acceptance Tests', () => {
           type: 'Note',
           id: 'post5',
           content: 'Enrich me',
-          to: ['as:Public']
+          to: ['as:Public'],
+          searchableBy: 'as:Public'
         }
       }
     });
@@ -287,7 +289,8 @@ describe('Phase 5.25 Acceptance Tests', () => {
           type: 'Note',
           id: 'https://ap.example.com/posts/post6',
           content: 'Remote content',
-          to: ['as:Public']
+          to: ['as:Public'],
+          searchableBy: 'as:Public'
         }
       }
     });

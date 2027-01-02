@@ -16,6 +16,7 @@
  */
 
 import { rawBlobCidFromSha256Hex, sha256Hex, sha256HexFromRawBlobCid } from './BlobCid.js';
+import { blobSourceBytes, isSpooledBlob, sendSpooledBlob, type BlobSource, type SpooledBlob } from './SpooledBlob.js';
 import { logger } from '../../utils/logger.js';
 
 export interface AtBlobRef {
@@ -31,6 +32,9 @@ export interface StoredBlobMetadata {
   mimeType: string;
   size: number;
   createdAt: string;
+  /** The picture's size, when the pipeline that made it said so (never stored). */
+  width?: number;
+  height?: number;
 }
 
 export interface PutBlobOptions {
@@ -48,7 +52,7 @@ export type AtBlobRenditionProfile = 'post-image' | 'external-thumb' | 'profile-
 
 export interface AtBlobStore {
   /** Stores the exact bytes. The returned MIME type may be the sniffed one. */
-  putBlob(did: string, bytes: Uint8Array, mimeType: string, options?: PutBlobOptions): Promise<StoredBlobMetadata>;
+  putBlob(did: string, source: BlobSource, mimeType: string, options?: PutBlobOptions): Promise<StoredBlobMetadata>;
   getBlob(did: string, cid: string): Promise<Uint8Array | null>;
   getBlobMetadata(did: string, cid: string): Promise<StoredBlobMetadata | null>;
   /** Drops this DID's metadata for a blob (the lifecycle decides when). */
@@ -63,9 +67,20 @@ export interface AtBlobStore {
     source: { bytes: Uint8Array; mimeType: string } | { sha256: string; mimeType: string },
     profile: AtBlobRenditionProfile
   ): Promise<StoredBlobMetadata>;
+  /**
+   * The same for a file on one of our own Pods, by its address: the pipeline reads it from the Pod and picks the
+   * profile. `presentation` is "gif" for a GIF, which becomes a video. Null when there is no such file.
+   */
+  preparePodFile?(did: string, sourceUrl: string): Promise<(StoredBlobMetadata & { presentation?: 'gif' }) | null>;
   /** Public CDN URL of a blob's bytes, when the store has one. */
   publicUrl?(cid: string, mimeType: string): Promise<string | null>;
 }
+
+/** 99 MB, the media pipeline's limit and mastodon.social's for video. */
+export const AT_BLOB_MAX_BYTES = 99 * 1024 * 1024;
+
+/** Transcoding a video may take the pipeline up to its own two-minute limit. */
+const VIDEO_PREPARE_TIMEOUT_MS = 150_000;
 
 /** The byte store refused the media; `code` says why. */
 export class BlobRejectedError extends Error {
@@ -79,7 +94,8 @@ export class BlobRejectedError extends Error {
 export class DefaultAtBlobStore implements AtBlobStore {
   private blobs = new Map<string, { bytes: Uint8Array; meta: StoredBlobMetadata }>();
 
-  async putBlob(did: string, bytes: Uint8Array, mimeType: string): Promise<StoredBlobMetadata> {
+  async putBlob(did: string, source: BlobSource, mimeType: string): Promise<StoredBlobMetadata> {
+    const bytes = await blobSourceBytes(source);
     const cid = rawBlobCidFromSha256Hex(sha256Hex(bytes));
 
     const meta: StoredBlobMetadata = {
@@ -134,7 +150,8 @@ export class RedisAtBlobStore implements AtBlobStore {
     private readonly keyPrefix = 'at:blob'
   ) {}
 
-  async putBlob(did: string, bytes: Uint8Array, mimeType: string): Promise<StoredBlobMetadata> {
+  async putBlob(did: string, source: BlobSource, mimeType: string): Promise<StoredBlobMetadata> {
+    const bytes = await blobSourceBytes(source);
     const cid = this.generateCid(bytes);
     const createdAt = new Date().toISOString();
     const bytesBase64 = Buffer.from(bytes).toString('base64');
@@ -286,34 +303,37 @@ export class MediaPipelineAtBlobStore implements AtBlobStore {
     this.baseUrl = options.baseUrl.replace(/\/$/, '');
     this.keyPrefix = options.keyPrefix ?? 'at:blob';
     this.timeoutMs = options.timeoutMs ?? 30_000;
-    this.maxBytes = options.maxBytes ?? 100 * 1024 * 1024;
+    this.maxBytes = options.maxBytes ?? AT_BLOB_MAX_BYTES;
     this.retries = options.retries ?? 2;
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
   }
 
-  async putBlob(did: string, bytes: Uint8Array, mimeType: string, options: PutBlobOptions = {}): Promise<StoredBlobMetadata> {
-    if (bytes.byteLength > this.maxBytes) {
+  async putBlob(did: string, source: BlobSource, mimeType: string, options: PutBlobOptions = {}): Promise<StoredBlobMetadata> {
+    const size = isSpooledBlob(source) ? source.size : source.byteLength;
+    if (size > this.maxBytes) {
       throw new BlobRejectedError(`Blob exceeds the ${this.maxBytes}-byte limit`, 'TooLarge');
     }
-    const digest = sha256Hex(bytes);
+    const digest = isSpooledBlob(source) ? source.sha256 : sha256Hex(source);
     const cid = rawBlobCidFromSha256Hex(digest);
 
-    const response = await this.request(`/internal/blobs/${digest}`, {
-      method: 'PUT',
-      headers: {
-        'content-type': mimeType,
-        'x-content-sha256': digest,
-        ...(options.rejectLocationMetadata ? { 'x-reject-location-metadata': '1' } : {}),
-        ...(options.temporary ? { 'x-blob-state': 'temporary' } : {})
-      },
-      body: Buffer.from(bytes)
-    });
+    const headers = {
+      'content-type': mimeType,
+      'x-content-sha256': digest,
+      ...(options.rejectLocationMetadata ? { 'x-reject-location-metadata': '1' } : {}),
+      ...(options.temporary ? { 'x-blob-state': 'temporary' } : {})
+    };
+    const response = await this.request(
+      `/internal/blobs/${digest}`,
+      isSpooledBlob(source)
+        ? { method: 'PUT', headers, file: source }
+        : { method: 'PUT', headers, body: Buffer.from(source.buffer, source.byteOffset, source.byteLength) as unknown as BodyInit }
+    );
     await throwIfRejected(response, cid);
     const stored = (await response.json()) as { sha256?: string; size?: number; mimeType?: string };
-    if (stored.sha256 !== digest || stored.size !== bytes.byteLength) {
+    if (stored.sha256 !== digest || stored.size !== size) {
       throw new Error(`Media pipeline stored different bytes for blob ${cid}`);
     }
-    return this.remember(did, cid, stored.mimeType || mimeType, bytes.byteLength);
+    return this.remember(did, cid, stored.mimeType || mimeType, size);
   }
 
   async prepare(
@@ -321,22 +341,46 @@ export class MediaPipelineAtBlobStore implements AtBlobStore {
     source: { bytes: Uint8Array; mimeType: string } | { sha256: string; mimeType: string },
     profile: AtBlobRenditionProfile
   ): Promise<StoredBlobMetadata> {
+    const timeoutMs = profile === 'post-video' ? Math.max(this.timeoutMs, VIDEO_PREPARE_TIMEOUT_MS) : this.timeoutMs;
     const response = 'bytes' in source
       ? await this.request(`/internal/blobs/prepare?profile=${encodeURIComponent(profile)}`, {
           method: 'POST',
           headers: { 'content-type': source.mimeType },
           body: Buffer.from(source.bytes)
-        })
+        }, timeoutMs)
       : await this.request(
           `/internal/blobs/${source.sha256}/prepare?profile=${encodeURIComponent(profile)}&mimeType=${encodeURIComponent(source.mimeType)}`,
-          { method: 'POST' }
+          { method: 'POST' },
+          timeoutMs
         );
     await throwIfRejected(response, profile);
-    const stored = (await response.json()) as { sha256?: string; size?: number; mimeType?: string };
+    return this.storedRendition(did, await response.json());
+  }
+
+  async preparePodFile(did: string, sourceUrl: string): Promise<(StoredBlobMetadata & { presentation?: 'gif' }) | null> {
+    const response = await this.request('/internal/blobs/prepare-source', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sourceUrl })
+    }, Math.max(this.timeoutMs, VIDEO_PREPARE_TIMEOUT_MS));
+    if (response.status === 404) {
+      await response.arrayBuffer().catch(() => undefined);
+      return null;
+    }
+    await throwIfRejected(response, 'post media');
+    const answer = (await response.json()) as { presentation?: unknown };
+    const meta = await this.storedRendition(did, answer);
+    return answer.presentation === 'gif' ? { ...meta, presentation: 'gif' } : meta;
+  }
+
+  /** Remembers a rendition the pipeline stored for this DID, with its size where the answer has it. */
+  private async storedRendition(did: string, answer: unknown): Promise<StoredBlobMetadata> {
+    const stored = answer as { sha256?: string; size?: number; mimeType?: string; width?: number; height?: number };
     if (!stored.sha256 || !/^[0-9a-f]{64}$/.test(stored.sha256) || typeof stored.size !== 'number' || !stored.mimeType) {
       throw new Error('Media pipeline returned an invalid rendition');
     }
-    return this.remember(did, rawBlobCidFromSha256Hex(stored.sha256), stored.mimeType, stored.size);
+    const meta = await this.remember(did, rawBlobCidFromSha256Hex(stored.sha256), stored.mimeType, stored.size);
+    return isPixels(stored.width) && isPixels(stored.height) ? { ...meta, width: stored.width, height: stored.height } : meta;
   }
 
   async publicUrl(cid: string, mimeType: string): Promise<string | null> {
@@ -444,15 +488,20 @@ export class MediaPipelineAtBlobStore implements AtBlobStore {
     return `${this.keyPrefix}:ref:${did}:${cid}`;
   }
 
-  private async request(path: string, init: RequestInit): Promise<Response> {
+  private async request(
+    path: string,
+    init: Omit<RequestInit, 'headers'> & { headers?: Record<string, string>; file?: SpooledBlob },
+    timeoutMs = this.timeoutMs
+  ): Promise<Response> {
     let lastError: unknown;
     for (let attempt = 0; attempt <= this.retries; attempt += 1) {
       try {
-        const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-          ...init,
-          headers: { ...(init.headers as Record<string, string> | undefined), authorization: `Bearer ${this.options.bearerToken}` },
-          signal: AbortSignal.timeout(this.timeoutMs)
-        });
+        const url = `${this.baseUrl}${path}`;
+        const headers = { ...init.headers, authorization: `Bearer ${this.options.bearerToken}` };
+        const signal = AbortSignal.timeout(timeoutMs);
+        const response = init.file
+          ? await sendSpooledBlob(url, { method: init.method ?? 'PUT', headers, signal }, init.file)
+          : await this.fetchImpl(url, { ...init, headers, signal });
         if (response.status >= 500 && attempt < this.retries) {
           await response.arrayBuffer().catch(() => undefined);
           await delay(attempt);
@@ -472,8 +521,9 @@ export class MediaPipelineAtBlobStore implements AtBlobStore {
 async function throwIfRejected(response: Response, subject: string): Promise<void> {
   if (response.ok) return;
   let error = '';
+  let message: string | undefined;
   try {
-    error = ((await response.json()) as { error?: string }).error ?? '';
+    ({ error = '', message } = (await response.json()) as { error?: string; message?: string });
   } catch {
     // not JSON
   }
@@ -484,6 +534,9 @@ async function throwIfRejected(response: Response, subject: string): Promise<voi
   if (response.status === 415) throw new BlobRejectedError(`Unsupported media type for ${subject}`, 'UnsupportedMediaType');
   if (response.status === 413 || (response.status === 422 && error === 'rendition-too-large')) {
     throw new BlobRejectedError(`Media too large for ${subject}`, 'TooLarge');
+  }
+  if (response.status === 422 && error === 'video-over-limits') {
+    throw new BlobRejectedError(message ?? 'Video is over the size or frame rate limit', 'TooLarge');
   }
   throw new Error(`Media pipeline rejected ${subject}: HTTP ${response.status}`);
 }
@@ -541,3 +594,5 @@ export function createAtBlobStoreFromEnv(
     warning: 'AT blob bytes are stored in Redis; set MEDIA_PIPELINE_BLOB_BASE_URL and MEDIA_PIPELINE_BLOB_TOKEN to store them once in the media bucket'
   };
 }
+
+const isPixels = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value > 0;

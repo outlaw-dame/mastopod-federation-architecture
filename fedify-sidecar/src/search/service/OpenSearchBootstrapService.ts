@@ -18,7 +18,7 @@ export interface OpenSearchBootstrapConfig extends OpenSearchTransportConfig {
   baseRetryDelayMs: number;
   maxRetryDelayMs: number;
   bootstrapTimeoutMs: number;
-  /** Fresh-index codec candidate only; never changes existing index settings. */
+  /** Codec for a freshly created index (Zstd level 1 unless 'default'); never changes an existing index. */
   freshIndexCodec?: 'default' | 'zstd';
 }
 
@@ -26,6 +26,26 @@ type CanonicalIndexMapping = typeof PublicContentMapping | typeof PublicAuthorMa
 
 const CONTENT_INDEX = 'public-content-v1';
 const AUTHOR_INDEX = 'public-author-v1';
+
+/** Retain diagnostic status without logging request metadata, response reasons or credentials. */
+function safeBootstrapFailure(error: unknown): Record<string, unknown> {
+  const meta = typeof error === 'object' && error !== null && 'meta' in error
+    ? error.meta : undefined;
+  const statusCode = typeof meta === 'object' && meta !== null && 'statusCode' in meta
+    ? meta.statusCode : undefined;
+  const body = typeof meta === 'object' && meta !== null && 'body' in meta
+    ? meta.body : undefined;
+  const clusterStatus = typeof body === 'object' && body !== null && 'status' in body
+    ? body.status : undefined;
+  return {
+    error: error instanceof Error && ['ResponseError', 'ConnectionError', 'TimeoutError', 'NoLivingConnectionsError'].includes(error.name)
+      ? error.name : 'OpenSearch request failed',
+    ...(typeof statusCode === 'number' && Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599
+      ? { httpStatus: statusCode } : {}),
+    ...(clusterStatus === 'red' || clusterStatus === 'yellow' || clusterStatus === 'green'
+      ? { clusterStatus } : {}),
+  };
+}
 
 export class OpenSearchBootstrapService {
   private client: OpenSearchNativeClient;
@@ -40,7 +60,6 @@ export class OpenSearchBootstrapService {
     const deadline = Date.now() + this.config.bootstrapTimeoutMs;
 
     logger.info('[OpenSearchBootstrap] Starting lexical/faceted bootstrap', {
-      url: this.config.opensearchUrl,
       maxRetries: this.config.maxRetries,
       bootstrapTimeoutMs: this.config.bootstrapTimeoutMs,
     });
@@ -75,12 +94,12 @@ export class OpenSearchBootstrapService {
           logger.info('[OpenSearchBootstrap] Cluster healthy', { status });
           return;
         }
-        logger.warn('[OpenSearchBootstrap] Cluster status not ready', { status });
+        logger.warn('[OpenSearchBootstrap] Cluster status not ready', { status: status === 'red' ? status : 'unknown' });
       } catch (error: unknown) {
         logger.warn('[OpenSearchBootstrap] Cluster health check failed', {
           attempt: attempt + 1,
           maxRetries: this.config.maxRetries,
-          error: error instanceof Error ? error.message : String(error),
+          ...safeBootstrapFailure(error),
         });
       }
 
@@ -114,7 +133,7 @@ export class OpenSearchBootstrapService {
       const created = await this.client.indices.create({
         index: indexName,
         body: {
-          settings: this.config.freshIndexCodec === 'zstd'
+          settings: this.config.freshIndexCodec !== 'default'
             ? { ...mapping.settings, index: { ...mapping.settings.index, codec: 'zstd', 'codec.compression_level': 1 } }
             : mapping.settings,
           mappings: mapping.mappings,
@@ -125,6 +144,33 @@ export class OpenSearchBootstrapService {
       }
       logger.info('[OpenSearchBootstrap] Index created', { index: indexName });
     });
+    await this.reportCodec(indexName);
+  }
+
+  /**
+   * Logs the index's stored codec. A codec applies only when an index is
+   * created, so an index made before Zstd keeps LZ4 until it is rebuilt; this
+   * says so instead of leaving it to be guessed. Informational only.
+   */
+  private async reportCodec(indexName: string): Promise<void> {
+    try {
+      const response = await (this.client.indices as any).getSettings({ index: indexName, name: 'index.codec*', flat_settings: true });
+      const settings = response?.body?.[indexName]?.settings ?? {};
+      const codec = String(settings['index.codec'] ?? 'default');
+      logger.info('[OpenSearchBootstrap] Index codec', {
+        index: indexName,
+        codec,
+        compressionLevel: settings['index.codec.compression_level'] ?? null,
+      });
+      if (this.config.freshIndexCodec !== 'default' && codec !== 'zstd') {
+        logger.warn('[OpenSearchBootstrap] Index was made before Zstd and keeps its codec until it is rebuilt', { index: indexName, codec });
+      }
+    } catch (error) {
+      logger.warn('[OpenSearchBootstrap] Could not read the index codec', {
+        index: indexName,
+        ...safeBootstrapFailure(error),
+      });
+    }
   }
 
   /**
@@ -186,7 +232,7 @@ export class OpenSearchBootstrapService {
         if (attempt >= this.config.maxRetries) {
           logger.error(`[OpenSearchBootstrap] ${operationName} failed after max retries`, {
             attempts: attempt,
-            error: error instanceof Error ? error.message : String(error),
+            ...safeBootstrapFailure(error),
           });
           throw error;
         }
@@ -218,7 +264,10 @@ export class OpenSearchBootstrapService {
 }
 
 export function createOpenSearchBootstrapConfig(): OpenSearchBootstrapConfig {
-  const codec = process.env['OPENSEARCH_FRESH_INDEX_CODEC'] ?? 'default';
+  // Zstd level 1: about a quarter smaller than LZ4 for posts and a third for
+  // authors on 3.10.1 (docs/opensearch-codec-cost-qualification.md).
+  // OPENSEARCH_FRESH_INDEX_CODEC=default keeps LZ4.
+  const codec = process.env['OPENSEARCH_FRESH_INDEX_CODEC'] ?? 'zstd';
   if (codec !== 'default' && codec !== 'zstd') throw new Error('Invalid OPENSEARCH_FRESH_INDEX_CODEC');
   return {
     freshIndexCodec: codec,

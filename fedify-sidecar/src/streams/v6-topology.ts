@@ -279,6 +279,8 @@ export interface CanonicalV1Event {
     | "ReactionRemove"
     | "ShareAdd"
     | "ShareRemove"
+    | "PinAdd"
+    | "PinRemove"
     | "FollowAdd"
     | "FollowRemove"
     | "ProfileUpdate"
@@ -316,6 +318,14 @@ export interface CanonicalV1Event {
    * Used by the notification consumer to fan-out mention notifications.
    */
   mentions?: string[];
+  /**
+   * The post a PostCreate/PostEdit replies to, so its owner can be notified of the reply.
+   */
+  inReplyTo?: CanonicalV1ObjectRef;
+  /**
+   * The post a PostCreate/PostEdit quotes, so its owner can be notified of the quote.
+   */
+  quoteOf?: CanonicalV1ObjectRef;
   /**
    * Bounded candidate extraction surface for downstream search/feed/trend
    * consumers. This intentionally excludes full HTML and attachments; consumers

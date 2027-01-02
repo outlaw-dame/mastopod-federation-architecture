@@ -84,9 +84,31 @@ test('the video is a silent H.264 MP4 at even sizes that keeps each frame\'s del
 });
 
 test('asset repair counts no HLS/DASH and no smaller rendition on a GIF as healthy', async () => {
-  const { videoExpectsStreaming, videoRequiresPlaybackRendition } = await import('../src/repair/reconcileCanonicalAssets');
+  const { playbackUrlsToCheck, videoExpectsStreaming, videoRequiresPlaybackRendition } = await import('../src/repair/reconcileCanonicalAssets');
   assert.equal(videoExpectsStreaming({ presentation: 'gif' }), false);
   assert.equal(videoRequiresPlaybackRendition({ presentation: 'gif' }), false);
   assert.equal(videoExpectsStreaming({}), true);
   assert.equal(videoRequiresPlaybackRendition({}), true);
+  // Nor has a copy of another server's video, unless one of our accounts holds the same file.
+  assert.equal(videoRequiresPlaybackRendition({ ownerId: 'remote:tube.example' }), false);
+  assert.equal(videoExpectsStreaming({ ownerId: 'remote:tube.example' }), false);
+  assert.equal(videoRequiresPlaybackRendition({ ownerId: 'remote:tube.example', ownerIds: ['remote:tube.example', 'https://pod.example/ada'] }), true);
+  // Renditions an older copy still lists are not looked for either: no repair would remake them.
+  const variants = { playback: [{ url: 'https://media.example/360.mp4' }] } as never;
+  assert.deepEqual(playbackUrlsToCheck({ ownerId: 'remote:tube.example', variants }), []);
+  assert.deepEqual(playbackUrlsToCheck({ ownerId: 'https://pod.example/ada', variants }), ['https://media.example/360.mp4']);
+});
+
+test('a short video without sound is a GIF from another server; one with sound, or a long one, is a video', async () => {
+  const { isSilentLoop } = await import('../src/processing/gifVideo');
+  const make = async (name: string, seconds: number, sound: boolean) => {
+    const file = path.join(tmpDir, name);
+    await run('ffmpeg', ['-loglevel', 'error', '-y', '-f', 'lavfi', '-i', `color=c=red:s=64x64:r=2:d=${seconds}`,
+      ...(sound ? ['-f', 'lavfi', '-i', `sine=d=${seconds}`] : []), '-pix_fmt', 'yuv420p', file]);
+    return file;
+  };
+  assert.equal(await isSilentLoop(await make('silent.mp4', 3, false)), true);
+  assert.equal(await isSilentLoop(await make('sound.mp4', 3, true)), false);
+  assert.equal(await isSilentLoop(await make('long.mp4', 90, false)), false);
+  assert.equal(await isSilentLoop(path.join(tmpDir, 'missing.mp4')), false);
 });

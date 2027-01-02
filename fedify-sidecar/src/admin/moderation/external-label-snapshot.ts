@@ -15,6 +15,7 @@ const MAX_PAGE = 250;
 const MAX_BYTES = 256 * 1024;
 const DEADLINE_MS = 12_000;
 const MAX_ACTIVE = 4;
+const MAX_SOURCE_WORKERS = 2;
 type Transport = typeof securePublicHttpsRequest;
 export type PublicLabelSubject = { authorDid: string; record?: { uri: string; cid: string } };
 
@@ -58,6 +59,30 @@ function parseWireLabel(input: unknown): AtLabel {
 }
 
 async function readPage(response: Dispatcher.ResponseData, signal: AbortSignal): Promise<AtLabel[]> {
+  return (await readLabelPageBody(response, signal, "terminal")).labels;
+}
+
+/**
+ * One queryLabels page for display lookups. Bluesky's labeler (Ozone) returns a
+ * cursor with every non-empty page (the last row's id), so a page with fewer
+ * than MAX_PAGE labels is the last one whatever its cursor says; a full page
+ * reports `more` with its cursor. Labels are parsed and bounded exactly as the
+ * terminal snapshot reader parses them (signatures are verified by the caller).
+ */
+export async function readLabelQueryPage(
+  response: Dispatcher.ResponseData,
+  signal: AbortSignal,
+): Promise<{ labels: AtLabel[]; more: boolean; cursor: string | null }> {
+  return readLabelPageBody(response, signal, "paged");
+}
+
+export const LABEL_QUERY_PAGE_LIMIT = MAX_PAGE;
+
+async function readLabelPageBody(
+  response: Dispatcher.ResponseData,
+  signal: AbortSignal,
+  mode: "terminal" | "paged",
+): Promise<{ labels: AtLabel[]; more: boolean; cursor: string | null }> {
   const abort = () => releaseUndiciBody(response.body);
   signal.addEventListener("abort", abort, { once: true });
   try {
@@ -81,11 +106,20 @@ async function readPage(response: Dispatcher.ResponseData, signal: AbortSignal):
     const page = sanitizeJsonObject(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size))),
       { maxBytes: MAX_BYTES, maxDepth: 6, maxNodes: 8000, maxArrayLength: MAX_PAGE, maxObjectKeys: 20 });
     if (Object.keys(page).some(key => key !== "labels" && key !== "cursor") ||
-        !Array.isArray(page["labels"]) || page["labels"].length >= MAX_PAGE ||
-        page["cursor"] !== undefined) throw Error("No complete bounded label page");
-    // Only a single terminal response is eligible. Ordinary paginated
-    // queries do not establish a stable snapshot across source mutations.
-    return page["labels"].map(parseWireLabel);
+        !Array.isArray(page["labels"])) throw Error("No complete bounded label page");
+    const cursor = page["cursor"];
+    if (mode === "terminal") {
+      // Only a single terminal response is eligible. Ordinary paginated
+      // queries do not establish a stable snapshot across source mutations.
+      if (page["labels"].length >= MAX_PAGE || cursor !== undefined) throw Error("No complete bounded label page");
+      return { labels: page["labels"].map(parseWireLabel), more: false, cursor: null };
+    }
+    if (cursor !== undefined && (typeof cursor !== "string" || cursor.length === 0 || cursor.length > 512)) {
+      throw Error("Invalid label page cursor");
+    }
+    const more = page["labels"].length >= MAX_PAGE;
+    if (more && typeof cursor !== "string") throw Error("Full label page without cursor");
+    return { labels: page["labels"].map(parseWireLabel), more, cursor: typeof cursor === "string" ? cursor : null };
   } catch (error) {
     releaseUndiciBody(response.body);
     throw error;
@@ -95,10 +129,12 @@ async function readPage(response: Dispatcher.ResponseData, signal: AbortSignal):
 }
 
 function validSubject(subject: PublicLabelSubject): boolean {
-  if (!subject || !isValidDid(subject.authorDid)) return false;
-  if (!subject.record) return true;
+  if (!subject || typeof subject !== "object" || typeof subject.authorDid !== "string" ||
+      !isValidDid(subject.authorDid)) return false;
+  if (subject.record === undefined) return true;
+  if (!subject.record || typeof subject.record !== "object" || Array.isArray(subject.record)) return false;
   const { uri, cid } = subject.record;
-  if (!(isNativeAtPostUri(uri) || isNativeAtDocumentUri(uri)) ||
+  if (typeof uri !== "string" || !(isNativeAtPostUri(uri) || isNativeAtDocumentUri(uri)) ||
       !uri.startsWith(`at://${subject.authorDid}/`) || typeof cid !== "string" || cid.length > 256) return false;
   try { CID.parse(cid); return true; } catch { return false; }
 }
@@ -116,6 +152,7 @@ export class ExternalLabelSnapshotReader {
   async read(subject: PublicLabelSubject, sources: readonly string[]): Promise<SubjectLabelResult> {
     const unavailable = { status: "unavailable" } as const;
     if (!validSubject(subject) || !Array.isArray(sources) || sources.length > MAX_SOURCES ||
+        sources.some(did => typeof did !== "string") ||
         new Set(sources).size !== sources.length || this.active >= MAX_ACTIVE) return unavailable;
     try { for (const did of sources) labelerDidDocumentUrl(did); } catch { return unavailable; }
     // Copy identifiers before asynchronous checks; callers cannot mutate scope.
@@ -130,12 +167,29 @@ export class ExternalLabelSnapshotReader {
     const work = async (): Promise<SubjectLabelResult> => {
       if (await this.deps.confirmPublic(target, signal) !== true) return unavailable;
       signal.throwIfAborted();
-      const settled = await Promise.allSettled(selected.map(async did => {
-        try { return await this.readSource(target, did, signal); }
-        catch (error) { controller.abort(); throw error; }
-      }));
-      if (settled.some(result => result.status === "rejected")) return unavailable;
-      const snapshots = settled.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
+      // Bound per-read source fanout. Default two selected sources remain
+      // parallel; an expanded source set cannot create an unbounded burst
+      // across concurrently admitted reads. All workers share the existing
+      // deadline and keep the read slot until they actually settle.
+      const bySource = new Map<string, SubjectLabelSnapshot>();
+      let nextSource = 0;
+      const worker = async () => {
+        try {
+          for (;;) {
+            signal.throwIfAborted();
+            const did = selected[nextSource++];
+            if (did === undefined) return;
+            bySource.set(did, await this.readSource(target, did, signal));
+          }
+        } catch (error) { controller.abort(); throw error; }
+      };
+      const settled = await Promise.allSettled(Array.from({ length: Math.min(MAX_SOURCE_WORKERS, selected.length) }, worker));
+      if (settled.some(result => result.status === "rejected") || bySource.size !== selected.length) return unavailable;
+      const snapshots = selected.map(did => {
+        const snapshot = bySource.get(did);
+        if (!snapshot) throw Error("Missing selected label source");
+        return snapshot;
+      });
       signal.throwIfAborted();
       if (await this.deps.confirmPublic(target, signal) !== true) return unavailable;
       signal.throwIfAborted();
@@ -172,8 +226,9 @@ export class ExternalLabelSnapshotReader {
     const observedAt = (this.deps.now ?? Date.now)();
     const current = await resolve(did);
     signal.throwIfAborted();
-    if (current.did !== authority.did || current.endpoint !== authority.endpoint ||
-        current.publicKeyMultibase !== authority.publicKeyMultibase || !current.key.equals(authority.key))
+    if (current.did !== authority.did || current.keyId !== authority.keyId ||
+        current.endpoint !== authority.endpoint || current.publicKeyMultibase !== authority.publicKeyMultibase ||
+        !current.key.equals(authority.key))
       throw Error("Labeler authority changed during read");
     return { authority, observedAt, complete: true, labels };
   }

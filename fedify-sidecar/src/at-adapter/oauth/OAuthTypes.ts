@@ -66,6 +66,10 @@ export interface OAuthRefreshTokenRecord {
   revokedAtEpochSec?: number;
   replacedByTokenId?: string;
   dpopJkt?: string;
+  /** When the sign-in that started this family was made; kept through every renewal. */
+  familyIssuedAtEpochSec?: number;
+  /** Set once the whole family is revoked, so a later replay of one of its tokens costs no family scan. */
+  familyRevoked?: boolean;
 }
 
 export interface OAuthDpopNonceRecord {
@@ -92,6 +96,9 @@ export interface OAuthTokenPayload {
   client_id: string;
   cnf?: { jkt: string };
   jti: string;
+  /** The refresh family the token belongs to, so revoking an access token ends its sign-in (RFC 7009). */
+  fid?: string;
+  iat?: number;
 }
 
 export interface OAuthAuthorizeInput {
@@ -142,6 +149,7 @@ export interface OAuthAuthorizationServerMetadata {
   issuer: string;
   authorization_endpoint: string;
   token_endpoint: string;
+  revocation_endpoint: string;
   pushed_authorization_request_endpoint: string;
   response_types_supported: string[];
   grant_types_supported: string[];
@@ -174,5 +182,7 @@ export interface OAuthAuthorizationServer {
     input: OAuthTokenExchangeInput,
     dpopJkt: string
   ): Promise<OAuthTokenPair>;
+  /** RFC 7009: ends the sign-in a token belongs to. Unknown or foreign tokens are ignored. */
+  revokeToken(token: string, clientId: string): Promise<void>;
   mintDpopNonce(): Promise<string>;
 }

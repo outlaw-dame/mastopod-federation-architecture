@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { sanitizeJsonObject } from "../../utils/safe-json.js";
 import {
   AppViewThreadIndex,
   AtThreadBackfill,
@@ -30,6 +31,10 @@ function reply(parent = PARENT, root = ROOT) {
 
 class MemoryClaims implements AtThreadBackfillClaims {
   threads = new Set<string>();
+  retries: string[] = [];
+  async retryThreadIn(rootUri: string) {
+    this.retries.push(rootUri);
+  }
   posts = new Map<string, string | null>();
   async claimThread(rootUri: string) {
     if (this.threads.has(rootUri)) return false;
@@ -46,6 +51,9 @@ class MemoryClaims implements AtThreadBackfillClaims {
   }
   async releasePost(postUri: string) {
     this.posts.delete(postUri);
+  }
+  async rememberedPost(postUri: string) {
+    return this.posts.get(postUri) ?? null;
   }
 }
 
@@ -85,6 +93,17 @@ describe("AtThreadBackfill helpers", () => {
 });
 
 describe("AtThreadBackfill", () => {
+  it("reads one popular post by itself, once, and never a local account's", async () => {
+    const { backfill, published, fetchRecord } = harness({ local: [BOB] });
+    expect(await backfill.readPost(ROOT)).toBe(true);
+    expect(published.map((entry) => [entry.post.uri, entry.route])).toEqual([[ROOT, "popular"]]);
+    expect(await backfill.readPost(ROOT)).toBe(false);
+    expect(await backfill.readPost(PARENT)).toBe(false);
+    expect([await backfill.passedOn(ROOT), await backfill.passedOn(PARENT)]).toEqual([true, false]);
+    expect(await backfill.readPost("https://a.example/1")).toBe(false);
+    expect(postCalls(fetchRecord)).toHaveLength(1);
+  });
+
   it("brings in the parent, the first post and the rest of the thread from their authors' repos", async () => {
     const other = uri(CAROL, "3jzfcijpj2z2c");
     const index: AtThreadIndex = {
@@ -198,6 +217,72 @@ describe("AtThreadBackfill", () => {
     expect(published).toEqual([ROOT, other]);
   });
 
+  it("a later look at a first post brings in its thread's replies", async () => {
+    const root = "at://did:plc:rootaaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/1";
+    const reply = "at://did:plc:replyaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/2";
+    const index: AtThreadIndex = { listThread: vi.fn(async () => ({ posts: [root, reply], counts: new Map(), hidden: new Set<string>() })) };
+    const { backfill, published } = harness({ index });
+    await backfill.open(root);
+    expect(index.listThread).toHaveBeenCalledWith(root, expect.any(Number));
+    expect(published.map((p) => [p.post.uri, p.route])).toEqual([[root, "root"], [reply, "thread"]]);
+  });
+
+  it("an opened reply brings the posts above it, itself and the answers under it, which a long thread's list leaves out", async () => {
+    const [opened, answer] = [uri(CAROL, "3jzfcijpj2z2c"), uri(DAN, "3jzfcijpj2z2d")];
+    const listThread = vi.fn(async (of: string) => ({ posts: of === ROOT ? [ROOT, PARENT] : [opened, answer], counts: new Map([[opened, { likeCount: 4 }]]), hidden: new Set<string>() }));
+    const { backfill, published, fetchRecord } = harness({ index: { listThread }, records: { [opened]: { status: "found", rev: "3jzfcijpj2z3c", cid: "bafyo", record: reply() } } });
+    expect(await backfill.open(opened)).toBe(4);
+    expect(listThread.mock.calls.map(([of]) => of)).toEqual([ROOT, opened]);
+    expect(published.map((entry) => entry.post.uri)).toEqual([PARENT, ROOT, opened, answer]);
+    expect(published[2]!.post.counts).toEqual({ likeCount: 4 });
+    // The opened post is read once.
+    expect(postCalls(fetchRecord)).toHaveLength(4);
+    expect(await backfill.open("at://did:plc:x/app.bsky.feed.like/1")).toBe(0);
+  });
+
+  it("keeps a hidden reply out also when its thread was just listed, and the first post's counts when only a branch is", async () => {
+    const [hidden, other] = [uri(CAROL, "3jzfcijpj2z2c"), uri(DAN, "3jzfcijpj2z2d")];
+    const answer = { status: "found", rev: "3jzfcijpj2z3c", cid: "bafyo", record: reply(ROOT) } as const;
+    const gate = { status: "found", rev: "3jzfcijpj2z3c", cid: "bafyg", record: { hiddenReplies: [hidden] } } as const;
+    const listThread = vi.fn(async (of: string) => ({ posts: [of], counts: new Map(of === ROOT ? [[ROOT, { likeCount: 50 }]] : []), hidden: new Set<string>() }));
+    const { backfill, published } = harness({ index: { listThread }, records: { [hidden]: answer, [other]: answer, [`at://${ALICE}/app.bsky.feed.threadgate/3jzfcijpj2z2a`]: gate } });
+    await backfill.open(hidden);
+    await backfill.open(hidden);
+    await backfill.open(other);
+    expect(published.map(({ post }) => [post.uri, post.counts])).toEqual([[ROOT, { likeCount: 50 }], [other, undefined]]);
+  });
+
+  it("asks the index for the thread of a reply whose server doesn't answer, and waits when it can't say", async () => {
+    const opened = uri(CAROL, "3jzfcijpj2z2c");
+    const listThread = vi.fn(async (of: string) => ({ posts: [of], counts: new Map(), hidden: new Set<string>() }));
+    const records = { [opened]: { status: "failed", reason: "timeout" } as const };
+    const known = harness({ index: { listThread, refsOf: async () => ({ parent: PARENT, root: ROOT }) }, records });
+    await known.backfill.open(opened);
+    expect(known.published.map(({ post }) => post.uri)).toEqual([PARENT, ROOT]);
+    const unknown = harness({ index: { listThread }, records });
+    expect(await unknown.backfill.open(opened)).toBeNull();
+    expect(unknown.claims.threads.size).toBe(0);
+  });
+
+  it("lists a thread again soon when the index didn't answer, and says when every pass is taken", async () => {
+    const { backfill, claims } = harness({ index: { listThread: async () => { throw new Error("down"); } } });
+    await backfill.open(ROOT);
+    expect(claims.retries).toEqual([ROOT]);
+    const onBusy = vi.fn();
+    const full = new AtThreadBackfill({ fetchRecord: vi.fn(), claims, publish: async () => {}, onBusy, limits: { maxConcurrentPasses: 0 } });
+    expect(await full.triggerFromReply({ did: CAROL, rkey: "3jzfcijpj2z2c", record: reply() })).toBeNull();
+    expect(onBusy).toHaveBeenCalledWith(uri(CAROL, "3jzfcijpj2z2c"));
+    expect(await full.open(ROOT)).toBeNull();
+  });
+
+  it("reads a quoted post from its author's repo, one step", async () => {
+    const quoted = "at://did:plc:quotedaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/3";
+    const { backfill, published } = harness();
+    expect(await backfill.fetchQuoted({ embed: { $type: "app.bsky.embed.record", record: { uri: quoted, cid: "x" } } })).toBe(true);
+    expect(published.map((p) => p.route)).toEqual(["quote"]);
+    expect(await backfill.fetchQuoted({ text: "no quote" })).toBe(false);
+  });
+
   it("does nothing for a post that is not a reply", async () => {
     const { backfill, fetchRecord } = harness();
     expect(await backfill.triggerFromReply({ did: DAN, rkey: "3jzfcijpj2z2d", record: { text: "top level" } })).toBeNull();
@@ -229,6 +314,26 @@ describe("thread indexes", () => {
     expect(listing?.posts).toEqual([ROOT, PARENT, child]);
     expect(listing?.counts.get(ROOT)).toEqual({ likeCount: 4, repostCount: 1, replyCount: 2, quoteCount: 0 });
     expect(listing?.hidden.has(child)).toBe(true);
+  });
+
+  it("reads a long chain of answers, within the JSON limits it asks for", async () => {
+    let thread: Record<string, unknown> | undefined;
+    for (let i = 60; i > 0; i--) thread = { $type: "app.bsky.feed.defs#threadViewPost", post: { uri: uri(BOB, `p${i}`), record: { embed: { external: { thumb: { ref: {} } } } } }, replies: thread ? [thread] : [] };
+    const response = async () => new Response(JSON.stringify({ thread }), { headers: { "content-type": "application/json" } });
+    const http = { requestJson: async (_url: string, options: { maxDepth?: number; maxNodes?: number }) => sanitizeJsonObject(await (await response()).json(), options) };
+    expect((await new AppViewThreadIndex(http as any, "https://appview.example").listThread(ROOT, 100))?.posts).toHaveLength(60);
+  });
+
+  it("walks a branch down through Constellation, from parent to answer", async () => {
+    const under: Record<string, string> = { [PARENT]: "a", [uri(CAROL, "a")]: "b" };
+    const requestJson = vi.fn(async (url: string) => {
+      const { searchParams } = new URL(url);
+      expect(searchParams.get("path")).toBe(".reply.parent.uri");
+      const rkey = under[searchParams.get("target")!];
+      return { linking_records: rkey ? [{ did: CAROL, collection: "app.bsky.feed.post", rkey }] : [] };
+    });
+    const listing = await new ConstellationThreadIndex({ requestJson } as any, "https://constellation.example").listBranch(PARENT, 100);
+    expect(listing?.posts).toEqual([PARENT, uri(CAROL, "a"), uri(CAROL, "b")]);
   });
 
   it("pages through Constellation backlinks to the first post", async () => {

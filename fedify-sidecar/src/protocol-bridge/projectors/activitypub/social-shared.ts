@@ -62,6 +62,21 @@ export function followTargetKey(intent: CanonicalFollowAddIntent | CanonicalFoll
   return canonicalFollowTargetIdentityKey(intent);
 }
 
+/**
+ * Key for the Follow activity's id. A follow made on ATProto is one record
+ * (`at://…/app.bsky.graph.follow/<rkey>`), and following again later makes a
+ * new record. Keying on that record gives each follow its own Follow id, so a
+ * re-follow is not mistaken by the other server for the Follow it already saw
+ * undone. Unfollowing deletes the same record, so its Undo names the right Follow.
+ */
+export function followActivityKey(intent: CanonicalFollowAddIntent | CanonicalFollowRemoveIntent): string {
+  const target = followTargetKey(intent);
+  const source = intent.sourceEventId;
+  return intent.sourceProtocol === "atproto" && typeof source === "string" && source.startsWith("at://")
+    ? `${target}|${source}`
+    : target;
+}
+
 export function toApIri(value: string): string {
   return /^https?:\/\//.test(value) || value.startsWith("urn:") || value.startsWith("did:")
     ? value

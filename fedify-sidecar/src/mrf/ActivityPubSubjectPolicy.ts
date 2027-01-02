@@ -57,7 +57,8 @@ function findMatch(
 ): MatchResult | null {
   const actorUri = input.actorUri;
   const actorWebId = input.actorWebId;
-  const actorDomain = input.originHost?.toLowerCase() || extractDomain(actorUri);
+  // "bad.social." is the same server as "bad.social".
+  const actorDomain = (input.originHost?.toLowerCase() || extractDomain(actorUri))?.replace(/\.$/, "");
   const rules = [...config.rules].sort((left, right) => rankRule(left) - rankRule(right));
 
   for (const rule of rules) {
@@ -67,7 +68,8 @@ function findMatch(
     if (rule.webId && actorWebId && rule.webId === actorWebId) {
       return { rule, action: rule.action, matchedOn: "webid", matchedValue: actorWebId };
     }
-    if (rule.domain && actorDomain && rule.domain === actorDomain) {
+    // A domain rule covers its subdomains, as server blocks do everywhere else (Mastodon included).
+    if (rule.domain && actorDomain && (rule.domain === actorDomain || actorDomain.endsWith(`.${rule.domain}`))) {
       return { rule, action: rule.action, matchedOn: "domain", matchedValue: actorDomain };
     }
   }

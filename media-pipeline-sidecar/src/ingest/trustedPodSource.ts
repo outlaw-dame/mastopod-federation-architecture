@@ -45,7 +45,8 @@ export async function tryResolveTrustedActivityPodsSource(
         },
         body: requestBody,
         redirect: 'manual',
-        signal: AbortSignal.timeout(config.requestTimeoutMs)
+        // The body counts too: the largest file has time to arrive at 1 MB a second.
+        signal: AbortSignal.timeout(config.requestTimeoutMs + Math.ceil(config.maxDownloadBytes / 1000))
       });
 
       if (nextResponse.status === 429 || nextResponse.status >= 500) {

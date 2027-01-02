@@ -35,6 +35,7 @@ import {
   type StandardSitePublicationFetcher,
   type StandardSitePublicationStore,
 } from './StandardSiteProjection.js';
+import { languageCodes } from '../../discovery/Languages.js';
 
 /**
  * Self-label that asks for an account's or a post's content not to be shown
@@ -256,20 +257,10 @@ export class AtSearchProjector {
         : SearchDocIdStrategy.forRemoteAt(atUri);
 
       // Extract media
-      let mediaCount = 0;
-      if (record.embed) {
-        if (record.embed.$type === 'app.bsky.embed.images' && record.embed.images) {
-          mediaCount = record.embed.images.length;
-        } else if (record.embed.$type === 'app.bsky.embed.video') {
-          mediaCount = 1;
-        } else if (record.embed.$type === 'app.bsky.embed.recordWithMedia' && record.embed.media) {
-          if (record.embed.media.$type === 'app.bsky.embed.images' && record.embed.media.images) {
-            mediaCount = record.embed.media.images.length;
-          } else if (record.embed.media.$type === 'app.bsky.embed.video') {
-            mediaCount = 1;
-          }
-        }
-      }
+      const mediaEmbed = record.embed?.$type === 'app.bsky.embed.recordWithMedia' ? record.embed.media : record.embed;
+      const pictures = mediaEmbed?.$type === 'app.bsky.embed.images' ? mediaEmbed.images
+        : mediaEmbed?.$type === 'app.bsky.embed.gallery' ? mediaEmbed.items : null;
+      const mediaCount = Array.isArray(pictures) ? pictures.length : mediaEmbed?.$type === 'app.bsky.embed.video' ? 1 : 0;
 
       // ATProto hashtags can come from facets and post.tags.
       const tagsFromFacets = extractAtprotoTagsFromFacets(record.facets);
@@ -309,7 +300,7 @@ export class AtSearchProjector {
           text: record.text || '',
           sourceSafety: atContentSafety(record),
           createdAt: record.createdAt || event.emittedAt || new Date().toISOString(),
-          langs: record.langs,
+          langs: record.langs ? languageCodes(record.langs) : undefined,
           tags: tags.length > 0 ? tags : undefined,
           emojis: emojis.length > 0 ? emojis : undefined
         },
@@ -403,7 +394,8 @@ export class AtSearchProjector {
           deletedAt: emittedAt || new Date().toISOString(),
         } satisfies SearchPublicDeleteV1 as any);
       }
-      if (before !== STANDARD_SITE_DOCUMENT) await this.publicationStore.noteLongForm?.(did, op.rkey, STANDARD_SITE_DOCUMENT);
+      // Noted again on every edit, since the note runs out.
+      await this.publicationStore.noteLongForm?.(did, op.rkey, STANDARD_SITE_DOCUMENT);
     }
 
     let url: string | null = null;

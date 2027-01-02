@@ -1,5 +1,15 @@
 import {afterEach,describe,expect,it,vi} from "vitest";
 import {runLabelProjectionWorker} from "./label-projection-worker.js";
+// Vitest's fake clock does not cover node:timers/promises, so build its
+// abortable setTimeout on the global one, which the clock does control.
+vi.mock("node:timers/promises",()=>({
+  setTimeout:(ms:number,value?:unknown,{signal}:{signal?:AbortSignal}={})=>new Promise((resolve,reject)=>{
+    if(signal?.aborted)return reject(signal.reason);
+    const abort=()=>{clearTimeout(timer);reject(signal?.reason);};
+    const timer=setTimeout(()=>{signal?.removeEventListener("abort",abort);resolve(value);},ms);
+    signal?.addEventListener("abort",abort,{once:true});
+  }),
+}));
 const caughtUp={cursor:1,head:1,pages:0,caughtUp:true};
 const lag={cursor:1,head:2,pages:1,caughtUp:false};
 describe("provider-owned label projection lifecycle",()=>{
@@ -12,7 +22,8 @@ describe("provider-owned label projection lifecycle",()=>{
     await vi.advanceTimersByTimeAsync(49);expect(advance).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);expect(advance).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(999);expect(advance).toHaveBeenCalledTimes(2);
-    control.abort();await task;
+    expect(vi.getTimerCount()).toBe(1);
+    control.abort();await task;expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(10000);expect(advance).toHaveBeenCalledTimes(2);
   });
   it("does not overlap ticks or detach pending work on cancellation",async()=>{

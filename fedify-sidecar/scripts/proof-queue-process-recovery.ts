@@ -8,6 +8,7 @@ import { writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { createClient } from "redis";
+import { retireConfirmedStoppedConsumer } from "../src/queue/redis-stream-retention.js";
 import {
   RedisStreamsQueue,
   type InboundEnvelope,
@@ -65,7 +66,10 @@ async function childMain(stem: string, count: number, hold: boolean) {
   // Exit if the parent disappears, including during blocked broker operations.
   const orphaned = () => process.exit(2);
   process.once("disconnect", orphaned);
-  const queue = new RedisStreamsQueue(config(stem, 180, hold ? 250 : 60_000));
+  const queue = new RedisStreamsQueue({
+    ...config(stem, 180, hold ? 250 : 60_000),
+    consumerLanes: { inbound: true, outbound: true, outboxIntent: false, originReconciliation: false },
+  });
   await queue.connect();
   const start = waitForCommand("start");
   await send({ type: "ready", pid: process.pid });
@@ -199,7 +203,10 @@ async function parentMain() {
   async function admit(stem: string, count: number) {
     const cfg = config(stem, count, 60_000);
     keys.push(...Object.entries(cfg).filter(([k]) => k.endsWith("StreamKey")).map(([,v]) => String(v)));
-    const queue = new RedisStreamsQueue(cfg);
+    const queue = new RedisStreamsQueue({
+      ...cfg,
+      consumerLanes: { inbound: false, outbound: false, outboxIntent: false, originReconciliation: false },
+    });
     try {
       await queue.connect();
       const payload = makeFixtures(count);
@@ -271,6 +278,13 @@ async function parentMain() {
     const stopped = await deadline(former.closed, "crashed worker exited", 5_000);
     assert(stopped.signal === "SIGKILL" && stopped.code === null, "worker was not abruptly terminated");
     assert(await pendingOwners(cfg, expected) === owner, "crash changed pending ownership");
+    // The former PID is confirmed dead. Even so, retirement must refuse
+    // while its original pending entries remain recoverable.
+    for (const stream of [cfg.inboundStreamKey, cfg.outboundStreamKey]) {
+      assert(await retireConfirmedStoppedConsumer(admin, stream, cfg.consumerGroup, owner) === "pending-preserved",
+        "retirement failed to protect a pending entry");
+    }
+    assert(await pendingOwners(cfg, expected) === owner, "retirement changed pending ownership");
     const replacement = worker(stem, 1, true);
     const newPid = await deadline(replacement.ready, "replacement ready");
     assert(newPid !== formerPid && newPid !== process.pid, "replacement is not independent");
@@ -278,16 +292,36 @@ async function parentMain() {
     await replacement.command("start");
     verify([await deadline(replacement.read, "replacement recovery")], expected);
     const recoveredMs = performance.now() - begin;
-    assert(await pendingOwners(cfg, expected) !== owner, "pending work was not reclaimed by replacement");
+    const replacementOwner = await pendingOwners(cfg, expected);
+    assert(replacementOwner !== owner, "pending work was not reclaimed by replacement");
+    for (const stream of [cfg.inboundStreamKey, cfg.outboundStreamKey]) {
+      assert(await retireConfirmedStoppedConsumer(admin, stream, cfg.consumerGroup, owner) === "empty-or-absent",
+        "empty retired consumer was not eligible for removal");
+      const consumers = await admin.xInfoConsumers(stream, cfg.consumerGroup);
+      assert(!consumers.some(c => c.name === owner), "retired consumer metadata remains");
+      assert(consumers.some(c => c.name === replacementOwner), "replacement consumer disappeared");
+    }
+    assert(await pendingOwners(cfg, expected) === replacementOwner, "retirement affected replacement pending work");
     await replacement.command("ack");
     verify([await deadline(replacement.done, "replacement acknowledgement")], expected);
     const closed = await deadline(replacement.closed, "replacement exited", 5_000);
     assert(closed.code === 0 && closed.signal === null, "replacement did not exit cleanly");
     await empty(cfg);
+    for (const stream of [cfg.inboundStreamKey, cfg.outboundStreamKey]) {
+      assert(await retireConfirmedStoppedConsumer(admin, stream, cfg.consumerGroup, owner) === "empty-or-absent",
+        "repeated retirement was not idempotent");
+      assert(await retireConfirmedStoppedConsumer(admin, stream, cfg.consumerGroup, replacementOwner) === "empty-or-absent",
+        "stopped replacement consumer was not eligible for retirement");
+      assert((await admin.xInfoConsumers(stream, cfg.consumerGroup)).length === 0,
+        "retired fixture consumer registrations remain");
+    }
+    await empty(cfg);
     evidence = { ok: true, samples, crashRecovery: {
       abruptExit: true, inboundAndOutbound: true, fullPayloadAndStreamIdVerified: true,
       distinctConsumerOwner: true, pendingPreserved: true, acknowledgedAndDeleted: true, recoveredMs,
-    }, scope: "independent Node processes; pre-admitted synthetic queue fixtures; drain elapsed includes IPC and disconnect; excludes process startup and real federation handlers" };
+      retirementRefusedWhilePending: true, retiredMetadataRemovedAfterReclaim: true,
+      replacementPendingPreserved: true, repeatedRetirementIdempotent: true,
+    }, scope: "independent Node processes; admission-only producer and inbound/outbound-only consumers; pre-admitted synthetic queue fixtures; drain elapsed includes IPC and disconnect; excludes process startup and real federation handlers" };
   } finally {
     for (const child of children) child.kill("SIGKILL");
     // Wait for killed children before deleting their fixture data.

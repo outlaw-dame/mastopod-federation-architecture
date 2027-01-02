@@ -2,6 +2,7 @@ import type { CanonicalAttachment, CanonicalFacet } from "../../canonical/Canoni
 import type { CanonicalIntent, CanonicalPostEditIntent } from "../../canonical/CanonicalIntent.js";
 import { canonicalActorIdentityKey } from "../../canonical/CanonicalActorRef.js";
 import { canonicalBlocksToHtml } from "../../text/CanonicalBlocksToHtml.js";
+import { apContentMap } from "../../text/PostLanguage.js";
 import { linkifyHashtagsInHtml } from "../../../utils/markdown.js";
 import { maxLossiness } from "../../canonical/CanonicalWarnings.js";
 import type {
@@ -24,12 +25,15 @@ import {
   safeOriginFromUrl,
 } from "./PostCreateToApProjector.js";
 import {
+  withCardLinkInContent,
+  withFacetLinksInContent,
   buildApArticlePreview,
   buildApInteractionPolicy,
   buildApLinkPreviewAttachment,
   deriveConversationCollectionUris,
   apTargetTopic,
   buildApActivityContext,
+  applyApContentSafety,
   buildApLinkPreviewIcon,
   buildPostMetadata,
   resolveApObjectId,
@@ -64,7 +68,11 @@ export class PostEditToApProjector implements CanonicalProjector<ActivityPubProj
     const rawHtml = intent.content.blocks.length > 0
       ? canonicalBlocksToHtml(intent.content.blocks)
       : `<p>${escapeHtml(intent.content.plaintext).replace(/\n/g, "<br>")}</p>`;
-    const html = actorOrigin ? linkifyHashtagsInHtml(rawHtml, actorOrigin) : rawHtml;
+    const linkedHtml = withFacetLinksInContent(rawHtml, intent);
+    const html = withCardLinkInContent(
+      actorOrigin ? linkifyHashtagsInHtml(linkedHtml, actorOrigin) : linkedHtml,
+      intent,
+    );
     const customEmojis = intent.content.customEmojis ?? [];
     const tag = canonicalFacetsToApTags(intent.content.facets, actorOrigin, customEmojis);
     const attachment = canonicalAttachmentsToApAttachments(intent.content.attachments);
@@ -77,12 +85,17 @@ export class PostEditToApProjector implements CanonicalProjector<ActivityPubProj
     // foreign context with a known attributedTo actor.
     const contextOwnerUris = intent.contextAttributedTo ? [intent.contextAttributedTo] : [];
     const audience = buildAudience(actorId, intent.visibility, mentionRecipients, contextOwnerUris);
+    // `published` is the post's original time and `updated` the edit's own time, so
+    // fediverse servers show the post as edited without moving it in timelines.
+    const editedAt = intent.editedAt ?? intent.observedAt;
     const object: Record<string, unknown> = {
       id: objectId,
       type: intent.content.kind === "article" ? "Article" : "Note",
       attributedTo: actorId,
       content: html,
-      updated: intent.createdAt,
+      ...apContentMap(intent.content.language, html),
+      published: intent.createdAt,
+      updated: editedAt,
       to: audience.to,
       cc: audience.cc,
       url: intent.content.externalUrl ?? intent.object.canonicalUrl ?? objectId,
@@ -94,6 +107,7 @@ export class PostEditToApProjector implements CanonicalProjector<ActivityPubProj
     if (intent.content.summary) {
       object["summary"] = intent.content.summary;
     }
+    const markedSensitive = applyApContentSafety(object, intent.content.kind, intent.content.contentSafety);
     const previewIcon = intent.content.kind === "article"
       ? buildApLinkPreviewIcon(intent.content.linkPreview)
       : null;
@@ -103,7 +117,7 @@ export class PostEditToApProjector implements CanonicalProjector<ActivityPubProj
           summary: intent.content.summary,
           linkPreview: intent.content.linkPreview,
           attributedTo: actorId,
-          updated: intent.createdAt,
+          updated: editedAt,
           tag,
         })
       : null;
@@ -154,12 +168,12 @@ export class PostEditToApProjector implements CanonicalProjector<ActivityPubProj
     }
 
     const activity: Record<string, unknown> = {
-      "@context": buildApActivityContext({ includeCustomEmojis: customEmojis.length > 0 }),
+      "@context": buildApActivityContext({ includeCustomEmojis: customEmojis.length > 0, includeSensitive: markedSensitive }),
       id: `${objectId}#update-${intent.canonicalIntentId.slice(0, 12)}`,
       type: "Update",
       actor: actorId,
       object,
-      published: intent.createdAt,
+      published: editedAt,
       to: audience.to,
       cc: audience.cc,
     };

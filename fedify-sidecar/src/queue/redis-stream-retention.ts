@@ -238,3 +238,35 @@ export async function reclaimAcknowledgedHistory(
   if (!Array.isArray(result)) return { trimmed: 0, floor: "" };
   return { trimmed: Number(result[0] ?? 0), floor: String(result[1] ?? "") };
 }
+
+/**
+ * Remove metadata for a specifically identified, externally confirmed stopped
+ * consumer. This is NOT an idle-consumer detector or automatic sweeper.
+ * XPENDING and DELCONSUMER must execute together: DELCONSUMER alone discards
+ * pending ownership, preventing normal XAUTOCLAIM recovery.
+ * A missing consumer is an idempotent no-op; missing group/errors propagate.
+ */
+export const RETIRE_EMPTY_CONSUMER_SCRIPT = String.raw`
+local pending = redis.call('XPENDING', KEYS[1], ARGV[1], '-', '+', 1, ARGV[2])
+if #pending ~= 0 then return 0 end
+redis.call('XGROUP', 'DELCONSUMER', KEYS[1], ARGV[1], ARGV[2])
+return 1
+`;
+
+export async function retireConfirmedStoppedConsumer(
+  redis: StreamEvalClient,
+  streamKey: string,
+  group: string,
+  stoppedConsumer: string,
+): Promise<"pending-preserved" | "empty-or-absent"> {
+  if (!streamKey || !group || !stoppedConsumer) {
+    throw new Error("Retirement requires an exact stream, group and stopped consumer identity");
+  }
+  const result = await redis.eval(RETIRE_EMPTY_CONSUMER_SCRIPT, {
+    keys: [streamKey],
+    arguments: [group, stoppedConsumer],
+  });
+  if (result === 0) return "pending-preserved";
+  if (result === 1) return "empty-or-absent";
+  throw new Error("Unexpected stopped-consumer retirement result");
+}

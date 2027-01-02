@@ -24,14 +24,26 @@ npm exec -- vitest run \
   src/adsp/tests/RemoteFixtureRunner.test.ts \
   src/adsp/tests/RemoteFixtureSettlement.test.ts \
   src/queue/tests/RedisStreamsQueue.test.ts \
+  src/federation-blocks/FederationBlocks.test.ts \
+  src/content-terms/ContentTerms.test.ts \
+  src/admin/moderation/ModerationCoverage.test.ts \
+  src/admin/moderation/server-domain-blocks.test.ts \
+  src/mrf/KeywordFilterPolicy.test.ts \
+  src/discovery/AccountProfiles.test.ts \
+  src/queue/consumer-poll-progress.test.ts \
+  src/metrics/queue-scrape-snapshot.test.ts \
   src/queue/tests/RedisStreamPayloadCodec.test.ts \
   src/queue/tests/RedisStreamsQueueCompression.test.ts \
   src/queue/tests/DelayedOutboundQueue.test.ts \
   src/delivery/tests/ApdmReplayHorizon.test.ts \
+  src/delivery/tests/FederationWorkerShutdownFence.test.ts \
+  src/delivery/handler-progress.test.ts \
   src/delivery/tests/DurableHandoffIdempotency.test.ts \
   src/delivery/tests/OutboundDeliveryClaimRetention.test.ts \
   src/delivery/tests/OutboundNotBeforeScheduling.test.ts \
+  src/delivery/tests/OutboundWorkerSecurityAndRetry.test.ts \
   src/delivery/tests/OutboxIntentWorker.test.ts \
+  src/delivery/tests/OutboundWebhook.test.ts \
   src/delivery/tests/RelayLdSignatureInterop.test.ts \
   src/federation/relay/ApRelaySubscriptionService.test.ts \
   src/delivery/tests/RelayAnnounceHydrator.test.ts \
@@ -50,9 +62,12 @@ npm exec -- vitest run \
   src/security/tests/BearerToken.test.ts \
   src/at-adapter/blob/tests/AtBlobStore.test.ts \
   src/at-adapter/blob/tests/AtBlobLifecycle.test.ts \
+  src/at-adapter/blob/tests/AccountDeletionBlobSweeper.test.ts \
   src/protocol-bridge/tests/SyncGetBlobRoute.test.ts \
+  src/at-adapter/xrpc/tests/AtXrpcFastifyGetBlob.test.ts \
   src/protocol-bridge/tests/CanonicalMediaIdentity.test.ts \
   src/protocol-bridge/tests/BridgeMediaDescriptorDurability.test.ts \
+  src/protocol-bridge/activitypub/translators/DirectMessageTranslator.test.ts \
   src/feed/tests/FeedMediaLinker.test.ts \
   src/feed/tests/NativeAtFeedProjection.test.ts \
   src/feed/tests/MixedFeedNativeReferences.test.ts \
@@ -71,10 +86,12 @@ npm exec -- vitest run \
   src/protocol-bridge/tests/ProtocolBridgeArticleUpdateRoundTrip.test.ts \
   src/at-adapter/blocks/tests/AtRemoteBlockChecker.test.ts \
   src/at-adapter/identity/AtPlcIdentityXrpc.test.ts \
+  src/at-adapter/oauth/tests/OAuthScopePolicy.test.ts \
   src/utils/tests/textSanitize.test.ts \
   src/protocol-bridge/tests/OpenGraphSecurity.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeQuoteSafeBrowsingFlow.test.ts \
   src/safety/linkSafety.test.ts \
+  src/safety/linkSafetyEvaluation.test.ts \
   src/safety/LinkSafetyRoutes.test.ts \
   src/protocol-bridge/tests/OpenGraphAuthorAttribution.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeNoteLinkPreview.test.ts \
@@ -84,15 +101,17 @@ npm exec -- vitest run \
   src/admin/moderation/label-emitter.test.ts \
   src/admin/moderation/verified-subject-labels.test.ts \
   src/admin/moderation/external-label-snapshot.test.ts \
+  src/admin/moderation/app-label-lookup.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeContentSafety.test.ts \
   src/mrf/ActivityPubSubjectPolicy.test.ts \
   src/admin/mrf/community-safety-profile.test.ts \
-  src/mrf/KeywordFilterPolicy.test.ts \
   src/mrf/MRFActivityEnvelope.test.ts \
   src/mrf/SpamEvaluator.test.ts \
   src/at-adapter/blocks/tests/AtPreferencesAndMutes.test.ts \
   src/admin/moderation/labeler-authority.test.ts \
   src/admin/moderation/store.redis.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeAltTextParity.test.ts \
+  src/protocol-bridge/tests/ProtocolBridgeInteractionPolicy.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeQuoteParity.test.ts \
   src/protocol-bridge/tests/GifPresentation.test.ts \
   src/protocol-bridge/tests/ProtocolBridgeVideoParity.test.ts \
@@ -129,6 +148,7 @@ npm exec -- vitest run \
   src/at-adapter/tests/AtFirehoseCursorFailure.test.ts \
   src/at-adapter/tests/AtExternalFirehoseBootstrap.test.ts \
   src/at-adapter/tests/AtIngressRuntime.test.ts \
+  src/at-adapter/tests/AtRelaySelector.test.ts \
   src/at-adapter/tests/AtExternalIngestionPolicy.test.ts \
   src/at-adapter/tests/AtJetstreamSecurity.test.ts \
   src/at-adapter/tests/AtJetstreamWebSocketBackpressure.test.ts \
@@ -136,6 +156,7 @@ npm exec -- vitest run \
   src/streams/tests/RedpandaTopicIsolation.test.ts \
   src/at-adapter/tests/AtIngressWebhookForwarder.test.ts \
   src/admin/mrf/routes.registry.test.ts \
+  src/fep3ab2/tests/Fep3ab2ActivityPodsClient.test.ts \
   src/fep3ab2/tests/Fep3ab2ClientIpBoundary.test.ts \
   src/fep3ab2/tests/Fep3ab2ReplayStore.test.ts \
   src/fep3ab2/tests/Fep3ab2FastifyRoutes.test.ts \
@@ -149,22 +170,54 @@ npm exec -- vitest run \
   src/delivery/tests/FederationRuntimeAdapterParity.test.ts \
   src/delivery/tests/LegacyHttpSignatureVerifier.test.ts \
   src/federation/tests/FedifyInboxSenderForgery.test.ts \
+  src/federation/tests/FedifyInboxAuthenticatedContent.test.ts \
+  src/delivery/tests/RawInboundIngressVerify.test.ts \
+  src/delivery/tests/ManagedOriginalWitnessReplay.test.ts \
+  src/remote-fetch/ManagedAssertionFreshRead.test.ts \
   src/federation/fep8fcf/RemoteKeyDocumentFetcher.test.ts \
   src/ops/ShutdownState.test.ts \
+  src/ops/CriticalWorkerSupervisor.test.ts \
   src/signing/tests/ActivityPubHttpSignatureGoldenVectors.test.ts \
   src/core-domain/identity/RedisIdentityBindingRepository.test.ts \
   src/interop/ap/FixtureMetadata.test.ts \
+  src/interop/ap/PieFedSourceAcquisition.test.ts \
   src/interop/ap/FixtureBoundaryRunner.test.ts \
   src/interop/ap/FixtureCorpus.test.ts \
+  src/interop/ap/conversationBackfillEvidence.test.ts \
   src/search/tests/PublicContentMapping.test.ts \
   src/search/tests/StandardSiteSearch.test.ts \
   src/feed/tests/PodHydrationService.test.ts \
   src/search/tests/Os3SearchPolicy.test.ts \
   src/search/tests/PublicLexicalSearchBoundary.test.ts \
   src/utils/tests/searchConsent.test.ts \
+  src/discovery/discovery.test.ts \
+  src/discovery/AccountAddress.test.ts \
+  src/discovery/PeopleSearch.test.ts \
+  src/discovery/FollowedTags.test.ts \
+  src/discovery/CountsRefresh.test.ts \
+  src/discovery/OldPostOriginals.test.ts \
+  src/discovery/ReactedPosts.test.ts \
+  src/federation/tests/apRefs.test.ts \
+  src/federation/tests/ConversationBackfillService.test.ts \
+  src/discovery/TopicModel.test.ts \
+  src/discovery/TopicClassifier.test.ts \
+  src/at-adapter/tests/AtIngressFollowedTags.test.ts \
+  src/federation/conversation-backfill/ConversationRecheck.test.ts \
+  src/at-adapter/tests/AtThreadBackfill.test.ts \
+  src/delivery/tests/ConversationBackfillInbound.test.ts \
   src/search/tests/SearchIndexerService.test.ts \
   src/search/tests/BridgedCopies.test.ts \
-  src/protocol-bridge/tests/BridgedTargets.test.ts
+  src/search/tests/ApOriginFetchProjection.test.ts \
+  src/search/tests/Phase5_25Acceptance.test.ts \
+  src/admin/moderation/label-projection-worker.test.ts \
+  src/delivery/tests/Stream1LocalObservationAuthority.test.ts \
+  src/protocol-bridge/tests/BridgedTargets.test.ts \
+  src/protocol-bridge/tests/OwnPostPublisher.test.ts \
+  src/protocol-bridge/tests/OwnActionPublisher.test.ts \
+  src/protocol-bridge/tests/OldPostsPublisher.test.ts \
+  src/at-adapter/xrpc/tests/AtMoveInRoutes.test.ts \
+  src/public-streams/tests/catalog.test.ts \
+  src/public-streams/firehose/tests/firehose.test.ts
 
 # Exercise account route CAS, delegated signup, SAI bootstrap and recovery in
 # the protected fast lane instead of typechecking them without executing tests.

@@ -4,6 +4,7 @@ import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 import { DpopVerifier } from './DpopVerifier.js';
 import type { OAuthTokenVerifyResult } from './OAuthTypes.js';
 import type { OAuthAccessTokenVerifier } from './OAuthTokenVerifier.js';
+import { parseAuthorizationHeader } from './oauthAuthorizationHeader.js';
 import { resolveOAuthPdsAccess, splitOAuthScope } from './OAuthScopePolicy.js';
 
 interface IdentityBindingLookup {
@@ -55,7 +56,7 @@ export class BackendIntrospectionTokenVerifier implements OAuthAccessTokenVerifi
     method: string,
     htu: string,
   ): Promise<OAuthTokenVerifyResult> {
-    const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const bearer = parseAuthorizationHeader(authHeader)?.token ?? '';
     if (!bearer) {
       return { session: null, errorCode: 'invalid_token' };
     }

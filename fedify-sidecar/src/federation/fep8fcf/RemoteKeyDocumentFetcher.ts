@@ -13,6 +13,45 @@ export interface RemoteKeyDocumentFetcherOptions {
   maxRedirects?: number;
   maxKeyIdBytes?: number;
   maxPublicKeyPemBytes?: number;
+  /**
+   * Signs the GET for one hop (called again for each same-origin redirect,
+   * since the signature covers the request target). Servers in "authorized
+   * fetch" / secure mode (Mastodon secure mode, GoToSocial, Bonfire) refuse
+   * unsigned reads of actor and key documents. Returning null, or throwing,
+   * sends that hop unsigned.
+   */
+  sign?: (url: string) => Promise<RemoteDocumentSignedHeaders | null>;
+  /**
+   * Told why a fetch returned null, once, just before it does. Lets a caller
+   * tell a remote outage (retry later) from a refusal or a missing document.
+   */
+  onFailure?: (failure: RemoteDocumentFetchFailure) => void;
+  /**
+   * Upper bound on the whole fetch: every hop's signing, request and body.
+   * timeoutMs bounds each wait for headers or body bytes only, so a slow
+   * trickle or redirects could otherwise run far past it. Expiry aborts the
+   * request in flight and counts as "unavailable". Unset: no total bound.
+   */
+  totalTimeoutMs?: number;
+}
+
+export interface RemoteDocumentSignedHeaders {
+  date: string;
+  signature: string;
+}
+
+/**
+ * Why a remote document fetch failed:
+ *  - "unavailable": network error, timeout, 429 or 5xx; worth retrying later.
+ *  - "refused": any other non-2xx status (status is set), a redirect we will
+ *    not follow, or an address the egress policy refuses.
+ *  - "invalid": the URL or the response body is not acceptable.
+ */
+export interface RemoteDocumentFetchFailure {
+  kind: "unavailable" | "refused" | "invalid";
+  status?: number;
+  /** True when this fetch sent at least one signed hop. */
+  signed: boolean;
 }
 
 export interface RemoteKeyDocumentResult {
@@ -75,27 +114,53 @@ export async function fetchRemoteActivityPubDocument(
   );
   const maxRedirects = clampInteger(options.maxRedirects, DEFAULT_MAX_REDIRECTS, 0, 4);
   const keyIdValue = urlValue;
+  let signed = false;
+  const failWith = (
+    kind: RemoteDocumentFetchFailure["kind"],
+    status?: number,
+  ): null => {
+    try {
+      options.onFailure?.({ kind, ...(status !== undefined ? { status } : {}), signed });
+    } catch {
+      // A reporting callback must never change the fetch result.
+    }
+    return null;
+  };
 
+  const deadline = options.totalTimeoutMs && options.totalTimeoutMs > 0
+    ? new AbortController()
+    : null;
+  const deadlineTimer = deadline
+    ? setTimeout(() => deadline.abort(), options.totalTimeoutMs)
+    : null;
+  deadlineTimer?.unref?.();
+  try {
+    return await fetchWithinDeadline();
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer);
+  }
+
+  async function fetchWithinDeadline(): Promise<RemoteJsonDocumentResult | null> {
   if (
     typeof keyIdValue !== "string"
     || keyIdValue.length === 0
     || Buffer.byteLength(keyIdValue, "utf8") > maxKeyIdBytes
   ) {
-    return null;
+    return failWith("invalid");
   }
 
   let keyId: URL;
   try {
     keyId = new URL(keyIdValue);
   } catch {
-    return null;
+    return failWith("invalid");
   }
   if (
     (keyId.protocol !== "http:" && keyId.protocol !== "https:")
     || keyId.username
     || keyId.password
   ) {
-    return null;
+    return failWith("invalid");
   }
 
   const originalOrigin = keyId.origin;
@@ -103,31 +168,53 @@ export async function fetchRemoteActivityPubDocument(
   let current = keyId;
 
   for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
+    const headers: Record<string, string> = {
+      accept: "application/activity+json, application/ld+json",
+      "user-agent": options.userAgent,
+    };
+    if (deadline?.signal.aborted) return failWith("unavailable");
+    if (options.sign) {
+      let signature: RemoteDocumentSignedHeaders | null = null;
+      try {
+        signature = await options.sign(current.toString());
+      } catch {
+        signature = null;
+      }
+      if (
+        signature
+        && typeof signature.date === "string"
+        && typeof signature.signature === "string"
+        && signature.signature.length > 0
+      ) {
+        headers["date"] = signature.date;
+        headers["signature"] = signature.signature;
+        signed = true;
+      }
+    }
+
     let response;
     try {
       response = await secureActivityPubRequest(current, {
         method: "GET",
-        headers: {
-          accept: "application/activity+json, application/ld+json",
-          "user-agent": options.userAgent,
-        },
+        headers,
         bodyTimeout: options.timeoutMs,
         headersTimeout: options.timeoutMs,
+        ...(deadline ? { signal: deadline.signal } : {}),
       });
-    } catch {
-      return null;
+    } catch (error) {
+      return failWith(isEgressRefusal(error) ? "refused" : "unavailable");
     }
 
     if (isRedirectStatus(response.statusCode)) {
       const location = headerValue(response.headers, "location");
       releaseUndiciBody(response.body);
-      if (!location || redirectCount >= maxRedirects) return null;
+      if (!location || redirectCount >= maxRedirects) return failWith("refused", response.statusCode);
 
       let redirected: URL;
       try {
         redirected = new URL(location, current);
       } catch {
-        return null;
+        return failWith("refused", response.statusCode);
       }
       if (
         redirected.origin !== originalOrigin
@@ -135,7 +222,7 @@ export async function fetchRemoteActivityPubDocument(
         || redirected.password
         || redirected.hash
       ) {
-        return null;
+        return failWith("refused", response.statusCode);
       }
       current = redirected;
       continue;
@@ -143,28 +230,44 @@ export async function fetchRemoteActivityPubDocument(
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
       releaseUndiciBody(response.body);
-      return null;
+      const retryable = response.statusCode === 429 || response.statusCode >= 500;
+      return failWith(retryable ? "unavailable" : "refused", response.statusCode);
     }
 
-    const document = await readBoundedJsonObject(
+    const read = await readBoundedJsonObject(
       response.body as unknown as BoundedBody,
       maxResponseBytes,
     );
-    if (!document) return null;
+    // A body that broke off (timeout, reset) is a temporary failure; only an
+    // oversized or malformed body is the document's own fault.
+    if (read === BODY_INTERRUPTED) return failWith("unavailable", response.statusCode);
+    if (!read) return failWith("invalid", response.statusCode);
 
     return {
-      document,
+      document: read,
       resolvedUrl: current.toString(),
     };
   }
 
-  return null;
+  return failWith("refused");
+  }
 }
+
+/**
+ * The egress policy's refusal of an unsafe target (private address, bad
+ * scheme, ...), matched by name so this module needs nothing else from it.
+ */
+function isEgressRefusal(error: unknown): boolean {
+  return error instanceof Error
+    && (error.name === "UnsafeActivityPubTargetError" || error.name === "OutboundResidenceExpiredError");
+}
+
+const BODY_INTERRUPTED = Symbol("body-interrupted");
 
 async function readBoundedJsonObject(
   body: BoundedBody,
   maxResponseBytes: number,
-): Promise<Record<string, unknown> | null> {
+): Promise<Record<string, unknown> | null | typeof BODY_INTERRUPTED> {
   const chunks: Buffer[] = [];
   let totalBytes = 0;
 
@@ -180,7 +283,7 @@ async function readBoundedJsonObject(
     }
   } catch {
     releaseUndiciBody(body);
-    return null;
+    return BODY_INTERRUPTED;
   }
 
   try {

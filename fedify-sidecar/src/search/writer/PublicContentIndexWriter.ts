@@ -18,6 +18,7 @@ import {
 import { PublicContentDocument } from '../models/PublicContentDocument.js';
 import { SearchDocAliasCache } from './SearchDocAliasCache.js';
 import { SearchDedupService } from '../aliases/SearchDedupService.js';
+import { SearchDocIdStrategy } from '../identity/SearchDocIdStrategy.js';
 import {
   detectBridgedCopy,
   originalDocIdOf,
@@ -31,6 +32,12 @@ export interface BridgedCopyOptions {
   locator?: BridgedOriginLocator;
   /** Told when a copy arrived before its original, so the original can be pulled from its own server. */
   onStandIn?: (claim: BridgedCopyClaim, originalDocId: string) => void;
+  /**
+   * Told when a known ATProto copy of an indexed original comes back with a new CID (the
+   * original was edited and the bridge passed the edit on), so the edited original can be
+   * pulled from its own server rather than taking the copy's word for it.
+   */
+  onCopyEdited?: (claim: BridgedCopyClaim, originalDocId: string) => void;
   /** Shared with the protocol bridge, which sends our users' interactions to the copy. */
   copyStore?: BridgedCopyStore;
 }
@@ -47,12 +54,14 @@ export interface PublicContentStore {
   upsertMany?(entries: Array<{ id: string; doc: Partial<PublicContentDocument> }>): Promise<BulkUpsertResult[]>;
   updateScripted(id: string, script: string, params: Record<string, any>): Promise<void>;
   delete(id: string): Promise<void>;
+  /** Write the whole document in place of what is stored, dropping fields it leaves out. */
+  replace?(id: string, doc: PublicContentDocument): Promise<void>;
   deleteByAuthor(author: {
     canonicalId?: string;
     apUri?: string;
     did?: string;
     handle?: string;
-  }): Promise<void>;
+  }, options?: { keepSearchableByPost?: boolean; keepHashtagged?: boolean }): Promise<void>;
   /** Remove every document of a standard.site publication. */
   deleteByPublication?(publicationUri: string): Promise<void>;
 }
@@ -89,6 +98,25 @@ export class PublicContentIndexWriter {
 
     const targetDocId = await this.dedupService.resolveStableDocId(event);
     const existingDoc = await this.osClient.get(targetDocId);
+
+    if (event.hashtagOnly && existingDoc && !existingDoc.isDeleted && existingDoc.hashtagOnly !== true) {
+      // Only the author's own edit takes a searchable post out of search.
+      if (!event.searchWithdrawn) return;
+      if (existingDoc.bridge?.standIn || !isSameObject(existingDoc, event)) {
+        // Also written from the other network, so it can't be narrowed in
+        // place: remove it, if it is this author's.
+        if (event.ap && event.author.apUri) {
+          await this.onDelete({
+            stableDocId: event.stableDocId,
+            reason: 'search_consent_revoked',
+            deleteMode: 'hard',
+            deletedAt: new Date().toISOString(),
+            apOwner: { objectUri: event.ap.objectUri, actorUri: event.author.apUri },
+          });
+        }
+        return;
+      }
+    }
 
     // The original arrived where a bridged copy was standing in for it: the
     // original's own content replaces the copy's, and the copy stays linked.
@@ -337,6 +365,17 @@ export class PublicContentIndexWriter {
 
     // A bridged copy going away removes only that copy; the original stays.
     const copyUri = event.stableDocId.replace(/^(ap|at):/, '');
+    if (event.apDeleter) {
+      const existing = await this.osClient.get(resolvedId);
+      if (existing) {
+        const isThisPost = resolvedId === event.stableDocId || existing.ap?.objectUri === copyUri;
+        // A bridged copy records no author of its own: its server is its owner.
+        const allowed = isThisPost
+          ? deleterOwns(event.apDeleter, existing, copyUri)
+          : sameOrigin(event.apDeleter, copyUri);
+        if (!allowed) return;
+      }
+    }
     if (resolvedId !== event.stableDocId) {
       const holder = await this.osClient.get(resolvedId);
       const copies = holder?.bridge?.copies ?? [];
@@ -346,7 +385,7 @@ export class PublicContentIndexWriter {
         if (this.bridged.copyStore && originalRef) await this.bridged.copyStore.removeCopy(originalRef, copyUri);
         if (holder.bridge?.standIn && remaining.length === 0) {
           if (event.deleteMode === 'hard') await this.osClient.delete(resolvedId);
-          else await this.osClient.upsert(resolvedId, { isDeleted: true, indexedAt: new Date().toISOString() });
+          else await this.writeTombstone(resolvedId, holder);
         } else {
           const bridge = { ...holder.bridge, copies: remaining, originEngagement: originCountsOf(holder) };
           await this.osClient.upsert(resolvedId, {
@@ -369,13 +408,20 @@ export class PublicContentIndexWriter {
       await this.osClient.delete(resolvedId);
     } else {
       const existingDoc = await this.osClient.get(resolvedId);
-      if (existingDoc) {
-        await this.osClient.upsert(resolvedId, {
-          isDeleted: true,
-          indexedAt: new Date().toISOString(),
-        });
-      }
+      if (existingDoc) await this.writeTombstone(resolvedId, existingDoc);
     }
+  }
+
+  /**
+   * A deleted post keeps only what stops a late or replayed copy of it from
+   * coming back (its ids, author and bridged copies' ids), not its text, tags
+   * or media, so a
+   * deletion frees its storage and its words are no longer held.
+   */
+  private async writeTombstone(id: string, doc: PublicContentDocument): Promise<void> {
+    const tombstone = tombstoneOf(doc, new Date().toISOString());
+    if (this.osClient.replace) await this.osClient.replace(id, tombstone);
+    else await this.osClient.upsert(id, { isDeleted: true, indexedAt: tombstone.indexedAt });
   }
 
   async onDeleteByPublication(event: { publicationUri: string }): Promise<void> {
@@ -383,7 +429,10 @@ export class PublicContentIndexWriter {
   }
 
   async onDeleteByAuthor(event: SearchPublicDeleteByAuthorV1): Promise<void> {
-    await this.osClient.deleteByAuthor(event.author);
+    await this.osClient.deleteByAuthor(event.author, {
+      keepSearchableByPost: event.keepSearchableByPost === true,
+      keepHashtagged: event.keepHashtagged === true,
+    });
   }
 
   /**
@@ -440,6 +489,16 @@ export class PublicContentIndexWriter {
 
     if (existing && !existing.bridge?.standIn) {
       // The original is indexed: remember the copy and add what it collected to the counts.
+      const previousCopy = existing.bridge?.copies?.find((entry) => entry.uri === copy.uri);
+      if (
+        copy.protocol === 'at'
+        && event.upsertKind === 'full'
+        && previousCopy?.cid
+        && copy.cid
+        && previousCopy.cid !== copy.cid
+      ) {
+        this.bridged.onCopyEdited?.(claim, originalDocId);
+      }
       const origin = originCountsOf(existing);
       const bridge = { ...existing.bridge, copies: addCopy(existing.bridge?.copies, copy), originEngagement: origin };
       const engagement = withCopyCounts(origin, bridge);
@@ -484,8 +543,8 @@ export class PublicContentIndexWriter {
 
   /**
    * Remove the stand-in an untraced copy left under its own id, once the copy
-   * is traced to its original. The copy's alias still pointing at its own id is
-   * what marks it, so a traced copy costs one alias read and no extra search
+   * is traced to its original. A traced copy's alias points at the original, so
+   * it costs one alias read; only a copy with no such alias yet costs a search
    * request.
    */
   private async dropUntracedStandIn(
@@ -496,7 +555,7 @@ export class PublicContentIndexWriter {
     if (ownId === targetDocId) return;
     const aliased =
       copy.protocol === 'ap' ? await this.aliasCache.getByApUri(copy.uri) : await this.aliasCache.getByAtUri(copy.uri);
-    if (aliased !== ownId) return;
+    if (aliased && aliased !== ownId) return;
     const stray = await this.osClient.get(ownId);
     if (stray?.bridge?.standIn && (stray.bridge.copies ?? []).every((entry) => entry.uri === copy.uri)) {
       await this.osClient.delete(ownId);
@@ -523,6 +582,7 @@ export class PublicContentIndexWriter {
           sourceKind: event.sourceKind,
           author: event.author,
           text: event.content.text,
+          ...(foldedText(event.content.text) ? { searchText: foldedText(event.content.text)! } : {}),
           createdAt: event.content.createdAt,
           langs: event.content.langs,
           tags: event.content.tags,
@@ -540,6 +600,8 @@ export class PublicContentIndexWriter {
     if (existingDoc && sameObject) {
       // An edit replaces what the author can change; first-seen time,
       // engagement and protocol presence stay.
+      const folded = foldedText(event.content.text);
+      if (folded || doc.searchText) doc.searchText = folded;
       doc.text = event.content.text;
       doc.langs = event.content.langs;
       doc.tags = event.content.tags;
@@ -571,6 +633,10 @@ export class PublicContentIndexWriter {
       // An explicit empty array clears previously indexed attachments.
       doc.mediaItems = event.media.items ?? [];
     }
+    // Written even when false: an edit can take the post's own choice back.
+    if (event.searchableByPost !== undefined) doc.searchableByPost = event.searchableByPost;
+    // Always written: a post whose author joins search must lose the mark.
+    doc.hashtagOnly = event.hashtagOnly === true;
     if (event.ap) doc.ap = { ...doc.ap, ...event.ap };
     if (event.at) doc.at = { ...doc.at, ...event.at };
     if (!existingDoc) {
@@ -590,8 +656,15 @@ export class PublicContentIndexWriter {
 
   private async publishAliases(event: SearchPublicUpsertV1, targetDocId: string): Promise<void> {
     if (event.canonicalContentId) await this.aliasCache.setCanonicalId(event.canonicalContentId, targetDocId);
-    if (event.ap?.objectUri) await this.aliasCache.setApUri(event.ap.objectUri, targetDocId);
-    if (event.at?.uri) await this.aliasCache.setAtUri(event.at.uri, targetDocId);
+    // A document filed under its own address needs no alias: that id is what a lookup falls back to. Nearly every post
+    // in search is one of these, and an entry for each, kept for good, filled Redis.
+    const { ap, at } = event;
+    if (ap?.objectUri && targetDocId !== SearchDocIdStrategy.forRemoteAp(ap.objectUri)) {
+      await this.aliasCache.setApUri(ap.objectUri, targetDocId);
+    }
+    if (at?.uri && targetDocId !== SearchDocIdStrategy.forRemoteAt(at.uri)) {
+      await this.aliasCache.setAtUri(at.uri, targetDocId);
+    }
   }
 
   private async resolveDeleteStableDocId(stableDocId: string): Promise<string> {
@@ -674,6 +747,8 @@ function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV
   return existing.text === c.text &&
     same(existing.contentKind, c.kind) &&
     (c.sourceSafety === undefined || same(existing.sourceSafety, c.sourceSafety)) &&
+    (event.searchableByPost === undefined || (existing.searchableByPost === true) === event.searchableByPost) &&
+    (existing.hashtagOnly === true) === (event.hashtagOnly === true) &&
     (event.at?.cid === undefined || existing.at?.cid === event.at.cid) &&
     same(existing.title, c.title) &&
     same(existing.summary, c.summary) &&
@@ -684,6 +759,12 @@ function sameContent(existing: PublicContentDocument, event: SearchPublicUpsertV
     same(existing.replyToStableId, event.relations?.replyToStableId) &&
     same(existing.quoteOfStableId, event.relations?.quoteOfStableId) &&
     (!event.media || (existing.hasMedia === event.media.hasMedia && existing.mediaCount === event.media.mediaCount && same(existing.mediaItems ?? [], event.media.items ?? [])));
+}
+
+/** The text after Unicode NFKC when that changes it, else null. */
+function foldedText(text: string): string | null {
+  const folded = text.normalize('NFKC');
+  return folded === text ? null : folded;
 }
 
 type CopyEntry = NonNullable<NonNullable<PublicContentDocument['bridge']>['copies']>[number];
@@ -774,7 +855,7 @@ function replacingStandIn(
 ): Partial<PublicContentDocument> {
   const cleared = doc as Record<string, unknown>;
   for (const key of [
-    'contentKind', 'title', 'summary', 'url', 'publicationUri', 'langs', 'tags', 'emojis',
+    'contentKind', 'title', 'summary', 'url', 'publicationUri', 'langs', 'tags', 'emojis', 'searchText',
     'replyToStableId', 'quoteOfStableId', 'canonicalContentId',
   ]) {
     if (cleared[key] === undefined) cleared[key] = null;
@@ -788,4 +869,67 @@ function replacingStandIn(
     handle: event.author.handle ?? null,
   };
   return doc;
+}
+
+/** The parts of a deleted document a tombstone keeps. */
+export function tombstoneOf(doc: PublicContentDocument, indexedAt: string): PublicContentDocument {
+  const author: PublicContentDocument['author'] = {};
+  if (doc.author?.canonicalId) author.canonicalId = doc.author.canonicalId;
+  if (doc.author?.apUri) author.apUri = doc.author.apUri;
+  if (doc.author?.did) author.did = doc.author.did;
+  return {
+    stableDocId: doc.stableDocId,
+    ...(doc.canonicalContentId ? { canonicalContentId: doc.canonicalContentId } : {}),
+    protocolPresence: doc.protocolPresence ?? [],
+    sourceKind: doc.sourceKind,
+    ...(doc.ap ? { ap: doc.ap } : {}),
+    ...(doc.at ? { at: doc.at } : {}),
+    ...(doc.publicationUri ? { publicationUri: doc.publicationUri } : {}),
+    // Bridged copies still route their own deletes here through their aliases.
+    ...(doc.bridge?.copies?.length || doc.bridge?.standIn
+      ? {
+          bridge: {
+            ...(doc.bridge.copies?.length
+              ? { copies: doc.bridge.copies.map((copy) => ({ protocol: copy.protocol, uri: copy.uri })) }
+              : {}),
+            ...(doc.bridge.standIn ? { standIn: true } : {}),
+          },
+        }
+      : {}),
+    author,
+    // An author's later account-search opt-out spares these, as before the delete.
+    ...(doc.searchableByPost === true ? { searchableByPost: true } : {}),
+    ...(doc.hashtagOnly === true ? { hashtagOnly: true } : {}),
+    text: '',
+    createdAt: doc.createdAt,
+    hasMedia: false,
+    mediaCount: 0,
+    isDeleted: true,
+    indexedAt,
+  };
+}
+
+function originOf(uri: string | undefined): string | null {
+  if (!uri) return null;
+  try {
+    return new URL(uri).origin;
+  } catch {
+    return null;
+  }
+}
+
+function sameOrigin(a: string | undefined, b: string | undefined): boolean {
+  const left = originOf(a);
+  return left !== null && left === originOf(b);
+}
+
+/**
+ * Whether an ActivityPub Delete's sender may remove this document: it wrote
+ * the post, or the document names no ActivityPub author and the sender is on
+ * the post's own server (the rule Mastodon applies to Deletes).
+ */
+export function deleterOwns(deleter: string, doc: PublicContentDocument, objectUri: string): boolean {
+  const author = doc.author?.apUri;
+  if (author) return author === deleter;
+  return sameOrigin(deleter, doc.ap?.objectUri ?? objectUri);
 }

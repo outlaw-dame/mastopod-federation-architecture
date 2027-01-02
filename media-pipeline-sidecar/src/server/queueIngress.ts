@@ -9,6 +9,7 @@ import { enqueue } from '../queue/producer';
 import { initRedis, redis } from '../queue/redisClient';
 import { sanitizeOptionalText } from '../ingest/sanitizeMetadata';
 import { logger } from '../logger';
+import { mediaFederationBlocks } from '../remote/federationBlocks';
 import { handleMediaRoutes } from './mediaRoutes';
 import { startRemoteMediaEviction } from '../remote/remoteMediaProxy';
 import { assertPrivateMediaConfig, mediaDeliveryConfigWarnings } from '../storage/filebaseClient';
@@ -227,6 +228,7 @@ async function main(): Promise<void> {
     logger.warn({ warning }, 'media-delivery-config-warning');
   }
   await initRedis();
+  await mediaFederationBlocks().fresh();
   if (config.remoteMediaProxySecret) startRemoteMediaEviction(config.remoteMediaEvictionIntervalMs);
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);

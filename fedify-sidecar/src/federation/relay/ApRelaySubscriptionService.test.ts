@@ -10,10 +10,13 @@ import {
   DEFAULT_FEED_RELAY_ACTOR_URLS,
   DEFAULT_PUBLISHING_RELAY_ACTOR_URLS,
   DEFAULT_RELAY_ACTOR_URLS,
+  DEFAULT_SERVER_RELAY_HOSTS,
   parseLitePubRelayActorUrls,
   parseRelayActorUrls,
   validateRelayActorUrl,
   isFollowOnlyRelay,
+  serverRelayActorUrls,
+  LOOPS_RELAY_ACTOR_URL,
   resolveRelayActorUrls,
 } from "./ApRelaySubscriptionService.js";
 
@@ -225,7 +228,8 @@ describe("validateRelayActorUrl", () => {
 });
 
 describe("follow-only relays", () => {
-  it("recognises relay.fedi.buzz feeds and no others", () => {
+  it("recognises relay.fedi.buzz feeds, Loops' relay and no others", () => {
+    expect(isFollowOnlyRelay(LOOPS_RELAY_ACTOR_URL)).toBe(true);
     expect(isFollowOnlyRelay("https://relay.fedi.buzz/instance/mastodon.social")).toBe(true);
     expect(isFollowOnlyRelay("https://relay.fedi.buzz/tag/fediverse")).toBe(true);
     expect(isFollowOnlyRelay("https://relay.example/actor")).toBe(false);
@@ -355,8 +359,8 @@ describe("relays dropped from the configuration", () => {
 
 describe("DEFAULT_RELAY_ACTOR_URLS", () => {
   it("lists 40 distinct lowercase relay.fedi.buzz instance feeds that pass validation", () => {
-    expect(DEFAULT_FEED_RELAY_ACTOR_URLS).toHaveLength(40);
-    expect(new Set(DEFAULT_FEED_RELAY_ACTOR_URLS).size).toBe(40);
+    expect(DEFAULT_FEED_RELAY_ACTOR_URLS).toHaveLength(39);
+    expect(new Set(DEFAULT_FEED_RELAY_ACTOR_URLS).size).toBe(39);
     for (const url of DEFAULT_FEED_RELAY_ACTOR_URLS) {
       expect(url).toBe(url.toLowerCase());
       expect(url.startsWith("https://relay.fedi.buzz/instance/")).toBe(true);
@@ -375,6 +379,260 @@ describe("DEFAULT_RELAY_ACTOR_URLS", () => {
       ...DEFAULT_FEED_RELAY_ACTOR_URLS,
       ...DEFAULT_PUBLISHING_RELAY_ACTOR_URLS,
     ]);
-    expect(new Set(DEFAULT_RELAY_ACTOR_URLS).size).toBe(41);
+    expect(new Set(DEFAULT_RELAY_ACTOR_URLS).size).toBe(40);
+  });
+});
+
+describe("Akkoma and Pleroma servers' own relays", () => {
+  const SERVER = "https://akkoma.test/relay";
+  const WEEK = 7 * 24 * 60 * 60 * 1_000;
+
+  function makeServerService(isServerBlocked?: (url: string) => boolean) {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify({
+      id: url, type: "Application", inbox: `${url}/inbox`,
+    }), { status: 200 })));
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    const service = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: [],
+      serverRelayActorUrls: [SERVER],
+      ...(isServerBlocked ? { isServerBlocked } : {}),
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    return { service, queue };
+  }
+  const sentActivities = (queue: { enqueueOutboxIntent: { mock: { calls: unknown[][] } } }) =>
+    queue.enqueueOutboxIntent.mock.calls.map((call) => JSON.parse((call[0] as { activity: string }).activity));
+
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("names valid, distinct servers by default, and none when relays or these are off", () => {
+    const urls = serverRelayActorUrls(undefined);
+    expect(urls).toEqual(DEFAULT_SERVER_RELAY_HOSTS.map((host) => `https://${host}/relay`));
+    for (const url of urls) expect(validateRelayActorUrl(url)?.href).toBe(url);
+    expect(new Set(urls).size).toBe(urls.length);
+    expect(serverRelayActorUrls("  ", RELAY)).toEqual(urls);
+    expect(serverRelayActorUrls("none")).toEqual([]);
+    for (const off of ["none", "Off", " false "]) expect(serverRelayActorUrls(undefined, off)).toEqual([]);
+  });
+
+  it("takes an operator's own servers, and leaves one named in AP_RELAY_ACTOR_URLS to that list", () => {
+    expect(serverRelayActorUrls("Akkoma.test, other.test,akkoma.test,bad host,x/y,localhost")).toEqual([
+      SERVER, "https://other.test/relay",
+    ]);
+    expect(serverRelayActorUrls("akkoma.test,other.test", `litepub:${SERVER}`)).toEqual(["https://other.test/relay"]);
+  });
+
+  it("is followed as an actor, and gets no copies of our posts once it accepts", async () => {
+    const { service, queue } = makeServerService();
+    await followOnce(service);
+    const [follow] = sentActivities(queue);
+    expect(follow).toMatchObject({ type: "Follow", actor: LOCAL, object: SERVER, to: [SERVER] });
+    expect(await service.handleRelayResponse(SERVER, { type: "Accept", object: follow })).toBe(true);
+    expect((await service.getRelayStatuses())[0]?.state).toBe("accepted");
+    expect(await service.getAcceptedRelayTargets()).toEqual([]);
+  });
+
+  it("is not asked again after a no", async () => {
+    vi.useFakeTimers({ now: new Date("2027-01-01T00:00:00Z"), toFake: ["Date"] });
+    const { service, queue } = makeServerService();
+    await followOnce(service);
+    await service.handleRelayResponse(SERVER, { type: "Reject", object: sentActivities(queue)[0] });
+    vi.setSystemTime(Date.now() + 5 * WEEK);
+    await followOnce(service);
+    expect(queue.enqueueOutboxIntent).toHaveBeenCalledTimes(1);
+  });
+
+  it("is asked three times at most, a week apart, when it never answers", async () => {
+    vi.useFakeTimers({ now: new Date("2027-01-01T00:00:00Z"), toFake: ["Date"] });
+    const { service, queue } = makeServerService();
+    for (let day = 0; day < 60; day += 1) {
+      await followOnce(service);
+      vi.setSystemTime(Date.now() + WEEK / 7);
+    }
+    expect(queue.enqueueOutboxIntent).toHaveBeenCalledTimes(3);
+  });
+
+  it("is not followed while our block lists name the server, and is unfollowed when they start to", async () => {
+    let blocked = true;
+    const { service, queue } = makeServerService((url) => blocked && url === SERVER);
+    await followOnce(service);
+    expect(queue.enqueueOutboxIntent).not.toHaveBeenCalled();
+    blocked = false;
+    await followOnce(service);
+    blocked = true;
+    await followOnce(service);
+    expect(sentActivities(queue).map((activity) => activity.type)).toEqual(["Follow", "Undo"]);
+  });
+
+  it("remembers a no, and how often it was asked, while a block takes it off the list", async () => {
+    vi.useFakeTimers({ now: new Date("2027-01-01T00:00:00Z"), toFake: ["Date"] });
+    let blocked = false;
+    const refused = makeServerService(() => blocked);
+    await followOnce(refused.service);
+    await refused.service.handleRelayResponse(SERVER, { type: "Reject", object: sentActivities(refused.queue)[0] });
+    const silent = makeServerService(() => blocked);
+    for (let week = 0; week < 3; week += 1) {
+      await followOnce(silent.service);
+      vi.setSystemTime(Date.now() + WEEK);
+    }
+    for (blocked of [true, false]) {
+      await followOnce(refused.service);
+      await followOnce(silent.service);
+      vi.setSystemTime(Date.now() + WEEK);
+    }
+    expect(sentActivities(refused.queue).map((activity) => activity.type)).toEqual(["Follow"]);
+    expect(sentActivities(silent.queue).map((activity) => activity.type)).toEqual(["Follow", "Follow", "Follow", "Undo"]);
+  });
+});
+
+describe("tag relays for followed hashtags", () => {
+  const TAG_RELAY = "https://relay.fedi.buzz/tag/ai";
+
+  function mockAnyRelayActor() {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => new Response(JSON.stringify({
+        id: String(input),
+        type: "Application",
+        inbox: "https://relay.fedi.buzz/inbox",
+      }), { status: 200, headers: { "content-type": "application/activity+json" } })),
+    );
+  }
+
+  it("follows a tag relay while the tag is followed, and unfollows it once nobody follows the tag", async () => {
+    mockAnyRelayActor();
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    let tagRelays = [TAG_RELAY];
+    const service = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: [],
+      dynamicRelayActorUrls: async () => tagRelays,
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await (service as any).runSubscriptionPass();
+    expect(JSON.parse(firstFollowActivity(queue))).toMatchObject({ type: "Follow", actor: LOCAL });
+    expect(await redis.smembers("ap:relay:known")).toEqual([TAG_RELAY]);
+    // A follow-only relay never gets our posts.
+    expect(await service.getAcceptedRelayTargets()).toEqual([]);
+
+    queue.enqueueOutboxIntent.mockClear();
+    tagRelays = [];
+    await (service as any).runSubscriptionPass();
+    const undo = JSON.parse((queue.enqueueOutboxIntent.mock.calls[0]![0] as { activity: string }).activity);
+    expect(undo).toMatchObject({ type: "Undo", object: { type: "Follow" } });
+    expect(await redis.smembers("ap:relay:known")).toEqual([]);
+  });
+
+  it("follows Loops' relay as an actor, takes its Accept, and never sends it our posts", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify({
+      id: url, type: "Service", inbox: "https://relay.loopsplatform.com/inbox",
+    }), { status: 200 })));
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    const service = new ApRelaySubscriptionService(fakeRedis() as any, queue as any, {
+      relayActorUrls: [],
+      dynamicRelayActorUrls: async () => [LOOPS_RELAY_ACTOR_URL],
+      litePubRelayActorUrls: [LOOPS_RELAY_ACTOR_URL],
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await (service as any).runSubscriptionPass();
+    const follow = JSON.parse(firstFollowActivity(queue));
+    expect(follow).toMatchObject({ type: "Follow", actor: LOCAL, object: LOOPS_RELAY_ACTOR_URL });
+    expect(await service.handleRelayResponse(LOOPS_RELAY_ACTOR_URL, { type: "Accept", object: follow })).toBe(true);
+    expect((await service.getRelayStatuses())[0]?.state).toBe("accepted");
+    expect(await service.getAcceptedRelayTargets()).toEqual([]);
+  });
+
+  describe("accounts to follow", () => {
+    const ANN = { uri: "https://loops.test/ap/users/1", inbox: "https://loops.test/ap/users/1/inbox" };
+    const BOB = { uri: "https://loops.test/ap/users/2", inbox: "https://loops.test/ap/users/2/inbox" };
+    const WEEK = 7 * 24 * 60 * 60 * 1000;
+
+    function following(accounts: () => Promise<{ uri: string; inbox: string }[]>, redis = fakeRedis()) {
+      const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+      const service = new ApRelaySubscriptionService(redis as any, queue as any, {
+        relayActorUrls: [], followedAccounts: accounts, localActorUri: LOCAL, domain: "pods.test",
+      });
+      const sent = () => queue.enqueueOutboxIntent.mock.calls.map(([intent]) => JSON.parse(intent.activity));
+      return { service, redis, sent, pass: () => (service as any).runSubscriptionPass() as Promise<void> };
+    }
+
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("follows each once, and sends them none of our posts", async () => {
+      vi.useFakeTimers();
+      const { service, sent, pass } = following(async () => [ANN]);
+      await pass();
+      expect(sent()).toEqual([expect.objectContaining({ type: "Follow", actor: LOCAL, object: ANN.uri, to: [ANN.uri] })]);
+      expect(await service.handleRelayResponse(ANN.uri, { type: "Accept", object: sent()[0] })).toBe(true);
+      expect(await service.getAcceptedRelayTargets()).toEqual([]);
+      vi.advanceTimersByTime(5 * WEEK);
+      await pass();
+      expect(sent()).toHaveLength(1);
+    });
+
+    it("never asks again after a no, and three times at most without an answer", async () => {
+      vi.useFakeTimers();
+      const { service, sent, pass } = following(async () => [ANN, BOB]);
+      await pass();
+      await service.handleRelayResponse(ANN.uri, { type: "Reject", object: sent()[0] });
+      for (let week = 0; week < 6; week += 1) {
+        vi.advanceTimersByTime(WEEK);
+        await pass();
+      }
+      expect(sent().map(({ object }) => object)).toEqual([ANN.uri, BOB.uri, BOB.uri, BOB.uri]);
+    });
+
+    it("remembers a no, and how often it asked, when the list is emptied and filled again", async () => {
+      vi.useFakeTimers();
+      const redis = fakeRedis();
+      const on = following(async () => [ANN, BOB], redis);
+      await on.pass();
+      await on.service.handleRelayResponse(ANN.uri, { type: "Reject", object: on.sent()[0] });
+      const off = following(async () => [], redis);
+      await off.pass();
+      expect(off.sent()).toEqual([expect.objectContaining({ type: "Undo", object: expect.objectContaining({ object: BOB.uri }) })]);
+      const again = following(async () => [ANN, BOB], redis);
+      for (let week = 0; week < 6; week += 1) {
+        await again.pass();
+        vi.advanceTimersByTime(WEEK);
+      }
+      expect(again.sent().map(({ object }) => object)).toEqual([BOB.uri, BOB.uri]);
+    });
+
+    it("unfollows one that left the list, but none because the list can't be read", async () => {
+      const redis = fakeRedis();
+      const first = following(async () => [ANN, BOB], redis);
+      await first.pass();
+      const unread = following(async () => { throw new Error("Valkey is down"); }, redis);
+      await unread.pass();
+      expect(unread.sent()).toEqual([]);
+      const without = following(async () => [ANN], redis);
+      await without.pass();
+      expect(without.sent()).toEqual([expect.objectContaining({ type: "Undo", object: expect.objectContaining({ type: "Follow", object: BOB.uri }) })]);
+    });
+  });
+
+  it("keeps the last tag relays when they can't be read, rather than unfollowing them all", async () => {
+    mockAnyRelayActor();
+    const redis = fakeRedis();
+    const queue = { enqueueOutboxIntent: vi.fn().mockResolvedValue("1-0") };
+    let fail = false;
+    const service = new ApRelaySubscriptionService(redis as any, queue as any, {
+      relayActorUrls: [],
+      dynamicRelayActorUrls: async () => { if (fail) throw new Error("valkey down"); return [TAG_RELAY]; },
+      localActorUri: LOCAL,
+      domain: "pods.test",
+    });
+    await (service as any).runSubscriptionPass();
+    queue.enqueueOutboxIntent.mockClear();
+    fail = true;
+    await (service as any).runSubscriptionPass();
+    const sent = queue.enqueueOutboxIntent.mock.calls.map((call) => JSON.parse((call[0] as { activity: string }).activity).type);
+    expect(sent).not.toContain("Undo");
+    expect(await redis.smembers("ap:relay:known")).toEqual([TAG_RELAY]);
   });
 });

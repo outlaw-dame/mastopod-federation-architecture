@@ -43,7 +43,9 @@ export function sanitizeJsonValue(
   const maxNodes = options.maxNodes ?? 10_000;
   const maxArrayLength = options.maxArrayLength ?? 1_000;
   const maxObjectKeys = options.maxObjectKeys ?? 1_000;
-  const seen = new WeakSet<object>();
+  // The objects and arrays the walk is inside now. Only meeting one of these again is a cycle: the same object in
+  // two places is ordinary JSON, as when a reply names one post as both its parent and its thread's root.
+  const ancestors = new Set<object>();
   let visited = 0;
 
   const sanitized = walk(value, 0);
@@ -133,7 +135,10 @@ export function sanitizeJsonValue(
           `JSON array exceeded maximum length ${maxArrayLength}.`,
         );
       }
-      return input.map((item) => walk(item, depth + 1));
+      enter(input);
+      const items = input.map((item) => walk(item, depth + 1));
+      ancestors.delete(input);
+      return items;
     }
 
     const prototype = Object.getPrototypeOf(input);
@@ -144,14 +149,7 @@ export function sanitizeJsonValue(
       );
     }
 
-    if (seen.has(input)) {
-      throw new SafeJsonError(
-        "SAFE_JSON_UNSUPPORTED_OBJECT",
-        "Circular JSON payloads are not allowed.",
-      );
-    }
-
-    seen.add(input);
+    enter(input);
     const entries = Object.entries(input);
     if (entries.length > maxObjectKeys) {
       throw new SafeJsonError(
@@ -167,7 +165,18 @@ export function sanitizeJsonValue(
       }
       output[key] = walk(entryValue, depth + 1);
     }
+    ancestors.delete(input);
     return output;
+  }
+
+  function enter(container: object): void {
+    if (ancestors.has(container)) {
+      throw new SafeJsonError(
+        "SAFE_JSON_UNSUPPORTED_OBJECT",
+        "Circular JSON payloads are not allowed.",
+      );
+    }
+    ancestors.add(container);
   }
 }
 

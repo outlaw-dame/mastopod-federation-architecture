@@ -3,6 +3,7 @@
  * external at runtime (before the operator detaches it) must be refused for
  * writes and sessions, and answered as "not hosted here" for repo reads.
  */
+import { Readable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { DefaultAtSessionService } from '../auth/DefaultAtSessionService.js';
 import type {
@@ -174,7 +175,7 @@ describe('writes for a still-external binding are refused', () => {
       rejectLocationMetadata: true,
       isExternalAccount: async () => true,
     });
-    await expectXrpcError(route.handle(Buffer.from('x'), 'image/png', AUTH), 400, 'InvalidRequest', LINKED_MESSAGE);
+    await expectXrpcError(route.handle(Readable.from([Buffer.from('x')]), 'image/png', AUTH), 400, 'InvalidRequest', LINKED_MESSAGE);
     expect(putTemporary).not.toHaveBeenCalled();
   });
 

@@ -1,0 +1,43 @@
+name: Translation checks
+
+on:
+  pull_request:
+    paths: ['translation-sidecar/**', '.github/workflows/translation-checks.yml']
+  push:
+    branches: [master]
+    paths: ['translation-sidecar/**', '.github/workflows/translation-checks.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: translation-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The image as it is deployed, with its model, on real sentences.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false }
+      - name: Build the image
+        run: docker build -t translation translation-sidecar
+      - name: It does not start without a key
+        run: if docker run --rm translation; then exit 1; fi
+      - name: Translate posts
+        run: |
+          set -euo pipefail
+          key=$(openssl rand -hex 24)
+          docker run -d --name translation --memory 3g -e LLAMA_API_KEY="$key" -e SLEEP_AFTER_SECONDS=10 -p 127.0.0.1:8080:8080 translation
+          (while sleep 4; do docker stats --no-stream --format '{{.MemUsage}}' translation; done) & watching=$!
+          node translation-sidecar/tests/image.ts "$key"
+          kill "$watching"
+      - name: Its log has none of the posts
+        run: |
+          docker logs translation > log.txt 2>&1
+          if grep -iE 'Hamburg|painting|kitchen|BANANE|マラソン' log.txt; then exit 1; fi
+      - name: What the service said
+        if: always()
+        run: docker logs translation 2>&1 | tail -40

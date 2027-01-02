@@ -1,6 +1,6 @@
 # Build stage
-# Debian (glibc), not Alpine (musl): onnxruntime-node, which @xenova/transformers loads for the
-# keyword-policy embeddings, ships glibc binaries only, and on Alpine the process died at startup
+# Debian (glibc), not Alpine (musl): onnxruntime-node, which the topic model's process loads
+# (topic-model/), ships glibc binaries only, and on Alpine the process died at startup
 # ("Error loading shared library ld-linux-x86-64.so.2"). The interop image already runs on bookworm.
 FROM node:22-bookworm-slim AS builder
 
@@ -27,8 +27,24 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 COPY --from=builder /app/dist ./dist
 
+# The topic model's own process and dependencies (src/discovery/TopicModel.ts). Its ONNX runtime
+# would otherwise fetch CUDA libraries, and ships builds for other systems.
+COPY topic-model ./topic-model
+RUN cd topic-model && ONNXRUNTIME_NODE_INSTALL=skip npm ci --omit=dev && npm cache clean --force && \
+    rm -rf node_modules/onnxruntime-node/bin/napi-v*/darwin node_modules/onnxruntime-node/bin/napi-v*/win32
+
 RUN groupadd --system --gid 1001 nodejs && \
     useradd --system --uid 1001 --gid nodejs --no-create-home --shell /usr/sbin/nologin fedify
+
+# Where the topic model is baked in, so a start loads it from disk.
+ENV HF_CACHE_DIR=/app/models
+RUN mkdir -p /app/models && chown fedify:nodejs /app/models
+
+# EmbeddingGemma 2's text and picture parts (4-bit), pinned in topic-model/model.json.
+# Without it the image still builds, and posts are sorted by hashtags and word lists alone.
+RUN (node topic-model/prefetch.mjs /app/models \
+      || (rm -rf /app/models/onnx-community && echo 'Topic model not baked in; it stays off')) && \
+    chown -R fedify:nodejs /app/models
 
 USER fedify
 

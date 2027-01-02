@@ -42,6 +42,7 @@ import type { AtProjectionWorker } from '../projection/AtProjectionWorker.js';
 import type { AtBlockRecordObserver } from '../blocks/AtBlockRelationService.js';
 import type { AtLocalFollowObserver } from '../ingress/AtIngressRelevancePolicy.js';
 import { isValidDid } from '../identity/HandleResolutionReader.js';
+import { toValidStrongRef } from '../repo/AtTargetAliasResolver.js';
 import { isListUri } from '../blocks/AtBlockListUris.js';
 import type { IdentityBindingRepository } from '../../core-domain/identity/IdentityBindingRepository.js';
 import type {
@@ -295,6 +296,9 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
     const nativeRecord = extractNativeRecord(p, 'app.bsky.actor.profile');
     const ownerDid = await this._resolveManagedDid(mutation);
     const profileMedia = parseBridgeProfileMediaPayload(p['_bridgeProfileMedia']);
+    const patchFields = Array.isArray(p['_bridgeProfilePatch'])
+      ? (p['_bridgeProfilePatch'] as unknown[]).filter((field): field is string => typeof field === 'string')
+      : undefined;
 
     if (ownerDid && this.profileMediaStore) {
       if (profileMedia.avatar) {
@@ -326,6 +330,10 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
       identity: { id: mutation.canonicalAccountId },
       ...(nativeRecord ? { nativeRecord } : {}),
       ...(bridge ? { bridge } : {}),
+      ...(bridge && patchFields ? { patchFields } : {}),
+      ...(bridge && patchFields && _str(p['_bridgeProfileUnpinIfUri'])
+        ? { unpinIfUri: _str(p['_bridgeProfileUnpinIfUri']) }
+        : {}),
       emittedAt: now,
     };
 
@@ -571,6 +579,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
       ? { id: targetAlias.canonicalRefId, authorId: '', bodyPlaintext: '', visibility: 'public' as const, publishedAt: now }
       : { id: subject.uri, authorId: '', bodyPlaintext: '', visibility: 'public' as const, publishedAt: now };
 
+    const subjectRef = toValidStrongRef(subject);
     const event: CoreLikeCreatedV1 = {
       like: {
         id:      canonicalRefId,
@@ -580,6 +589,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
       },
       actor:      { id: mutation.canonicalAccountId },
       targetPost,
+      ...(subjectRef ? { subjectRef } : {}),
       ...(atRecord ? { atRecord } : {}),
       ...(bridge ? { bridge } : {}),
       emittedAt:  now,
@@ -651,6 +661,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
       ? { id: targetAlias.canonicalRefId, authorId: '', bodyPlaintext: '', visibility: 'public' as const, publishedAt: now }
       : { id: subject.uri, authorId: '', bodyPlaintext: '', visibility: 'public' as const, publishedAt: now };
 
+    const subjectRef = toValidStrongRef(subject);
     const event: CoreRepostCreatedV1 = {
       repost: {
         id:      canonicalRefId,
@@ -660,6 +671,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
       },
       actor:      { id: mutation.canonicalAccountId },
       targetPost,
+      ...(subjectRef ? { subjectRef } : {}),
       ...(atRecord ? { atRecord } : {}),
       ...(bridge ? { bridge } : {}),
       emittedAt:  now,
@@ -781,7 +793,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
   // --------------------------------------------------------------------------
 
   /**
-   * Resolve alias from AT URI by parsing and scanning the alias store.
+   * Resolve the live alias of an AT URI.
    * e.g. at://did:plc:xxx/app.bsky.feed.post/3jyxxxxxx
    */
   private async _resolveAliasByUri(atUri: string) {
@@ -791,8 +803,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
     const did = match[1]!;
     const collection = match[2]!;
     const rkey = match[3]!;
-    const aliases = await this.aliasStore.listByDid(did);
-    return aliases.find((a) => a.collection === collection && a.rkey === rkey && !a.deletedAt) ?? null;
+    return this.aliasStore.getByRecord(did, collection, rkey);
   }
 
   /**
@@ -826,8 +837,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
     }
     if (!repoDid) return null;
 
-    const aliases = await this.aliasStore.listByDid(repoDid);
-    return aliases.find((a) => a.collection === collection && a.rkey === rkey && !a.deletedAt) ?? null;
+    return this.aliasStore.getByRecord(repoDid, collection, rkey);
   }
 
   private async _resolveDeleteCanonicalRefId(
@@ -839,7 +849,23 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
     }
 
     const alias = await this._resolveAliasAtLocator(mutation);
-    return alias?.canonicalRefId ?? null;
+    if (alias) return alias.canonicalRefId;
+
+    // A like or repost record in the caller's own repository with no alias
+    // here (written before remote targets were projected, or imported): the
+    // policy gate has confirmed the record exists in the caller's repo, so
+    // delete it under its own at:// URI. The projection worker records a
+    // placeholder alias from the locator and deletes the record.
+    if (mutation.mutationType === 'like_delete' || mutation.mutationType === 'repost_delete') {
+      const atRecord = extractAtRecordLocator(mutation.payload);
+      const expected = mutation.mutationType === 'like_delete' ? 'app.bsky.feed.like' : 'app.bsky.feed.repost';
+      if (!atRecord || atRecord.collection !== expected) return null;
+      const binding = await this.identityRepo.getByCanonicalAccountId(mutation.canonicalAccountId);
+      const did = binding?.atprotoDid;
+      if (!did) return null;
+      return `at://${did}/${atRecord.collection}/${atRecord.rkey}`;
+    }
+    return null;
   }
 
   private async _resolveCanonicalRefIdForPostUpdate(
@@ -861,13 +887,7 @@ export class DefaultCanonicalClientWriteService implements CanonicalClientWriteS
       throw new Error('post_update: unable to resolve the local ATProto DID for the target account');
     }
 
-    const aliases = await this.aliasStore.listByDid(repoDid);
-    const alias = aliases.find(
-      (candidate) =>
-        candidate.collection === collection &&
-        candidate.rkey === rkey &&
-        !candidate.deletedAt,
-    );
+    const alias = await this.aliasStore.getByRecord(repoDid, collection, rkey);
 
     if (!alias) {
       throw new Error(`post_update: no active alias exists for at://${repoDid}/${collection}/${rkey}`);

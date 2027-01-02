@@ -28,6 +28,14 @@ const doc=(id:string,owner:string)=>({stableDocId:id,text:'fixture scope verific
 async function denied(action:()=>Promise<unknown>){
   await assert.rejects(action(),(e:any)=>e.statusCode===403||e.meta?.statusCode===403);
 }
+async function verifyWriterScrollCleanup(){
+  const response=await writer.search({index,scroll:'1m',body:{size:1,query:{match_all:{}}}});
+  const scrollId=response.body._scroll_id;
+  assert(typeof scrollId==='string'&&scrollId.length>0,'Expected a scroll context');
+  const cleared=await writer.clearScroll({body:{scroll_id:[scrollId]}});
+  assert.equal(cleared.body.succeeded,true);
+  assert(cleared.body.num_freed>=1,'Expected the scroll context to be freed');
+}
 try {
   const info=await bootstrapClient.info();
   assert.equal(info.body.version.number,'3.10.1');
@@ -50,7 +58,8 @@ try {
       await assert.rejects(unauthenticated.search({index,body:{query:{match_all:{}}}}),(e:any)=>e.statusCode===401||e.meta?.statusCode===401);
     }finally{await unauthenticated.close();}
     await bootstrap.bootstrap();
-    console.log(JSON.stringify({proof:'papel-opensearch-secured-recreation',verifiedTls:true,persistedRoles:true,retainedRecords:true,withdrawalRetained:true,anonymousDenied:true,bootstrapExisting:true}));
+    await verifyWriterScrollCleanup();
+    console.log(JSON.stringify({proof:'papel-opensearch-secured-recreation',verifiedTls:true,persistedRoles:true,writerScrollCleanup:true,retainedRecords:true,withdrawalRetained:true,anonymousDenied:true,bootstrapExisting:true}));
   }else{
   await bootstrap.bootstrap();
   await bootstrap.bootstrap();
@@ -64,10 +73,19 @@ try {
   assert.equal((await content.getMany(['retained','withdrawn','other'])).size,3);
   const q=()=>reader.search({index,allow_partial_search_results:false,body:{query:{match:{text:'fixture'}},size:10,_source:false}});
   assert.equal((await q()).body.hits.hits.length,3);
+  await verifyWriterScrollCleanup();
   assert.equal((await reader.get({index:authorIndex,id:'retained-author'})).body.found,true);
   await content.deleteByAuthor({canonicalId:'withdrawn-author'});
   assert.equal((await q()).body.hits.hits.length,2);
   assert.equal(await content.get('withdrawn'),null);
+  // Turning account search off narrows hashtagged posts in place: the writer role must be allowed to.
+  await content.upsert('narrowed',{...doc('narrowed','narrowed-author'),tags:['cats']});
+  await content.upsert('untagged',doc('untagged','narrowed-author'));
+  await content.deleteByAuthor({canonicalId:'narrowed-author'},{keepSearchableByPost:true,keepHashtagged:true});
+  assert.equal((await content.get('narrowed'))?.hashtagOnly,true);
+  assert.equal(await content.get('untagged'),null);
+  await content.deleteByAuthor({canonicalId:'narrowed-author'});
+  assert.equal(await content.get('narrowed'),null);
   // The only mutations here are to this synthetic, locally isolated cluster.
   await denied(()=>reader.index({index,id:'reader-cannot-write',body:doc('reader-cannot-write','fixture')}));
   await denied(()=>reader.indices.create({index:'papel-unrelated-fixture'}));
@@ -77,6 +95,6 @@ try {
   await denied(()=>bootstrapClient.indices.delete({index}));
   await denied(()=>reader.search({index:'papel-unrelated-fixture',body:{query:{match_all:{}}}}));
   assert.equal((await q()).body.hits.hits.length,2);
-  console.log(JSON.stringify({proof:'papel-opensearch-scoped-roles',verifiedTls:true,bootstrap:true,writerBulkAndLifecycle:true,reader:true,roleSeparation:true,combinedTransportPolicy:true}));
+  console.log(JSON.stringify({proof:'papel-opensearch-scoped-roles',verifiedTls:true,bootstrap:true,writerBulkAndLifecycle:true,writerScrollCleanup:true,reader:true,roleSeparation:true,combinedTransportPolicy:true}));
   }
 }finally{await Promise.all([reader.close(),writer.close(),bootstrapClient.close(),bootstrap.close()]);}

@@ -1,12 +1,16 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { fileTypeFromBuffer } from 'file-type';
+import { open, readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileTypeFromFile } from 'file-type';
 import { config } from '../config/config';
 import { logger } from '../logger';
 import {
   deleteFromFilebase,
   downloadFromFilebase,
+  downloadFromFilebaseToPath,
   headFilebaseObject,
+  uploadFileToFilebase,
   uploadToFilebase
 } from '../storage/filebaseClient';
 import { buildMediaObjectUrl } from '../storage/mediaObjectLayout';
@@ -14,12 +18,20 @@ import { purgeCdnUrls } from '../storage/cdnPurge';
 import { LOCAL_BLOB_KEYS, pinAssetForWriteBestEffort, type AssetGcStore } from '../storage/assetGc';
 import { redis } from '../queue/redisClient';
 import { loadAsset } from '../storage/assetStore';
-import { hasLocationMetadata } from '../processing/locationMetadata';
+import { hasLocationMetadataInFile } from '../processing/locationMetadata';
 import {
   isAtprotoRenditionProfile,
   renderForAtproto,
+  renderVideoFileForAtproto,
   RenditionTooLargeError
 } from '../processing/atprotoRenditions';
+import { convertGifToMp4, inspectGif } from '../processing/gifVideo';
+import { assertVideoFileWithinLimits, videoDisplaySize } from '../processing/video';
+import { normalizeSourceUrl, tryResolveTrustedActivityPodsSource } from '../ingest/trustedPodSource';
+import { MediaPipelineError, NonRetryableMediaPipelineError, isLikelyTransientError } from '../utils/errorHandling';
+import { sha256File } from '../utils/digest';
+import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
+import { spoolRequestBody } from './spoolBody';
 
 /**
  * Internal blob API for the fedify sidecar's ATProto blob store.
@@ -40,20 +52,30 @@ import {
  *   POST   /internal/blobs/<sha256>/quarantine?mimeType=    moves the object out of the
  *   POST   /internal/blobs/<sha256>/unquarantine?mimeType=  public bucket and back (takedowns)
  *   POST   /internal/blobs/prepare?profile=<p>        body = source bytes: stores an ATProto
+ *   POST   /internal/blobs/prepare-source             { sourceUrl }: the same for a file on our own
+ *                                                     Pods, read through the Pod's internal route;
+ *                                                     the file decides the profile, and an opaque
+ *                                                     GIF becomes a video with presentation "gif".
+ *                                                     Kept like a temporary upload until publish
  *   POST   /internal/blobs/<sha256>/prepare?profile=<p>&mimeType=   rendition (see
  *                                                     processing/atprotoRenditions.ts) and
- *                                                     returns { sha256, size, mimeType, url }
+ *                                                     returns { sha256, size, mimeType, url } and
+ *                                                     the width and height where they are known
  *
  * Bytes are stored once at `<sha256>.<ext>` in the public bucket, the same key
  * the pipeline uses for its own processed originals, so a blob that is also an
  * ActivityPub image is one object. The ATProto CID is derived from the same
  * SHA-256 by the caller. The body is hashed here and must match the path.
  *
+ * Uploads, publishing and video renditions pass through a scratch file, never
+ * whole through memory, so several large videos at once cannot exhaust it.
+ *
  * Bearer-authenticated with INTERNAL_BEARER_TOKEN; never exposed publicly.
  */
 
 const BLOB_PATH = /^\/internal\/blobs\/([0-9a-f]{64})(?:\/(meta|quarantine|unquarantine|prepare|publish))?$/;
 const PREPARE_PATH = '/internal/blobs/prepare';
+const PREPARE_SOURCE_PATH = '/internal/blobs/prepare-source';
 const MIME_EXTENSIONS: Record<string, string> = {
   'image/jpeg': 'jpg',
   'image/png': 'png',
@@ -91,14 +113,14 @@ function isAllowedBlobMime(mimeType: string): boolean {
 }
 
 /** The sniffed type wins when it is a known media type, as in the reference PDS. */
-async function effectiveMime(body: Buffer, declared: string): Promise<string | null> {
+async function effectiveMime(filePath: string, declared: string): Promise<string | null> {
   if (declared === 'text/vtt') {
-    return body.subarray(0, 16).toString('utf8').replace(/^\uFEFF/, '').startsWith('WEBVTT') ? 'text/vtt' : null;
+    return (await readHead(filePath, 16)).toString('utf8').replace(/^\uFEFF/, '').startsWith('WEBVTT') ? 'text/vtt' : null;
   }
   // Only recognised bytes are stored. Falling back to the declared type let
   // an SVG or HTML body labelled image/* be stored and served inline from
   // the media origin.
-  const detected = (await fileTypeFromBuffer(body))?.mime?.toLowerCase();
+  const detected = (await fileTypeFromFile(filePath))?.mime?.toLowerCase();
   return detected && isAllowedBlobMime(detected) ? detected : null;
 }
 
@@ -129,18 +151,26 @@ function writeJson(response: ServerResponse<IncomingMessage>, status: number, pa
   response.end(JSON.stringify(payload));
 }
 
-async function readBoundedBody(request: IncomingMessage, maxBytes: number): Promise<Buffer | null> {
-  const declared = Number(request.headers['content-length']);
-  if (Number.isFinite(declared) && declared > maxBytes) return null;
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of request) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buffer.length;
-    if (total > maxBytes) return null;
-    chunks.push(buffer);
+async function readHead(filePath: string, length: number): Promise<Buffer> {
+  const file = await open(filePath, 'r');
+  try {
+    const { buffer, bytesRead } = await file.read(Buffer.alloc(length), 0, length, 0);
+    return buffer.subarray(0, bytesRead);
+  } finally {
+    await file.close();
   }
-  return Buffer.concat(chunks, total);
+}
+
+/** Runs `work` with a scratch folder of its own, removed afterwards whatever happens. */
+async function withScratchDir<T>(work: (dir: string) => Promise<T>): Promise<T> {
+  const dir = await createWorkerScratchDir('blob');
+  try {
+    return await work(dir);
+  } finally {
+    await cleanupWorkerScratchDir(dir).catch((error: unknown) => {
+      logger.warn({ dir, error: error instanceof Error ? error.message : String(error) }, 'blob-scratch-cleanup-failed');
+    });
+  }
 }
 
 export async function handleInternalBlobs(
@@ -160,18 +190,25 @@ export async function handleInternalBlobs(
     if (url.pathname === PREPARE_PATH) {
       if (request.method !== 'POST') return methodNotAllowed(response, 'POST');
       const declared = normalizeMime(request.headers['content-type']);
-      const body = await readBoundedBody(request, config.blobMaxBytes);
-      if (!body) {
-        writeJson(response, 413, { error: 'payload-too-large', maxBytes: config.blobMaxBytes });
+      return await withScratchDir(async (dir) => {
+        const body = await spoolRequestBody(request, path.join(dir, 'upload'), config.blobMaxBytes);
+        if (!body) {
+          writeJson(response, 413, { error: 'payload-too-large', maxBytes: config.blobMaxBytes });
+          return true;
+        }
+        const mimeType = await effectiveMime(body.path, declared);
+        if (!mimeType) {
+          writeJson(response, 415, { error: 'unsupported-media-type' });
+          return true;
+        }
+        await prepareRendition(response, body.path, body.sha256, mimeType, url.searchParams.get('profile'), dir);
         return true;
-      }
-      const mimeType = await effectiveMime(body, declared);
-      if (!mimeType) {
-        writeJson(response, 415, { error: 'unsupported-media-type' });
-        return true;
-      }
-      await prepareRendition(response, body, mimeType, url.searchParams.get('profile'));
-      return true;
+      });
+    }
+
+    if (url.pathname === PREPARE_SOURCE_PATH) {
+      if (request.method !== 'POST') return methodNotAllowed(response, 'POST');
+      return await withScratchDir((dir) => preparePodFile(request, response, dir));
     }
 
     const match = BLOB_PATH.exec(url.pathname);
@@ -196,58 +233,7 @@ export async function handleInternalBlobs(
         writeJson(response, 400, { error: 'digest-mismatch' });
         return true;
       }
-      const body = await readBoundedBody(request, config.blobMaxBytes);
-      if (!body) {
-        writeJson(response, 413, { error: 'payload-too-large', maxBytes: config.blobMaxBytes });
-        return true;
-      }
-      const actual = createHash('sha256').update(body).digest('hex');
-      if (actual !== sha256) {
-        writeJson(response, 400, { error: 'digest-mismatch' });
-        return true;
-      }
-      // Taken-down bytes are never published again, whoever uploads them.
-      if (await isTakenDown(sha256)) {
-        writeJson(response, 410, { error: 'taken-down' });
-        return true;
-      }
-      const mimeType = await effectiveMime(body, declared);
-      if (!mimeType) {
-        writeJson(response, 415, { error: 'unsupported-media-type' });
-        return true;
-      }
-      if (request.headers['x-reject-location-metadata'] === '1' && (await hasLocationMetadata(body, mimeType))) {
-        writeJson(response, 422, { error: 'location-metadata' });
-        return true;
-      }
-      const blobKey = blobObjectKey(sha256, mimeType);
-      // An upload no record references yet (ATProto uploadBlob) is not public:
-      // it waits under private/ until a record makes it permanent (publish).
-      // Bytes already public (an ActivityPub copy, another account's blob) stay
-      // where they are.
-      if (request.headers['x-blob-state'] === 'temporary' && config.mediaPrivateStore !== 'none') {
-        if (!(await headFilebaseObject(blobKey)).exists) {
-          const stored = await uploadToFilebase({
-            key: temporaryBlobKey(blobKey),
-            body,
-            contentType: mimeType,
-            objectClass: 'canonical-original'
-          });
-          writeJson(response, 200, { sha256, size: body.byteLength, mimeType, key: stored.key, temporary: true });
-          return true;
-        }
-      } else if (request.headers['x-blob-state'] === 'temporary') {
-        logger.warn({ sha256 }, 'temporary-blob-stored-public-no-private-store');
-      }
-      await trackLocalBlobKey(sha256, blobKey, 'add');
-      const stored = await uploadToFilebase({
-        key: blobKey,
-        body,
-        contentType: mimeType,
-        objectClass: 'canonical-original'
-      });
-      writeJson(response, 200, { sha256, size: body.byteLength, mimeType, key: stored.key, url: stored.url });
-      return true;
+      return await withScratchDir((dir) => storeUpload(request, response, sha256, declared, dir));
     }
 
     const mimeType = normalizeMime(url.searchParams.get('mimeType'));
@@ -312,7 +298,11 @@ export async function handleInternalBlobs(
         return true;
       }
       await trackLocalBlobKey(sha256, key, 'add');
-      await uploadToFilebase({ key, body: await downloadFromFilebase(from), contentType: mimeType, objectClass: 'canonical-original' });
+      await withScratchDir(async (dir) => {
+        const filePath = path.join(dir, 'blob');
+        await downloadFromFilebaseToPath(from, filePath);
+        await uploadFileToFilebase({ key, filePath, contentType: mimeType, objectClass: 'canonical-original' });
+      });
       await deleteFromFilebase(from);
       writeJson(response, 200, { published: true, url: buildMediaObjectUrl(key) });
       return true;
@@ -374,8 +364,12 @@ export async function handleInternalBlobs(
         writeJson(response, 404, { error: 'not-found' });
         return true;
       }
-      await prepareRendition(response, await downloadFromFilebase(key), mimeType, url.searchParams.get('profile'));
-      return true;
+      return await withScratchDir(async (dir) => {
+        const source = path.join(dir, 'blob');
+        await downloadFromFilebaseToPath(key, source);
+        await prepareRendition(response, source, await sha256File(source), mimeType, url.searchParams.get('profile'), dir);
+        return true;
+      });
     }
 
     return methodNotAllowed(response, 'GET, PUT, DELETE, POST');
@@ -383,6 +377,85 @@ export async function handleInternalBlobs(
     logger.error({ error: error instanceof Error ? error.message : String(error) }, 'internal-blob-request-failed');
     if (!response.headersSent) writeJson(response, 502, { error: 'storage-unavailable' });
     else response.destroy();
+    return true;
+  }
+}
+
+/** PUT /internal/blobs/<sha256>: checks the spooled bytes and stores them. */
+async function storeUpload(
+  request: IncomingMessage,
+  response: ServerResponse<IncomingMessage>,
+  sha256: string,
+  declared: string,
+  dir: string
+): Promise<true> {
+  const body = await spoolRequestBody(request, path.join(dir, 'upload'), config.blobMaxBytes);
+  if (!body) {
+    writeJson(response, 413, { error: 'payload-too-large', maxBytes: config.blobMaxBytes });
+    return true;
+  }
+  if (body.sha256 !== sha256) {
+    writeJson(response, 400, { error: 'digest-mismatch' });
+    return true;
+  }
+  // Taken-down bytes are never published again, whoever uploads them.
+  if (await isTakenDown(sha256)) {
+    writeJson(response, 410, { error: 'taken-down' });
+    return true;
+  }
+  const mimeType = await effectiveMime(body.path, declared);
+  if (!mimeType) {
+    writeJson(response, 415, { error: 'unsupported-media-type' });
+    return true;
+  }
+  if (request.headers['x-reject-location-metadata'] === '1' && (await hasLocationMetadataInFile(body.path, mimeType))) {
+    writeJson(response, 422, { error: 'location-metadata' });
+    return true;
+  }
+  if (await refusedAsOverVideoLimits(response, body.path, mimeType)) return true;
+  const blobKey = blobObjectKey(sha256, mimeType);
+  // An upload no record references yet (ATProto uploadBlob) is not public:
+  // it waits under private/ until a record makes it permanent (publish).
+  // Bytes already public (an ActivityPub copy, another account's blob) stay
+  // where they are.
+  if (request.headers['x-blob-state'] === 'temporary' && config.mediaPrivateStore !== 'none') {
+    if (!(await headFilebaseObject(blobKey)).exists) {
+      const stored = await uploadFileToFilebase({
+        key: temporaryBlobKey(blobKey),
+        filePath: body.path,
+        contentType: mimeType,
+        objectClass: 'canonical-original'
+      });
+      writeJson(response, 200, { sha256, size: body.size, mimeType, key: stored.key, temporary: true });
+      return true;
+    }
+  } else if (request.headers['x-blob-state'] === 'temporary') {
+    logger.warn({ sha256 }, 'temporary-blob-stored-public-no-private-store');
+  }
+  await trackLocalBlobKey(sha256, blobKey, 'add');
+  const stored = await uploadFileToFilebase({
+    key: blobKey,
+    filePath: body.path,
+    contentType: mimeType,
+    objectClass: 'canonical-original'
+  });
+  writeJson(response, 200, { sha256, size: body.size, mimeType, key: stored.key, url: stored.url });
+  return true;
+}
+
+/** Answers 422 for a video over the size or frame rate limits; true when it did. */
+async function refusedAsOverVideoLimits(
+  response: ServerResponse<IncomingMessage>,
+  filePath: string,
+  mimeType: string
+): Promise<boolean> {
+  if (!mimeType.startsWith('video/')) return false;
+  try {
+    await assertVideoFileWithinLimits(filePath);
+    return false;
+  } catch (error) {
+    if (!(error instanceof NonRetryableMediaPipelineError)) throw error;
+    writeJson(response, 422, { error: 'video-over-limits', message: error.message });
     return true;
   }
 }
@@ -408,11 +481,62 @@ function methodNotAllowed(response: ServerResponse<IncomingMessage>, allow: stri
   return true;
 }
 
+/** POST /internal/blobs/prepare-source: a Pod's own file, by its address, made ready for an ATProto post. */
+async function preparePodFile(
+  request: IncomingMessage,
+  response: ServerResponse<IncomingMessage>,
+  dir: string
+): Promise<true> {
+  const body = await spoolRequestBody(request, path.join(dir, 'request.json'), 8_192);
+  let sourceUrl: string;
+  try {
+    const given = body ? (JSON.parse(await readFile(body.path, 'utf8')) as { sourceUrl?: unknown }).sourceUrl : undefined;
+    sourceUrl = normalizeSourceUrl(typeof given === 'string' ? given : '');
+  } catch {
+    writeJson(response, 400, { error: 'sourceUrl is required' });
+    return true;
+  }
+  try {
+    if (!(await tryResolveTrustedActivityPodsSource({ sourceUrl }, dir))) {
+      writeJson(response, 404, { error: 'not-found' });
+      return true;
+    }
+  } catch (error) {
+    // The Pod could not answer, or refused this server: not the file's fault.
+    if (isLikelyTransientError(error) || (error instanceof MediaPipelineError && error.statusCode !== undefined)) throw error;
+    logger.warn({ sourceUrl, error: error instanceof Error ? error.message : String(error) }, 'pod-file-not-usable');
+    writeJson(response, 415, { error: 'unsupported-media-type' });
+    return true;
+  }
+  let file = path.join(dir, 'source.bin');
+  let mimeType = await effectiveMime(file, 'application/octet-stream');
+  if (!mimeType || !/^(?:image|video)\//.test(mimeType)) {
+    writeJson(response, 415, { error: 'unsupported-media-type' });
+    return true;
+  }
+  const sourceSha256 = await sha256File(file);
+  // As when the Pod publishes it (processVideoWorker): ATProto pictures don't move.
+  const asVideo = (await inspectGif(file, mimeType)).publishAs === 'video';
+  if (asVideo) {
+    const converted = path.join(dir, 'gif.mp4');
+    await convertGifToMp4(file, converted);
+    file = converted;
+    mimeType = 'video/mp4';
+  }
+  const profile = mimeType.startsWith('video/') ? 'post-video' : 'post-image';
+  // No record holds it yet, and a post may never go out: it waits out of public delivery until one does (publish).
+  await prepareRendition(response, file, sourceSha256, mimeType, profile, dir, { temporary: true, ...(asVideo ? { presentation: 'gif' as const } : {}) });
+  return true;
+}
+
 async function prepareRendition(
   response: ServerResponse<IncomingMessage>,
-  source: Buffer,
+  sourcePath: string,
+  sourceSha256: string,
   mimeType: string,
-  profile: string | null
+  profile: string | null,
+  dir: string,
+  { temporary = false, ...extra }: { presentation?: 'gif'; temporary?: boolean } = {}
 ): Promise<void> {
   if (!isAtprotoRenditionProfile(profile)) {
     writeJson(response, 400, { error: 'profile must be post-image, external-thumb, profile-image or post-video' });
@@ -424,37 +548,23 @@ async function prepareRendition(
     return;
   }
   try {
-    const sourceSha256 = createHash('sha256').update(source).digest('hex');
     if (await isTakenDown(sourceSha256)) {
       writeJson(response, 410, { error: 'taken-down' });
       return;
     }
-    const rendition = await renderForAtproto(source, mimeType, profile);
-    const sha256 = createHash('sha256').update(rendition.buffer).digest('hex');
-    if (await isTakenDown(sha256)) {
-      writeJson(response, 410, { error: 'taken-down' });
+    if (profile === 'post-video') {
+      if (await refusedAsOverVideoLimits(response, sourcePath, mimeType)) return;
+      const rendition = await renderVideoFileForAtproto(sourcePath, mimeType, dir);
+      const sha256 = await sha256File(rendition.path);
+      const shown: { width?: number; height?: number } = await videoDisplaySize(rendition.path).catch(() => ({}));
+      await storeRendition(response, { ...rendition, ...extra, ...shown, sha256, sourceSha256 }, (key) =>
+        uploadFileToFilebase({ key, filePath: rendition.path, contentType: rendition.mimeType, objectClass: 'canonical-original' }), temporary);
       return;
     }
-    const renditionKey = blobObjectKey(sha256, rendition.mimeType);
-    // The rendition key can equal a remote asset's canonical WebP: track it as
-    // a local blob so evicting that remote asset never deletes it.
-    await trackLocalBlobKey(sha256, renditionKey, 'add');
-    const stored = await uploadToFilebase({
-      key: renditionKey,
-      body: rendition.buffer,
-      contentType: rendition.mimeType,
-      objectClass: 'canonical-original'
-    });
-    writeJson(response, 200, {
-      sha256,
-      size: rendition.buffer.byteLength,
-      mimeType: rendition.mimeType,
-      width: rendition.width,
-      height: rendition.height,
-      sourceSha256,
-      key: stored.key,
-      url: stored.url
-    });
+    const rendition = await renderForAtproto(await readFile(sourcePath), mimeType, profile);
+    const sha256 = createHash('sha256').update(rendition.buffer).digest('hex');
+    await storeRendition(response, { ...rendition, size: rendition.buffer.byteLength, sha256, sourceSha256 }, (key) =>
+      uploadToFilebase({ key, body: rendition.buffer, contentType: rendition.mimeType, objectClass: 'canonical-original' }), temporary);
   } catch (error) {
     if (error instanceof RenditionTooLargeError) {
       writeJson(response, 422, { error: 'rendition-too-large' });
@@ -462,6 +572,32 @@ async function prepareRendition(
     }
     throw error;
   }
+}
+
+async function storeRendition(
+  response: ServerResponse<IncomingMessage>,
+  rendition: { sha256: string; sourceSha256: string; size: number; mimeType: string; width?: number; height?: number; presentation?: 'gif' },
+  upload: (key: string) => Promise<{ key: string; url: string }>,
+  temporary = false
+): Promise<void> {
+  const { sha256, sourceSha256, size, mimeType, width, height, presentation } = rendition;
+  if (await isTakenDown(sha256)) {
+    writeJson(response, 410, { error: 'taken-down' });
+    return;
+  }
+  const renditionKey = blobObjectKey(sha256, mimeType);
+  if (temporary && config.mediaPrivateStore === 'none') {
+    logger.warn({ sha256 }, 'temporary-blob-stored-public-no-private-store');
+  } else if (temporary && !(await headFilebaseObject(renditionKey)).exists) {
+    const waiting = await upload(temporaryBlobKey(renditionKey));
+    writeJson(response, 200, { sha256, size, mimeType, width, height, presentation, sourceSha256, key: waiting.key, temporary: true });
+    return;
+  }
+  // The rendition key can equal a remote asset's canonical WebP: track it as
+  // a local blob so evicting that remote asset never deletes it.
+  await trackLocalBlobKey(sha256, renditionKey, 'add');
+  const stored = await upload(renditionKey);
+  writeJson(response, 200, { sha256, size, mimeType, width, height, presentation, sourceSha256, key: stored.key, url: stored.url });
 }
 
 /**

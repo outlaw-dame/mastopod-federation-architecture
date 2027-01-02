@@ -22,11 +22,19 @@ function parseNonNegativeInt(value: string | undefined, fallback: number): numbe
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
+/** Digits only: "50GB" must not be read as 50 bytes. */
+export function parseByteLimit(value: string | undefined, fallback: number): number {
+  const parsed = /^\d+$/.test(value?.trim() ?? '') ? Number(value) : Number.NaN;
+  return Number.isSafeInteger(parsed) ? parsed : fallback;
+}
+
 export type RedpandaCompression = 'gzip' | 'zstd' | 'none';
 
 function parseRedpandaCompression(value: string | undefined): RedpandaCompression {
   const normalized = (value || '').trim().toLowerCase();
-  return normalized === 'none' || normalized === 'zstd' ? normalized : 'gzip';
+  // Zstd by default: resolveMediaEventCompression falls back to gzip on a
+  // Node.js without native Zstd. REDPANDA_COMPRESSION=gzip or none pins it.
+  return normalized === 'none' || normalized === 'gzip' ? normalized : 'zstd';
 }
 
 function parseNonEmptyString(value: string | undefined, fallback: string): string {
@@ -42,6 +50,8 @@ function parseBooleanOrAuto(value: string | undefined, auto: boolean): boolean {
   if (value === undefined || value.trim().toLowerCase() === 'auto' || value.trim() === '') return auto;
   return parseBoolean(value, auto);
 }
+
+const R2_HOST = /(^|\.)r2\.cloudflarestorage\.com$/i;
 
 function endpointHostMatches(endpoint: string, pattern: RegExp): boolean {
   try {
@@ -96,6 +106,9 @@ function parseVideoDeliveryOrder(
   return parsed.length > 0 ? [...new Set(parsed)] : fallback;
 }
 
+/** 99 MB, mastodon.social's video limit: servers with that limit would not copy a larger video. */
+const MAX_MEDIA_BYTES = 99 * 1024 * 1024;
+
 function loadConfigFromEnv() {
   const port = parsePositiveInt(process.env.PORT, 8090);
   const mediaDataDir = process.env.MEDIA_DATA_DIR || './data';
@@ -110,15 +123,23 @@ function loadConfigFromEnv() {
     host: process.env.HOST || '0.0.0.0',
     token: process.env.INTERNAL_BEARER_TOKEN || '',
     redisUrl: process.env.REDIS_URL || 'redis://localhost:6379',
-    maxDownloadBytes: parsePositiveInt(process.env.MAX_DOWNLOAD_BYTES, 52428800),
+    maxDownloadBytes: parsePositiveInt(process.env.MAX_DOWNLOAD_BYTES, MAX_MEDIA_BYTES),
     requestTimeoutMs: parsePositiveInt(process.env.REQUEST_TIMEOUT_MS, 20000),
-    blobMaxBytes: parsePositiveInt(process.env.MEDIA_BLOB_MAX_BYTES, 100 * 1024 * 1024),
+    blobMaxBytes: parsePositiveInt(process.env.MEDIA_BLOB_MAX_BYTES, MAX_MEDIA_BYTES),
+    // Files up to this size are uploaded whole from memory, larger ones as multipart uploads of
+    // parts this size (at least 5 MiB): R2 refuses PutObject sent as a file stream.
+    mediaUploadPartBytes: parsePositiveInt(process.env.MEDIA_UPLOAD_PART_BYTES, 8 * 1024 * 1024),
     /**
      * Remote (fediverse and other PDS) media cached through the pipeline is
      * dropped after this many days without a view, then fetched again on the
      * next view. One setting for every network.
      */
     remoteMediaRetentionDays: parsePositiveInt(process.env.REMOTE_MEDIA_RETENTION_DAYS, 45),
+    /**
+     * The most that remote media may take together. Over it, what was viewed
+     * longest ago is dropped before its retention ends. 0: no limit.
+     */
+    remoteMediaMaxBytes: parseByteLimit(process.env.REMOTE_MEDIA_MAX_BYTES, 50 * 1024 * 1024 * 1024),
     /** How often unviewed remote media past its retention is dropped. */
     remoteMediaEvictionIntervalMs: parsePositiveInt(process.env.REMOTE_MEDIA_EVICTION_INTERVAL_MS, 15 * 60 * 1000),
     /** HMAC key for /media/proxy/ links; the proxy is off when empty. */
@@ -129,6 +150,15 @@ function loadConfigFromEnv() {
     remoteMediaProxyBaseUrl: process.env.MEDIA_PROXY_PUBLIC_BASE_URL || '',
     /** How long a first view waits for the pipeline to fetch and process a remote file. */
     remoteMediaWaitMs: parsePositiveInt(process.env.REMOTE_MEDIA_WAIT_MS, 8000),
+    // A viewed copy older than this is fetched again in the background, so an
+    // image replaced at the same address (an avatar, a banner) is picked up.
+    remoteMediaRevalidateHours: parsePositiveInt(process.env.REMOTE_MEDIA_REVALIDATE_HOURS, 168),
+    // A refresh asked for (a profile update, a new follow) skips copies fetched this recently.
+    remoteMediaRefreshMinAgeSeconds: parsePositiveInt(process.env.REMOTE_MEDIA_REFRESH_MIN_AGE_SECONDS, 600),
+    /** The captions service (captions-sidecar/) and its bearer token; captions are off without them. */
+    captionsServiceUrl: process.env.CAPTIONS_SERVICE_URL?.trim() || '',
+    captionsServiceToken: process.env.CAPTIONS_SERVICE_TOKEN?.trim() || '',
+    captionsMaxSeconds: parsePositiveInt(process.env.CAPTIONS_MAX_SECONDS, 2 * 60 * 60),
     ingressMaxBodyBytes: parsePositiveInt(process.env.INGRESS_MAX_BODY_BYTES, 16384),
     streamMaxLen: parsePositiveInt(process.env.STREAM_MAX_LEN, 10000),
     dlqMaxLen: parsePositiveInt(process.env.DLQ_MAX_LEN, 50000),
@@ -159,7 +189,15 @@ function loadConfigFromEnv() {
     maxSignalPayloadBytes: parsePositiveInt(process.env.MAX_SIGNAL_PAYLOAD_BYTES, 8192),
     dlqPayloadPreviewBytes: parsePositiveInt(process.env.DLQ_PAYLOAD_PREVIEW_BYTES, 1024),
     opensearchBulkIndexBatchSize: parsePositiveInt(process.env.OPENSEARCH_BULK_INDEX_BATCH_SIZE, 25),
-    opensearchUrl: process.env.OPENSEARCH_URL || 'http://localhost:9200',
+    // Media search is a rebuildable projection. Local runs index into a local
+    // OpenSearch by default; a production deploy indexes only when it is pointed
+    // at one, so an unset URL means media search is off, not "try localhost".
+    opensearchUrl: (process.env.OPENSEARCH_URL?.trim()
+      || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:9200')).replace(/\/+$/, ''),
+    // A scoped login and the private CA for a hosted, security-enabled node.
+    opensearchUsername: process.env.OPENSEARCH_USERNAME || undefined,
+    opensearchPassword: process.env.OPENSEARCH_PASSWORD || undefined,
+    opensearchCaPem: process.env.OPENSEARCH_CA_PEM?.trim() || undefined,
     /** How often assets that could not be indexed (search down) are indexed again. */
     mediaIndexRetryIntervalMs: parsePositiveInt(process.env.MEDIA_INDEX_RETRY_INTERVAL_MS, 30_000),
     mediaDataDir,
@@ -198,6 +236,7 @@ function loadConfigFromEnv() {
     // Remote and local videos longer or larger than this are refused before transcoding.
     videoMaxDurationSeconds: parsePositiveInt(process.env.VIDEO_MAX_DURATION_SECONDS, 3600),
     videoMaxPixels: parsePositiveInt(process.env.VIDEO_MAX_PIXELS, 3840 * 2160),
+    videoMaxFrameRate: parsePositiveInt(process.env.VIDEO_MAX_FRAME_RATE, 120),
     // Audio longer than this is refused (podcast-length episodes fit).
     audioMaxDurationSeconds: parsePositiveInt(process.env.AUDIO_MAX_DURATION_SECONDS, 4 * 60 * 60),
     videoPosterCaptureOffsetSeconds: parsePositiveInt(process.env.VIDEO_POSTER_CAPTURE_OFFSET_SECONDS, 1),
@@ -283,6 +322,15 @@ function loadConfigFromEnv() {
       process.env.S3_CONDITIONAL_WRITES,
       endpointHostMatches(process.env.S3_ENDPOINT || 'https://s3.filebase.com', /(^|\.)(amazonaws\.com|r2\.cloudflarestorage\.com)$/i)
     ),
+    /**
+     * Send object tags (x-amz-tagging) on uploads. auto (default): off for
+     * Cloudflare R2, which answers 501 NotImplemented to the header and so
+     * refuses every upload; on elsewhere. Metadata carries the same labels.
+     */
+    s3ObjectTagging: parseBooleanOrAuto(
+      process.env.S3_OBJECT_TAGGING,
+      !endpointHostMatches(process.env.S3_ENDPOINT || 'https://s3.filebase.com', R2_HOST)
+    ),
     /** Skip re-uploading content-addressed objects that already exist (HEAD before PUT). */
     mediaSkipExistingObjects: parseBoolean(process.env.MEDIA_SKIP_EXISTING_OBJECTS, true),
     privateS3: {
@@ -291,7 +339,11 @@ function loadConfigFromEnv() {
       bucket: process.env.MEDIA_PRIVATE_S3_BUCKET || '',
       accessKeyId: process.env.MEDIA_PRIVATE_S3_ACCESS_KEY_ID || process.env.S3_ACCESS_KEY_ID || '',
       secretAccessKey: process.env.MEDIA_PRIVATE_S3_SECRET_ACCESS_KEY || process.env.S3_SECRET_ACCESS_KEY || '',
-      forcePathStyle: parseBoolean(process.env.MEDIA_PRIVATE_S3_FORCE_PATH_STYLE ?? process.env.S3_FORCE_PATH_STYLE, true)
+      forcePathStyle: parseBoolean(process.env.MEDIA_PRIVATE_S3_FORCE_PATH_STYLE ?? process.env.S3_FORCE_PATH_STYLE, true),
+      objectTagging: parseBooleanOrAuto(
+        process.env.MEDIA_PRIVATE_S3_OBJECT_TAGGING ?? process.env.S3_OBJECT_TAGGING,
+        !endpointHostMatches(process.env.MEDIA_PRIVATE_S3_ENDPOINT || process.env.S3_ENDPOINT || 'https://s3.filebase.com', R2_HOST)
+      )
     },
     ipfsGatewayBase: process.env.IPFS_GATEWAY_BASE || process.env.FILEBASE_GATEWAY_BASE || 'https://ipfs.filebase.io/ipfs',
     filebaseGatewayBase: process.env.FILEBASE_GATEWAY_BASE || 'https://ipfs.filebase.io/ipfs',
@@ -312,8 +364,8 @@ function loadConfigFromEnv() {
     redpanda: {
       brokers: (process.env.REDPANDA_BROKERS || '').split(',').filter(Boolean),
       enabled: process.env.ENABLE_EVENT_PUBLISH === 'true',
-      // Batch compression for media events (gzip: every KafkaJS consumer
-      // reads it without a codec plugin; ~71% smaller per event).
+      // Batch compression for media events: zstd by default (the
+      // fedify-sidecar consumer decodes it on Node.js with native Zstd).
       compression: parseRedpandaCompression(process.env.REDPANDA_COMPRESSION)
     }
   };

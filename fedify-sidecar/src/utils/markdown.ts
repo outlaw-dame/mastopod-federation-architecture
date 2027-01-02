@@ -57,9 +57,16 @@ export function linkifyHashtagsInHtml(html: string, baseUrl: string): string {
   const origin = safeOrigin(baseUrl);
   if (!origin) return html;
 
-  // Split into tag segments (<...>) and text segments; process text only.
+  // Split into tag segments (<...>) and text segments; process text only,
+  // and never text already inside a link (no nested anchors).
+  let insideAnchor = 0;
   return html.replace(/(<[^>]+>|[^<]+)/g, (segment) => {
-    if (segment.startsWith("<")) return segment;
+    if (segment.startsWith("<")) {
+      if (/^<a[\s>]/i.test(segment)) insideAnchor += 1;
+      else if (/^<\/a\s*>/i.test(segment)) insideAnchor = Math.max(0, insideAnchor - 1);
+      return segment;
+    }
+    if (insideAnchor > 0) return segment;
     return segment.replace(/#([A-Za-z0-9][A-Za-z0-9_]*)/g, (_m, tag: string) => {
       const normalized = tag.toLowerCase();
       return `<a href="${escapeAttr(origin)}/tags/${normalized}" class="mention hashtag" rel="tag">#${escapeHtml(tag)}</a>`;

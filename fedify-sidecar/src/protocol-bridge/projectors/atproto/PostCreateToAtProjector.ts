@@ -20,9 +20,12 @@ import {
   buildPostMetadata,
   deriveArticleTeaserRkey,
   deriveProjectedPostRkey,
-  normalizeAtText,
+  fitAtPostText,
+  linkedGifEmbed,
   selectPreferredAtMediaAttachments,
   toAttachmentMediaHints,
+  buildAtReplyRef,
+  applyAtContentSafety,
 } from "./post-shared.js";
 import { withBridgedPostRefs } from "../../runtime/BridgedTargetResolver.js";
 
@@ -48,7 +51,11 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
 
     const warnings = [...intent.warnings];
     const commands: AtProjectionCommand[] = [];
-    const replyRef = buildReplyRef(intent, warnings);
+    const reply = buildAtReplyRef(intent, warnings);
+    if (reply.kind === "unresolved") {
+      return { kind: "unsupported", reason: reply.reason };
+    }
+    const replyRef = reply.kind === "ref" ? reply.ref : undefined;
     const baseMetadata = buildPostMetadata(intent);
     const articleRkey = intent.content.kind === "article"
       ? deriveProjectedPostRkey(intent, "article")
@@ -82,9 +89,10 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
       });
     }
 
-    const teaserText = intent.content.kind === "article"
-      ? buildArticleTeaser(intent)
-      : normalizeAtText(intent.content.plaintext);
+    const note = intent.content.kind === "article"
+      ? null
+      : fitAtPostText(intent.content.plaintext, intent.content.facets, warnings);
+    const teaserText = note ? note.text : buildArticleTeaser(intent);
 
     const postRecord: Record<string, unknown> = {
       $type: "app.bsky.feed.post",
@@ -100,13 +108,13 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
       postRecord["langs"] = [intent.content.language];
     }
 
-    const facets = intent.content.kind === "article"
+    const facets = !note
       ? buildTeaserAtFacets(
           teaserText,
           intent.content.facets,
           intent.content.linkPreview?.uri ?? intent.content.externalUrl ?? intent.object.canonicalUrl,
         )
-      : canonicalFacetsToAtFacets(teaserText, intent.content.facets);
+      : canonicalFacetsToAtFacets(teaserText, note.facets);
     if (facets.length > 0) {
       postRecord["facets"] = facets;
     }
@@ -114,12 +122,13 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
       postRecord["reply"] = replyRef;
     }
 
-    const mediaSelection = selectPreferredAtMediaAttachments(intent.content.attachments);
+    const gif = linkedGifEmbed(intent.content.attachments);
+    const mediaSelection = selectPreferredAtMediaAttachments(gif ? [] : intent.content.attachments);
     const videoEmbed = buildVideoEmbedFromAttachments(mediaSelection.attachments);
     const imageEmbed = buildImageEmbedFromAttachments(mediaSelection.attachments);
     const externalEmbed = buildExternalLinkEmbed(intent.content.linkPreview);
     const quoteRecord = await resolveQuotedRecordRef(intent, ctx, warnings);
-    let mediaEmbed: Record<string, unknown> | null = null;
+    let mediaEmbed = gif;
     if (mediaSelection.kind === "video") {
       if (videoEmbed) {
         mediaEmbed = videoEmbed;
@@ -152,7 +161,7 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
       if (mediaSelection.droppedCount > 0) {
         warnings.push({
           code: "AT_IMAGE_ATTACHMENT_TRUNCATED",
-          message: "AT posts support up to four images; additional images were omitted.",
+          message: "AT posts support up to ten images; additional images were omitted.",
           lossiness: "minor",
         });
       }
@@ -204,6 +213,9 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
       postRecord["embed"] = externalEmbed;
     }
 
+    // Media the gateway attaches later (from attachment hints) counts as media too.
+    applyAtContentSafety(postRecord, intent, gif !== null || mediaSelection.kind !== null, warnings);
+
     const postRkey = intent.content.kind === "article"
       ? deriveArticleTeaserRkey(articleRkey!)
       : deriveProjectedPostRkey(intent, "note");
@@ -217,7 +229,7 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
         intent.content.kind === "article"
           ? articleTeaserCanonicalRefId(intent.object.canonicalObjectId)
           : intent.object.canonicalObjectId,
-      linkPreviewThumbUrlHint: intent.content.linkPreview?.thumbUrl ?? null,
+      linkPreviewThumbUrlHint: gif ? null : intent.content.linkPreview?.thumbUrl ?? null,
       ...(mediaSelection.kind
         ? { attachmentMediaHints: toAttachmentMediaHints(mediaSelection.attachments) }
         : {}),
@@ -289,33 +301,3 @@ async function resolveQuotedRecordRef(
   };
 }
 
-function buildReplyRef(
-  intent: CanonicalPostCreateIntent,
-  warnings: CanonicalPostCreateIntent["warnings"],
-): Record<string, unknown> | undefined {
-  const parentUri = intent.inReplyTo?.atUri;
-  const parentCid = intent.inReplyTo?.cid;
-
-  if (!parentUri) {
-    return undefined;
-  }
-  if (!parentCid) {
-    warnings.push({
-      code: "AT_REPLY_REFERENCE_SKIPPED",
-      message: "AT reply projection requires both a parent URI and CID; the reply reference was omitted.",
-      lossiness: "minor",
-    });
-    return undefined;
-  }
-
-  return {
-    root: {
-      uri: parentUri,
-      cid: parentCid,
-    },
-    parent: {
-      uri: parentUri,
-      cid: parentCid,
-    },
-  };
-}

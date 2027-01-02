@@ -250,7 +250,7 @@ describe("AtprotoReportForwardingService", () => {
     expect(updated?.forwarding?.atproto?.lastStatusCode).toBeUndefined();
   });
 
-  it("leaves the case pending when the ATProto service fails retryably", async () => {
+  it("marks the case failed, without holding up later reports, when the ATProto service stays away", async () => {
     const caseStore = new InMemoryCaseStore(
       [makeCase()],
       new Map([["case-1", makeReadyPlan()]]),
@@ -271,20 +271,26 @@ describe("AtprotoReportForwardingService", () => {
       },
     );
 
-    await expect(service.handleCanonicalEvent(makeEvent() as any)).rejects.toThrow(
-      "ATProto moderation report failed (503)",
-    );
+    expect(await service.handleCanonicalEvent(makeEvent() as any)).toMatchObject({ status: "failed" });
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
     const updated = await caseStore.getCase("case-1");
     expect(updated?.forwarding?.atproto).toMatchObject({
-      status: "pending",
+      status: "failed",
       serviceDid: "did:plc:modservice123",
       pdsUrl: "https://pds.example",
       subjectDid: "did:plc:bob123",
       lastStatusCode: 503,
     });
     expect(updated?.forwarding?.atproto?.lastError).toContain("ATProto moderation report failed (503)");
+  });
+
+  it("leaves the case pending and tries the event again when the Pod itself can't be asked", async () => {
+    const caseStore = new InMemoryCaseStore([makeCase()], new Map());
+    vi.spyOn(caseStore, "prepareAtprotoForwardingPlan").mockRejectedValue(new Error("Pod away"));
+    const service = new AtprotoReportForwardingService(caseStore as any);
+    await expect(service.handleCanonicalEvent(makeEvent() as any)).rejects.toThrow("Pod away");
+    expect((await caseStore.getCase("case-1"))?.forwarding?.atproto?.status).toBe("pending");
   });
 
   it("marks forwarding as failed on permanent credential rejection", async () => {

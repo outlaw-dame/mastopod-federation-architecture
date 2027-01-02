@@ -67,6 +67,13 @@ test('HLS and DASH share one set of copied segments, cut from keyframe-aligned p
   await mkdir(out);
   const result = await renderVideoRenditions(input, out, 'video/mp4');
 
+  // Another server's video: its poster and length, and nothing is encoded.
+  const copyOut = path.join(dir, 'copy');
+  await mkdir(copyOut);
+  const copy = await renderVideoRenditions(input, copyOut, 'video/mp4', { playback: false });
+  assert.deepEqual([copy.width, copy.height, Boolean(copy.previewPath), copy.playbackVariants, copy.streamingManifests], [1280, 720, true, undefined, undefined]);
+  assert.deepEqual((await readdir(copyOut)).filter((name) => !name.startsWith('video-p') && !name.startsWith('video-t')), []);
+
   const playback = result.playbackVariants ?? [];
   assert.equal(playback.length, 2);
   for (const variant of playback) {
@@ -258,11 +265,13 @@ test('asset records are stored deflated, read back exactly, and JSON records fro
   assert.equal((await loadAsset(legacy.assetId))?.alt, 'rewritten');
 });
 
-test('media events are gzip by default, and zstd only where Node can do it', async () => {
+test('media events are zstd by default where Node can do it, gzip otherwise', async () => {
   const { resolveMediaEventCompression } = await import('../src/events/redpandaProducer.ts');
   const kafkaJs = (await import('kafkajs')).default;
   assert.deepEqual(resolveMediaEventCompression('gzip'), { name: 'gzip', type: kafkaJs.CompressionTypes.GZIP });
   assert.deepEqual(resolveMediaEventCompression('none'), { name: 'none' });
+  const { config } = await import('../src/config/config.ts');
+  assert.equal(config.redpanda.compression, process.env.REDPANDA_COMPRESSION ? config.redpanda.compression : 'zstd');
   const zstd = resolveMediaEventCompression('zstd');
   const zlib = await import('node:zlib') as unknown as { zstdCompressSync?: unknown };
   if (typeof zlib.zstdCompressSync === 'function') {

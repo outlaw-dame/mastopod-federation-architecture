@@ -87,15 +87,14 @@ export function buildProviderCapabilities(
       replayWindowHours: 72,
     }));
 
-    // Real-time feed subscriptions (SSE + WebSocket fan-out).
-    // This capability is always enabled for non-ap-core profiles because the
-    // DurableStreamSubscriptionService runs in-process; the unified stream is
-    // available even without Kafka.
+    // Real-time subscriptions. Private topics (notifications) are always there for
+    // non-ap-core profiles; the in-process public feed streams, and with them
+    // WebSocket, only when the provider turns them on.
     caps.push(enabledCapability("ap.feeds.realtime", [], {
       maxSseConnections: 50,
       maxWsConnections: 25,
       maxStreamsPerConnection: 4,
-      transports: "sse,websocket",
+      transports: input.enableUnifiedFeed ? "sse,websocket" : "sse",
       streamingControlDiscovery: "actor.endpoints.streamingControl",
       browserAuthMode: "session+ticket-cookie",
     }));
@@ -234,14 +233,17 @@ function buildEventTopics(input: ProviderCapabilitiesBuildInput): TopicEventEntr
       dlqTopic: "ap.firehose.dlq",
       dlqSemantics: "retry-dlq",
     },
+  ];
+
+  if (input.enableUnifiedFeed) {
     // In-process unified fan-out (no Kafka retention; not replayable).
-    {
+    topics.push({
       name: "ap.unified.v1",
       schema: "activity-stream-event-v1",
       retentionDays: 0,
       replay: false,
-    },
-  ];
+    });
+  }
 
   if (input.enableCanonicalEventLog) {
     topics.push({

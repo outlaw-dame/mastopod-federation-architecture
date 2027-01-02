@@ -2,6 +2,7 @@ import { normalizeSha256Hex, sha256HexFromDigestMultibase, sha256HexToDigestMult
 import { z } from "zod";
 import type {
   CanonicalAttachment,
+  CanonicalCaptions,
   CanonicalContentKind,
   CanonicalFacet,
   CanonicalLinkPreview,
@@ -19,11 +20,13 @@ import type { CanonicalProvenance } from "../../canonical/CanonicalEnvelope.js";
 import { buildCanonicalIntentId } from "../../idempotency/CanonicalIntentIdBuilder.js";
 import type { TranslationContext } from "../../ports/ProtocolBridgePorts.js";
 import { htmlToCanonicalBlocks } from "../../text/HtmlToCanonicalBlocks.js";
+import { languageOfApObject } from "../../text/PostLanguage.js";
 import { normalizeHashtag } from "../../../utils/hashtags.js";
 import { fetchOpenGraph } from "../../../utils/opengraph.js";
 import { cleanText } from "../../../utils/textSanitize.js";
 import { keepCardImage, releaseCardImages } from "../../runtime/CardImagePins.js";
 import { collectApCustomEmojis } from "../../../utils/apCustomEmojis.js";
+import { contentSafetyFromApObject } from "../../canonical/CanonicalContentSafety.js";
 
 const actorSchema = z.union([
   z.string().min(1),
@@ -160,16 +163,25 @@ export async function translateDeleteActivity(
     return null;
   }
 
-  // Our own post is gone: its card images are no longer held (a no-op for
-  // posts whose cards were never kept here).
-  if (ctx.fetchLinkPreviews !== false) releaseCardImages(ctx, targetId);
-
-  const sourceAccountRef = await ctx.resolveActorRef({ activityPubActorUri: actorId });
   const objectRef = await ctx.resolveObjectRef({
     canonicalObjectId: targetId,
     activityPubObjectId: /^https?:\/\//.test(targetId) ? targetId : null,
     canonicalUrl: extractFirstUrl(object?.["url"]) ?? (/^https?:\/\//.test(targetId) ? targetId : null),
   });
+
+  // A Pod deletes one of its own starter packs with a Delete whose object is the bare pack URI. A pack is not a
+  // post: its ATProto form is written by the starter-pack sync (at-adapter/starterpacks), not by this bridge, so
+  // the Delete has nothing to project here. Both signals must hold, so a real post delete is never dropped: the
+  // object sits in the actor's own starter-packs container, and no post was ever projected for it (no AT alias).
+  if (!objectType && isOwnStarterPackUri(actorId, targetId) && !objectRef.atUri) {
+    return null;
+  }
+
+  // Our own post is gone: its card images are no longer held (a no-op for
+  // posts whose cards were never kept here).
+  if (ctx.fetchLinkPreviews !== false) releaseCardImages(ctx, targetId);
+
+  const sourceAccountRef = await ctx.resolveActorRef({ activityPubActorUri: actorId });
 
   const draft: Omit<CanonicalPostDeleteIntent, "canonicalIntentId"> = {
     kind: "PostDelete",
@@ -188,6 +200,27 @@ export async function translateDeleteActivity(
     ...draft,
     canonicalIntentId: buildCanonicalIntentId(draft),
   };
+}
+
+/**
+ * Whether `objectId` is a starter pack in the actor's own Pod container (`<actor>/data/starter-packs/<id>`), on the
+ * actor's own origin. ActivityPods keeps each account's starter packs there.
+ */
+export function isOwnStarterPackUri(actorId: string, objectId: string): boolean {
+  let actor: URL;
+  let object: URL;
+  try {
+    actor = new URL(actorId);
+    object = new URL(objectId);
+  } catch {
+    return false;
+  }
+  if (actor.protocol !== "https:" && actor.protocol !== "http:") return false;
+  if (object.origin !== actor.origin || object.search || object.hash) return false;
+  const container = `${actor.pathname.replace(/\/+$/, "")}/data/starter-packs/`;
+  if (!object.pathname.startsWith(container)) return false;
+  const rest = object.pathname.slice(container.length);
+  return rest.length > 0 && !rest.includes("/");
 }
 
 export function supportsProfileUpdateActivity(input: unknown): boolean {
@@ -255,6 +288,15 @@ export async function translateProfileUpdateActivity(
     ...draft,
     canonicalIntentId: buildCanonicalIntentId(draft),
   };
+}
+
+/** `sensitive` / `nsfw` and a Note's `summary` (its content warning), when the author set any. */
+function contentSafetyPart(
+  object: Record<string, unknown>,
+  contentKind: CanonicalContentKind,
+): { contentSafety?: NonNullable<ReturnType<typeof contentSafetyFromApObject>> } {
+  const contentSafety = contentSafetyFromApObject(object, contentKind);
+  return contentSafety ? { contentSafety } : {};
 }
 
 async function buildCanonicalPostIntent(
@@ -333,13 +375,14 @@ async function buildCanonicalPostIntent(
       summary: objectSummary ?? null,
       plaintext,
       html: objectContent || null,
-      language: asString(activity.object["contentMapLang"]) ?? null,
+      language: languageOfApObject(activity.object),
       blocks,
       facets: mergedFacets,
       customEmojis,
       attachments,
       externalUrl: objectUrl,
       linkPreview,
+      ...contentSafetyPart(activity.object, contentKind),
     },
   };
 
@@ -359,11 +402,14 @@ async function buildCanonicalPostEditIntent(
   const objectId = asString(activity.object["id"]) ?? activity.id;
   const objectUrl = extractFirstUrl(activity.object["url"]) ?? objectId;
   const objectContent = asString(activity.object["content"]) ?? "";
-  const objectUpdated =
+  // An edit keeps the post's original publish time as createdAt (ATProto locks a post's
+  // createdAt); the edit's own time is editedAt.
+  const objectPublished = asString(activity.object["published"]);
+  const objectEditedAt =
     asString(activity.object["updated"])
-    ?? asString(activity.object["published"])
     ?? activity.published
     ?? now.toISOString();
+  const objectCreatedAt = objectPublished ?? objectEditedAt;
   const objectSummary = asString(activity.object["summary"]);
   const objectTitle = asString(activity.object["name"]);
   const { plaintext, blocks, warning } = htmlToCanonicalBlocks(objectContent);
@@ -405,7 +451,8 @@ async function buildCanonicalPostEditIntent(
     sourceProtocol: "activitypub",
     sourceEventId: activity.id,
     sourceAccountRef,
-    createdAt: objectUpdated,
+    createdAt: objectCreatedAt,
+    editedAt: objectEditedAt,
     observedAt: now.toISOString(),
     visibility,
     provenance,
@@ -424,13 +471,14 @@ async function buildCanonicalPostEditIntent(
       summary: objectSummary ?? null,
       plaintext,
       html: objectContent || null,
-      language: asString(activity.object["contentMapLang"]) ?? null,
+      language: languageOfApObject(activity.object),
       blocks,
       facets: mergedFacets,
       customEmojis,
       attachments,
       externalUrl: objectUrl,
       linkPreview,
+      ...contentSafetyPart(activity.object, contentKind),
     },
   };
 
@@ -668,12 +716,12 @@ function normalizePreviewText(value: string | null | undefined): string | null {
  *
  * Reading rules:
  *   canReply:
- *     automaticApproval = PUBLIC_AUDIENCE                → "everyone" (default)
+ *     automaticApproval = Public, in any spelling        → "everyone" (default)
  *     automaticApproval = any followers URI              → "followers"
  *     automaticApproval = other IRI                     → "mentioned"
  *     automaticApproval absent (incl. empty object)     → "nobody"
  *   canQuote:
- *     automaticApproval = PUBLIC_AUDIENCE                → "everyone" (default)
+ *     automaticApproval = Public, in any spelling        → "everyone" (default)
  *     automaticApproval absent (incl. empty object)     → "nobody"
  */
 export function parseApInteractionPolicy(
@@ -709,7 +757,7 @@ function parseReplyPolicy(
     return "nobody"; // present but no automaticApproval → nobody allowed automatically
   }
 
-  if (autoApproval === PUBLIC_AUDIENCE) {
+  if (isPublicAudience(autoApproval)) {
     return "everyone";
   }
 
@@ -736,7 +784,7 @@ function parseQuotePolicy(
     return "nobody"; // present but no automaticApproval → quoting disabled
   }
 
-  if (autoApproval === PUBLIC_AUDIENCE) {
+  if (isPublicAudience(autoApproval)) {
     return "everyone";
   }
 
@@ -1059,8 +1107,9 @@ function toAttachment(rawAttachment: unknown, fallbackId: string): CanonicalAtta
       ?? cleanText(attachment["summary"], MAX_ALT_TEXT, { multiline: true })
       ?? null,
     byteSize: asAttachmentByteSize(attachment),
-    width: asDimension(attachment["width"]),
-    height: asDimension(attachment["height"]),
+    // A Pod writes a whole number as "as:width": the context asks for another number type under the short name.
+    width: asDimension(attachment["width"] ?? attachment["as:width"]),
+    height: asDimension(attachment["height"] ?? attachment["as:height"]),
     duration: asDuration(attachment["duration"]),
     digestMultibase: asString(attachment["digestMultibase"]) ?? sha256HexToDigestMultibase(asString(attachment["sha256"])),
     focalPoint: asFocalPoint(attachment["focalPoint"]),
@@ -1068,7 +1117,37 @@ function toAttachment(rawAttachment: unknown, fallbackId: string): CanonicalAtta
     ...(isGifPresentation(mediaType, attachment["presentation"] ?? attachment["apods:presentation"])
       ? { presentation: "gif" as const }
       : {}),
+    ...captionsOf(mediaType, attachment["subtitleLanguage"]),
   };
+}
+
+/** The WebVTT files of a video or sound, in PeerTube's shape: `subtitleLanguage: [{ identifier, url }]`. */
+function captionsOf(mediaType: string, value: unknown): Pick<CanonicalAttachment, "captions"> {
+  if (!/^(?:video|audio)\//i.test(mediaType)) return {};
+  const captions: CanonicalCaptions[] = [];
+  for (const entry of (Array.isArray(value) ? value : [value]).slice(0, MAX_CAPTIONS)) {
+    if (!entry || typeof entry !== "object") continue;
+    const { identifier, url: given, automaticallyGenerated } = entry as Record<string, unknown>;
+    const language = typeof identifier === "string" ? languageTag(identifier) : null;
+    const links = (Array.isArray(given) ? given : [given]).map((link: unknown) => {
+      if (typeof link === "string") return { href: link, mediaType: /\.vtt(?:$|\?)/i.test(link) ? "text/vtt" : "" };
+      const { href, mediaType: type } = (link ?? {}) as Record<string, unknown>;
+      return { href: asString(href), mediaType: asString(type)?.split(";")[0]?.trim().toLowerCase() };
+    });
+    const file = links.find((link) => link.mediaType === "text/vtt");
+    const url = sanitizeAttachmentUrl(file?.href ?? null);
+    if (!language || !url || url.startsWith("ipfs:") || captions.some((known) => known.language === language)) continue;
+    captions.push({ language, url, ...(String(automaticallyGenerated) === "true" ? { automatic: true } : {}) });
+  }
+  return captions.length > 0 ? { captions } : {};
+}
+
+function languageTag(value: string): string | null {
+  try {
+    return value.length <= 35 ? Intl.getCanonicalLocales(value.trim().replace(/_/g, "-"))[0] ?? null : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Only a video can be shown as a GIF; any other value is ignored. */
@@ -1128,10 +1207,18 @@ function inferMediaType(type: string | null): string {
   }
 }
 
+/**
+ * The public audience in any of the forms servers send it: the full IRI, or
+ * the compacted "as:Public" and "Public" that JSON-LD compaction can produce.
+ */
+export function isPublicAudience(recipient: string): boolean {
+  return recipient === PUBLIC_AUDIENCE || recipient === "as:Public" || recipient === "Public";
+}
+
 export function deriveAudience(rawTo: unknown, rawCc: unknown) {
   const recipients = [...toRecipientArray(rawTo), ...toRecipientArray(rawCc)];
-  if (recipients.includes(PUBLIC_AUDIENCE)) {
-    const publicInTo = toRecipientArray(rawTo).includes(PUBLIC_AUDIENCE);
+  if (recipients.some(isPublicAudience)) {
+    const publicInTo = toRecipientArray(rawTo).some(isPublicAudience);
     return publicInTo ? "public" as const : "unlisted" as const;
   }
 
@@ -1146,7 +1233,7 @@ export function deriveAudience(rawTo: unknown, rawCc: unknown) {
   return "unknown" as const;
 }
 
-function toRecipientArray(value: unknown): string[] {
+export function toRecipientArray(value: unknown): string[] {
   if (Array.isArray(value)) {
     return value.flatMap((entry) => (typeof entry === "string" ? [entry] : []));
   }
@@ -1249,6 +1336,7 @@ function asAttachmentByteSize(value: Record<string, unknown>): number | null {
 // kept only when it is what it claims to be.
 const MAX_ALT_TEXT = 1500; // Mastodon's limit
 const MAX_DIMENSION = 20_000;
+const MAX_CAPTIONS = 20; // Bluesky's limit
 // BlurHash's base-83 alphabet; 1x1 components is 6 characters, 9x9 is 166.
 const BLURHASH_RE = /^[0-9A-Za-z#$%*+,\-.:;=?@[\]^_{|}~]{6,166}$/;
 const XSD_DURATION_RE = /^P(?!$)(\d+Y)?(\d+M)?(\d+W)?(\d+D)?(T(?=\d)(\d+H)?(\d+M)?(\d+(\.\d+)?S)?)?$/;

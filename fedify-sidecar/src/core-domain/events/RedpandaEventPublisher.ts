@@ -7,7 +7,7 @@ import type {
 } from "./CoreIdentityEvents.js";
 import { sanitizeJsonObject } from "../../utils/safe-json.js";
 import { resolveConfiguredRedpandaCompression } from "../../streams/kafka-compression.js";
-import { AT_SYNC_RAW_MAX_EVENT_BYTES } from "../../at-adapter/ingress/AtExternalFirehosePayloadLimits.js";
+import { AT_EVENT_JSON_LIMITS, AT_SYNC_RAW_MAX_EVENT_BYTES } from "../../at-adapter/ingress/AtExternalFirehosePayloadLimits.js";
 
 export interface RedpandaEventPublisherConfig {
   brokers: string[];
@@ -140,6 +140,7 @@ export class RedpandaEventPublisher implements EventPublisher {
       const eventRecord = event as unknown as Record<string, unknown>;
       const enrichedMetadata = buildMetadata(topic, eventRecord, metadata, this.source);
       const payload = sanitizeJsonObject(event, {
+        ...AT_EVENT_JSON_LIMITS,
         maxBytes: topic === this.largeRawFirehoseTopic
           ? AT_SYNC_RAW_MAX_EVENT_BYTES : this.maxEventBytes,
       });

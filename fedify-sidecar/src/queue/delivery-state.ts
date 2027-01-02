@@ -14,6 +14,7 @@
  * - MRF rejection tracking
  */
 
+import { isFederationSuspended } from "../federation-blocks/active.js";
 import { createClient, RedisClientType } from 'redis';
 import { logger } from '../utils/logger.js';
 
@@ -230,7 +231,9 @@ export class DeliveryStateManager {
   /**
    * Check if domain is blocked
    */
-  async isDomainBlocked(domain: string): Promise<boolean> {
+  async isDomainBlocked(host: string): Promise<boolean> {
+    const domain = host.replace(/\.$/, "");
+    if (isFederationSuspended(domain)) return true;
     const key = `ap:domain:blocked:${domain}`;
     const blocked = await this.redis.get(key);
     return blocked === '1';

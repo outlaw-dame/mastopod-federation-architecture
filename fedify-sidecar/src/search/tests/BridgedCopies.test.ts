@@ -123,16 +123,19 @@ describe('indexing bridged copies', () => {
   let at: AtSearchProjector;
   let standIns: Array<{ claim: BridgedCopyClaim; docId: string }>;
   let copyStore: InMemoryBridgedCopyStore;
+  let copyEdits: Array<{ claim: BridgedCopyClaim; docId: string }>;
 
   function build(locator?: BridgedOriginLocator) {
     store = new InMemoryOpenSearchClient();
     aliases = new InMemorySearchDocAliasCache();
     standIns = [];
+    copyEdits = [];
     copyStore = new InMemoryBridgedCopyStore();
     const writer = new PublicContentIndexWriter(store, aliases, new DefaultSearchDedupService(aliases), {
       copyStore,
       ...(locator ? { locator } : {}),
       onStandIn: (claim, docId) => standIns.push({ claim, docId }),
+      onCopyEdited: (claim, docId) => copyEdits.push({ claim, docId }),
     });
     ap = new ApSearchProjector(new Resolver(), new Direct(writer));
     at = new AtSearchProjector(new Resolver(), new Direct(writer));
@@ -141,6 +144,15 @@ describe('indexing bridged copies', () => {
 
   beforeEach(() => {
     build();
+  });
+
+  it('keeps the plain letters of a styled text beside it, for search, and drops them when an edit needs none', async () => {
+    const styled = '𝗕𝗿𝗲𝗮𝗸𝗶𝗻𝗴 ｎｅｗｓ';
+    await at.onAtCommitEvent(erinOriginal(styled), 'remote');
+    const [doc] = store.getAll();
+    expect(doc).toMatchObject({ text: styled, searchText: 'Breaking news' });
+    await at.onAtCommitEvent({ ...erinOriginal('plain now'), ops: [{ ...erinOriginal('plain now').ops[0]!, action: 'update' as const }] } as any, 'remote');
+    expect((store.getAll())[0]).toMatchObject({ text: 'plain now', searchText: null });
   });
 
   it('folds a copy that arrives after its original into the original, which keeps its own text', async () => {
@@ -198,6 +210,24 @@ describe('indexing bridged copies', () => {
     await writer.onDelete({ stableDocId: `ap:${ERIN_COPY}`, reason: 'ap_tombstone', deleteMode: 'soft', deletedAt: 'x' });
     doc = store.getAll()[0]!;
     expect(doc.isDeleted).toBe(true);
+  });
+
+  it('keeps a deleted original\'s copy ids, so a later copy delete leaves its tombstone', async () => {
+    const writer = build();
+    await at.onAtCommitEvent(erinOriginal('native text'), 'remote');
+    await ap.onApFirehoseEvent(erinCopy());
+    await writer.onDelete({ stableDocId: `at:${ERIN_POST}`, reason: 'at_delete', deleteMode: 'soft', deletedAt: 'x' });
+    let [doc] = store.getAll();
+    expect(doc).toMatchObject({ isDeleted: true, text: '', bridge: { copies: [{ protocol: 'ap', uri: ERIN_COPY }] } });
+
+    await writer.onDelete({ stableDocId: `ap:${ERIN_COPY}`, reason: 'search_consent_revoked', deleteMode: 'hard', deletedAt: 'y' });
+    [doc] = store.getAll();
+    expect(doc).toMatchObject({ stableDocId: `at:${ERIN_POST}`, isDeleted: true });
+
+    // A late replay of the original stays deleted.
+    await at.onAtCommitEvent(erinOriginal('native text'), 'remote');
+    [doc] = store.getAll();
+    expect(doc).toMatchObject({ isDeleted: true, text: '' });
   });
 
   it('a repeated delete of a copy leaves the original alone', async () => {
@@ -286,6 +316,24 @@ describe('indexing bridged copies', () => {
     expect(docs).toHaveLength(1);
     expect(docs[0]).toMatchObject({ text: 'native', bridge: { copies: [{ protocol: 'at', uri: DAVE_COPY }] } });
     expect(await aliases.getByAtUri(DAVE_COPY)).toBe(`ap:${DAVE_POST}`);
+  });
+
+  it('asks for the original again when its ATProto copy comes back edited, and only then', async () => {
+    build({ locate: async () => ({ docId: `ap:${DAVE_POST}` }) });
+    await ap.onApFirehoseEvent(apCreate({ id: DAVE_POST, type: 'Note', attributedTo: DAVE, content: '<p>native</p>', to: [PUBLIC] }, DAVE));
+    const copy = (cid: string) => {
+      const commit = atCreate(DAVE_BRIDGED_DID, DAVE_COPY, { $type: 'app.bsky.feed.post', text: 'copy', createdAt: '2026-12-12T18:00:00Z', bridgyOriginalUrl: DAVE_POST_URL });
+      commit.ops[0] = { ...commit.ops[0]!, cid };
+      return commit;
+    };
+    await at.onAtCommitEvent(copy('bafycid'), 'remote');
+    expect(copyEdits).toEqual([]);
+    // The same copy again is not an edit.
+    await at.onAtCommitEvent(copy('bafycid'), 'remote');
+    expect(copyEdits).toEqual([]);
+    // A new CID means the original was edited and the bridge passed it on.
+    await at.onAtCommitEvent(copy('bafyedited'), 'remote');
+    expect(copyEdits).toEqual([{ claim: expect.objectContaining({ copy: expect.objectContaining({ uri: DAVE_COPY }) }), docId: `ap:${DAVE_POST}` }]);
   });
 
   it('records each copy, with its CID, for interactions sent to the other network', async () => {

@@ -18,8 +18,13 @@
  * - Inbound and outbound streams are separate
  */
 
+import { parseManagedOriginalWitness, isSyntheticManagedEnvelope, type ManagedOriginalWitness } from "../delivery/managed-original-witness-codec.js";
+import type { DisposableManagedSourceBinding, DisposableManagedLocation } from "./managed-outbox-admission-proof.js";
+import type { ContentTermScreen } from "../content-terms/ContentTermScreen.js";
+import { isFederationSuspended } from "../federation-blocks/active.js";
 import { createClient, RedisClientType } from "redis";
 import { logger } from "../utils/logger.js";
+import { ConsumerPollProgress, renderConsumerPollProgressMetrics, type QueueConsumerLane } from "./consumer-poll-progress.js";
 import type { OutboundDeliveryMeta } from "../core-domain/contracts/SigningContracts.js";
 import {
   RedisStreamPayloadCodec,
@@ -39,7 +44,13 @@ import {
 // Configuration
 // ============================================================================
 
+export type { QueueConsumerLane } from "./consumer-poll-progress.js";
+
 export interface QueueConfig {
+  /** Blocking readers needed by this process. Omit to retain all four.
+   * Admission, group validation, ACK, history and metrics remain available.
+   */
+  consumerLanes?: Readonly<Record<QueueConsumerLane, boolean>>;
   redisUrl?: string;
   inboundStreamKey?: string;
   outboundStreamKey?: string;
@@ -82,10 +93,26 @@ export interface InboundEnvelope {
    * by a trusted ingress runtime before being queued.
    */
   verification?: InboundEnvelopeVerification;
+  /** Present only for controlled managed proof candidates. null means a
+   * persisted invalid candidate requiring quarantine, never authorization. */
+  managedOriginal?: ManagedOriginalWitness | null;
 }
 
+/**
+ * Who verified the envelope's HTTP Signature before it entered Redis:
+ *  - "fedify-v2": Fedify's inbox handler;
+ *  - "sidecar-native": the sidecar's own ingress (RFC 9421 / draft-cavage),
+ *    which verifies before it answers 202 (INBOUND_VERIFY_BEFORE_ACCEPT).
+ */
+export type InboundVerificationSource = "fedify-v2" | "sidecar-native";
+
+export const TRUSTED_INBOUND_VERIFICATION_SOURCES: ReadonlySet<string> = new Set<InboundVerificationSource>([
+  "fedify-v2",
+  "sidecar-native",
+]);
+
 export interface InboundEnvelopeVerification {
-  source: "fedify-v2";
+  source: InboundVerificationSource;
   actorUri: string;
   verifiedAt: number;
 }
@@ -187,6 +214,8 @@ export class RedisStreamsQueue {
   private outboundConsumerRedis: RedisClientType;
   private outboxIntentConsumerRedis: RedisClientType;
   private originReconcileConsumerRedis: RedisClientType;
+  private readonly pollProgress: ConsumerPollProgress;
+  private readonly consumerLanes: Readonly<Record<QueueConsumerLane, boolean>>;
   private readonly inboundStreamKey: string;
   private readonly outboundStreamKey: string;
   private readonly outboxIntentStreamKey: string;
@@ -209,6 +238,7 @@ export class RedisStreamsQueue {
   private consumerEpoch = 0;
   private lifecycle: { kind: "connect" | "disconnect"; promise: Promise<void> } | null = null;
   private historySweepTimer: NodeJS.Timeout | null = null;
+  private historySweepInFlight: Promise<number> | null = null;
 
   constructor(config: QueueConfig = {}) {
     const redisUrl = config.redisUrl ?? process.env["REDIS_URL"] ?? "redis://localhost:6379";
@@ -216,6 +246,9 @@ export class RedisStreamsQueue {
       ? new RedisStreamPayloadCodec(config.payloadCompression)
       : createRedisStreamPayloadCodecFromEnv();
 
+    this.consumerLanes = config.consumerLanes ? { ...config.consumerLanes } : {
+      inbound: true, outbound: true, outboxIntent: true, originReconciliation: true,
+    };
     this.redis = createClient({ url: redisUrl });
     this.inboundConsumerRedis = createClient({ url: redisUrl });
     this.outboundConsumerRedis = createClient({ url: redisUrl });
@@ -235,6 +268,7 @@ export class RedisStreamsQueue {
     // Container replicas can share a PID and start in the same millisecond.
     this.consumerId = config.consumerId ?? `worker-${process.pid}-${crypto.randomUUID()}`;
     this.blockTimeoutMs = config.blockTimeoutMs ?? 5000;
+    this.pollProgress = new ConsumerPollProgress(this.consumerLanes, this.blockTimeoutMs);
     this.claimIdleTimeMs = config.claimIdleTimeMs ?? 60000;
     this.maxStreamLength = config.maxStreamLength ?? 100000;
     this.readBatchCount = normalizeQueueBatchCount(config.readBatchCount, process.env["QUEUE_READ_BATCH_COUNT"], 10);
@@ -266,8 +300,32 @@ export class RedisStreamsQueue {
   // ============================================================================
 
   private queueClients(): RedisClientType[] {
-    return [this.redis, this.inboundConsumerRedis, this.outboundConsumerRedis,
-      this.outboxIntentConsumerRedis, this.originReconcileConsumerRedis];
+    const clients = [this.redis];
+    if (this.consumerLanes.inbound) clients.push(this.inboundConsumerRedis);
+    if (this.consumerLanes.outbound) clients.push(this.outboundConsumerRedis);
+    if (this.consumerLanes.outboxIntent) clients.push(this.outboxIntentConsumerRedis);
+    if (this.consumerLanes.originReconciliation) clients.push(this.originReconcileConsumerRedis);
+    return clients;
+  }
+
+  markConsumerLaunching(lane: QueueConsumerLane): void {
+    this.pollProgress.markLaunching(lane);
+  }
+
+  markConsumerStopped(lane: QueueConsumerLane): void {
+    this.pollProgress.markStopped(lane);
+  }
+
+  getConsumerProgress() {
+    return this.pollProgress.snapshot();
+  }
+
+  renderConsumerProgressMetrics(): string[] {
+    return renderConsumerPollProgressMetrics(this.getConsumerProgress());
+  }
+
+  private assertConsumerEnabled(lane: QueueConsumerLane): void {
+    if (!this.consumerLanes[lane]) throw new Error(`Queue consumer lane disabled: ${lane}`);
   }
 
   private consumerActive(epoch: number): boolean {
@@ -315,6 +373,7 @@ export class RedisStreamsQueue {
 
     await this.reclaimAcknowledgedHistory();
     this.isConnected = true;
+    this.pollProgress.reset("not-started");
     this.historySweepTimer = setInterval(() => {
       void this.reclaimAcknowledgedHistory();
     }, HISTORY_SWEEP_INTERVAL_MS);
@@ -343,6 +402,10 @@ export class RedisStreamsQueue {
     // iterators suspended at a yield when the queue is subsequently reopened.
     this.isConnected = false;
     this.consumerEpoch += 1;
+    // A late sweep response must not schedule more work on a reopened socket.
+    // The new connection will run its own initial history sweep.
+    this.historySweepInFlight = null;
+    this.pollProgress.reset("stopped");
     const results = await Promise.allSettled(this.queueClients().map(async client => {
       try {
         await client.quit();
@@ -368,6 +431,12 @@ export class RedisStreamsQueue {
   async enqueueInbound(envelope: InboundEnvelope): Promise<void> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
+    let managedOriginal:ManagedOriginalWitness|null=null;
+    if(Object.hasOwn(envelope,"managedOriginal")){
+      if(isSyntheticManagedEnvelope(envelope.headers))throw Error("Synthetic managed original candidate refused");
+      managedOriginal=parseManagedOriginalWitness(envelope.managedOriginal,envelope.body,envelope.verification);
+      if(!managedOriginal||Buffer.byteLength(JSON.stringify(managedOriginal),"utf8")>32*1024)throw Error("Invalid managed original candidate");
+    }
     const messageId = await appendOneWithAdmission(this.redis as any, this.inboundStreamKey, [
       {
         envelopeId: envelope.envelopeId,
@@ -380,6 +449,7 @@ export class RedisStreamsQueue {
         attempt: envelope.attempt.toString(),
         notBeforeMs: envelope.notBeforeMs.toString(),
         verification: envelope.verification ? JSON.stringify(envelope.verification) : "",
+        ...(managedOriginal?{managedOriginal:JSON.stringify(managedOriginal)}:{}),
       },
     ], this.maxStreamLength);
 
@@ -388,20 +458,21 @@ export class RedisStreamsQueue {
 
   async *consumeInbound(): AsyncIterable<{ messageId: string; envelope: InboundEnvelope }> {
     if (!this.isConnected) throw new Error("Queue not connected");
+    this.assertConsumerEnabled("inbound");
 
     const epoch = this.consumerEpoch;
     let claimCursor = "0-0";
     while (this.consumerActive(epoch)) {
       try {
         // Read pending messages first (crash recovery)
-        const pending = await (this.inboundConsumerRedis as any).xAutoClaim(
+        const pending = await this.pollProgress.observe<{ messages?: unknown } | null>("inbound", "claim", () => (this.inboundConsumerRedis as any).xAutoClaim(
           this.inboundStreamKey,
           this.consumerGroup,
           this.consumerId,
           this.claimIdleTimeMs,
           claimCursor,
           { COUNT: this.claimBatchCount }
-        );
+        ));
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
         if (!this.consumerActive(epoch)) return;
@@ -416,12 +487,12 @@ export class RedisStreamsQueue {
 
         // Read new messages
         if (!this.consumerActive(epoch)) return;
-        const messages = await (this.inboundConsumerRedis as any).xReadGroup(
+        const messages = await this.pollProgress.observe<unknown[] | null>("inbound", "read", () => (this.inboundConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
           { key: this.inboundStreamKey, id: ">" },
           { COUNT: this.readBatchCount, BLOCK: this.blockTimeoutMs }
-        );
+        ));
 
         if (!this.consumerActive(epoch)) return;
         if (!messages || messages.length === 0) {
@@ -449,7 +520,7 @@ export class RedisStreamsQueue {
   }
 
   private deserializeInboundEnvelope(messageId: string, fields: Record<string, string>): InboundEnvelope {
-    return {
+    const envelope:InboundEnvelope = {
       envelopeId: this.requireField(fields, "envelopeId", messageId),
       method: this.requireField(fields, "method", messageId),
       path: this.requireField(fields, "path", messageId),
@@ -461,6 +532,21 @@ export class RedisStreamsQueue {
       notBeforeMs: parseInt(fields["notBeforeMs"] || "0", 10),
       verification: this.parseInboundVerification(fields["verification"], messageId),
     };
+    if(!Object.hasOwn(fields,"managedOriginal"))return envelope;
+    // Field presence is significant. A malformed candidate cannot become an
+    // ordinary raw-body envelope with preverified transport. Never log raw
+    // data and let the existing worker quarantine/ACK the poison entry.
+    let witness:ManagedOriginalWitness|null=null;
+    try{
+      const raw=fields["managedOriginal"];
+      if(typeof raw==="string"&&Buffer.byteLength(raw,"utf8")<=32*1024&&!isSyntheticManagedEnvelope(envelope.headers)){
+        const decoded:unknown=JSON.parse(raw);
+        if(JSON.stringify(decoded)===raw)witness=parseManagedOriginalWitness(decoded,envelope.body,envelope.verification);
+      }
+    }catch{/* malformed persisted candidate */}
+    if(witness)return {...envelope,managedOriginal:witness};
+    const {verification:_untrusted,...without}=envelope;void _untrusted;
+    return {...without,managedOriginal:null};
   }
 
   private parseInboundVerification(
@@ -472,7 +558,8 @@ export class RedisStreamsQueue {
     try {
       const parsed = JSON.parse(raw) as Partial<InboundEnvelopeVerification>;
       if (
-        parsed.source !== "fedify-v2" ||
+        typeof parsed.source !== "string" ||
+        !TRUSTED_INBOUND_VERIFICATION_SOURCES.has(parsed.source) ||
         typeof parsed.actorUri !== "string" ||
         typeof parsed.verifiedAt !== "number"
       ) {
@@ -531,20 +618,21 @@ export class RedisStreamsQueue {
 
   async *consumeOutbound(): AsyncIterable<{ messageId: string; job: OutboundJob }> {
     if (!this.isConnected) throw new Error("Queue not connected");
+    this.assertConsumerEnabled("outbound");
 
     const epoch = this.consumerEpoch;
     let claimCursor = "0-0";
     while (this.consumerActive(epoch)) {
       try {
         // Read pending messages first (crash recovery)
-        const pending = await (this.outboundConsumerRedis as any).xAutoClaim(
+        const pending = await this.pollProgress.observe<{ messages?: unknown } | null>("outbound", "claim", () => (this.outboundConsumerRedis as any).xAutoClaim(
           this.outboundStreamKey,
           this.consumerGroup,
           this.consumerId,
           this.claimIdleTimeMs,
           claimCursor,
           { COUNT: this.claimBatchCount }
-        );
+        ));
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
         if (!this.consumerActive(epoch)) return;
@@ -563,12 +651,12 @@ export class RedisStreamsQueue {
 
         // Read new messages
         if (!this.consumerActive(epoch)) return;
-        const messages = await (this.outboundConsumerRedis as any).xReadGroup(
+        const messages = await this.pollProgress.observe<unknown[] | null>("outbound", "read", () => (this.outboundConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
           { key: this.outboundStreamKey, id: ">" },
           { COUNT: this.readBatchCount, BLOCK: this.blockTimeoutMs }
-        );
+        ));
 
         if (!this.consumerActive(epoch)) return;
         if (!messages || messages.length === 0) {
@@ -603,6 +691,90 @@ export class RedisStreamsQueue {
   // Outbox Intent Queue Operations
   // ==========================================================================
 
+  /** Inactive controlled proof; existing native serializer/state/stream. */
+  private async verifyDisposableManagedLocation(location:DisposableManagedLocation|null,source:DisposableManagedSourceBinding,workerIntent?:OutboxIntent){
+    if(!location)return null;
+    if(location.phase==="ready"){
+      const {deriveDisposableManagedOutboxBinding}=await import("./managed-outbox-admission-proof.js");
+      const stored=await this.redis.xRange(this.outboxIntentStreamKey,location.messageId,location.messageId,{COUNT:1});
+      if(stored.length!==1)throw new Error("Managed admission source not retained");
+      const observed=this.deserializeOutboxIntent(location.messageId,stored[0]!.message);
+      const exact=deriveDisposableManagedOutboxBinding(observed,source);
+      if(exact.bindingDigest!==location.receipt.bindingDigest||exact.rawSha!==location.receipt.rawSha){
+        throw new Error("Managed stored envelope digest mismatch");
+      }
+      if(workerIntent&&(observed.attempt!==workerIntent.attempt||observed.maxAttempts!==workerIntent.maxAttempts||
+        observed.notBeforeMs!==workerIntent.notBeforeMs||observed.lastError!==workerIntent.lastError)){
+        throw new Error("Managed stored worker retry fields mismatch");
+      }
+    }
+    return location;
+  }
+
+  /**
+   * Where the admitted intent is now. A call made at the same time can move it on (park or complete it), which removes
+   * its message, between reading the location and reading the message: then the later location counts.
+   */
+  private async currentDisposableManagedLocation(intent:OutboxIntent,source:DisposableManagedSourceBinding){
+    const {readDisposableManagedLocation}=await import("./managed-outbox-admission-proof.js");
+    const read=()=>readDisposableManagedLocation(this.redis as any,this.outboxIntentStateKey(intent.intentId),this.outboxIntentStreamKey,intent,source);
+    const first=await read();
+    return this.verifyDisposableManagedLocation(first,source,intent).catch(async(error)=>{
+      const later=await read();
+      if(!later||later.phase===first?.phase)throw error;
+      return this.verifyDisposableManagedLocation(later,source,intent);
+    });
+  }
+
+  async qualifyDisposableManagedOutboxAdmission(intent:OutboxIntent,source:DisposableManagedSourceBinding,readOnly=false){
+    if(!this.isConnected)throw new Error("Queue not connected");
+    const {qualifyDisposableManagedAdmission}=await import("./managed-outbox-admission-proof.js");
+    const location=await qualifyDisposableManagedAdmission(this.redis as any,this.outboxIntentStateKey(intent.intentId),
+      this.outboxIntentStreamKey,intent,source,this.serializeOutboxIntent(intent),this.maxStreamLength,readOnly);
+    return (await this.verifyDisposableManagedLocation(location,source))?.receipt??null;
+  }
+
+  async qualifyDisposableOrdinaryOutboxLane(intent:OutboxIntent){
+    if(!this.isConnected)throw new Error("Queue not connected");
+    const {qualifyDisposableOrdinaryLane}=await import("./managed-outbox-admission-proof.js");
+    return qualifyDisposableOrdinaryLane(this.redis as any,this.outboxIntentStateKey(intent.intentId),intent);
+  }
+
+  async qualifyDisposableManagedOutboxPark(messageId:string,intent:OutboxIntent,replacement:OutboxIntent,source:DisposableManagedSourceBinding){
+    if(!this.isConnected)throw new Error("Queue not connected");
+    const {qualifyDisposableManagedPark}=await import("./managed-outbox-admission-proof.js");
+    const state=this.outboxIntentStateKey(intent.intentId),current=await this.currentDisposableManagedLocation(intent,source);
+    if(!current||current.phase==="completed"||(current.phase==="ready"&&current.messageId!==messageId))return null;
+    return (await qualifyDisposableManagedPark(this.redis as any,state,this.outboxIntentStreamKey,this.consumerGroup,this.consumerId,messageId,
+      intent,replacement,source))?.receipt??null;
+  }
+
+  async qualifyDisposableManagedOutboxPromote(intent:OutboxIntent,source:DisposableManagedSourceBinding){
+    if(!this.isConnected)throw new Error("Queue not connected");
+    const {readDisposableManagedLocation,qualifyDisposableManagedPromote}=await import("./managed-outbox-admission-proof.js");
+    const state=this.outboxIntentStateKey(intent.intentId),current=await readDisposableManagedLocation(this.redis as any,state,this.outboxIntentStreamKey,intent,source);
+    if(!current||current.phase==="completed")return null;
+    if(current.phase==="ready")return (await this.verifyDisposableManagedLocation(current,source))?.receipt??null;
+    const promoted=await qualifyDisposableManagedPromote(this.redis as any,state,this.outboxIntentStreamKey,intent,source,current,
+      this.serializeOutboxIntent(current.intent),this.maxStreamLength);
+    return (await this.verifyDisposableManagedLocation(promoted,source))?.receipt??null;
+  }
+
+  async qualifyDisposableManagedOutboxWithhold(messageId:string,intent:OutboxIntent,source:DisposableManagedSourceBinding,screen:ContentTermScreen){
+    if(!this.isConnected)throw new Error("Queue not connected");
+    const {qualifyDisposableManagedWithhold}=await import("./managed-outbox-admission-proof.js");
+    const state=this.outboxIntentStateKey(intent.intentId),current=await this.currentDisposableManagedLocation(intent,source);
+    if(!current||current.phase==="parked")return null;
+    if(current.phase==="completed")return current.kind==="withheld-terms"?current.receipt:null;
+    if(current.messageId!==messageId)return null;
+    // Only real existing content-terms policy rejection qualifies this
+    // fixture's withheld disposition; no event/fanout/remote ACK is claimed.
+    const decision=await screen.screenLocal(JSON.parse(intent.activity),intent.activityId,intent.actorUri);
+    if(decision?.appliedAction!=="reject"||decision.traceId!==intent.activityId)return null;
+    return (await qualifyDisposableManagedWithhold(this.redis as any,state,this.outboxIntentStreamKey,this.consumerGroup,this.consumerId,messageId,
+      intent,source))?.receipt??null;
+  }
+
   async enqueueOutboxIntent(intent: OutboxIntent): Promise<string> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
@@ -625,19 +797,20 @@ export class RedisStreamsQueue {
 
   async *consumeOutboxIntents(): AsyncIterable<{ messageId: string; intent: OutboxIntent }> {
     if (!this.isConnected) throw new Error("Queue not connected");
+    this.assertConsumerEnabled("outboxIntent");
 
     const epoch = this.consumerEpoch;
     let claimCursor = "0-0";
     while (this.consumerActive(epoch)) {
       try {
-        const pending = await (this.outboxIntentConsumerRedis as any).xAutoClaim(
+        const pending = await this.pollProgress.observe<{ messages?: unknown } | null>("outboxIntent", "claim", () => (this.outboxIntentConsumerRedis as any).xAutoClaim(
           this.outboxIntentStreamKey,
           this.consumerGroup,
           this.consumerId,
           this.claimIdleTimeMs,
           claimCursor,
           { COUNT: this.claimBatchCount },
-        );
+        ));
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
         if (!this.consumerActive(epoch)) return;
@@ -655,12 +828,12 @@ export class RedisStreamsQueue {
         }
 
         if (!this.consumerActive(epoch)) return;
-        const messages = await (this.outboxIntentConsumerRedis as any).xReadGroup(
+        const messages = await this.pollProgress.observe<unknown[] | null>("outboxIntent", "read", () => (this.outboxIntentConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
           { key: this.outboxIntentStreamKey, id: ">" },
           { COUNT: this.readBatchCount, BLOCK: this.blockTimeoutMs },
-        );
+        ));
 
         if (!this.consumerActive(epoch)) return;
         if (!messages || messages.length === 0) {
@@ -716,19 +889,20 @@ export class RedisStreamsQueue {
 
   async *consumeOriginReconciliation(): AsyncIterable<{ messageId: string; job: OriginReconciliationJob }> {
     if (!this.isConnected) throw new Error("Queue not connected");
+    this.assertConsumerEnabled("originReconciliation");
 
     const epoch = this.consumerEpoch;
     let claimCursor = "0-0";
     while (this.consumerActive(epoch)) {
       try {
-        const pending = await (this.originReconcileConsumerRedis as any).xAutoClaim(
+        const pending = await this.pollProgress.observe<{ messages?: unknown } | null>("originReconciliation", "claim", () => (this.originReconcileConsumerRedis as any).xAutoClaim(
           this.originReconcileStreamKey,
           this.consumerGroup,
           this.consumerId,
           this.claimIdleTimeMs,
           claimCursor,
           { COUNT: this.claimBatchCount },
-        );
+        ));
         // XAUTOCLAIM returns a SCAN-like continuation. Reusing 0-0 on
         // every poll repeatedly scans the same PEL prefix at scale.
         if (!this.consumerActive(epoch)) return;
@@ -742,12 +916,12 @@ export class RedisStreamsQueue {
         }
 
         if (!this.consumerActive(epoch)) return;
-        const messages = await (this.originReconcileConsumerRedis as any).xReadGroup(
+        const messages = await this.pollProgress.observe<unknown[] | null>("originReconciliation", "read", () => (this.originReconcileConsumerRedis as any).xReadGroup(
           this.consumerGroup,
           this.consumerId,
           { key: this.originReconcileStreamKey, id: ">" },
           { COUNT: this.readBatchCount, BLOCK: this.blockTimeoutMs },
-        );
+        ));
 
         if (!this.consumerActive(epoch)) return;
         if (!messages || messages.length === 0) {
@@ -998,7 +1172,10 @@ export class RedisStreamsQueue {
     return raw ? JSON.parse(raw) : null;
   }
 
-  async getPendingCount(type: "inbound" | "outbound" | "outbox_intent" | "origin_reconcile"): Promise<number> {
+  async getPendingCount(
+    type: "inbound" | "outbound" | "outbox_intent" | "origin_reconcile",
+    options: { repairMissingGroup?: boolean } = {},
+  ): Promise<number> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
     const streamKey =
@@ -1013,7 +1190,8 @@ export class RedisStreamsQueue {
     try {
       pending = await (this.redis as any).xPending(streamKey, this.consumerGroup);
     } catch (error) {
-      if (!this.isMissingConsumerGroupError(error)) {
+      // A metrics scrape is read-only; consumers retain their existing repair path.
+      if (options.repairMissingGroup === false || !this.isMissingConsumerGroupError(error)) {
         throw error;
       }
       await this.ensureConsumerGroup(streamKey);
@@ -1041,7 +1219,10 @@ export class RedisStreamsQueue {
   // Domain Control (Blocklist, Rate Limiting, Concurrency)
   // ==========================================================================
 
-  async isDomainBlocked(domain: string): Promise<boolean> {
+  async isDomainBlocked(host: string): Promise<boolean> {
+    const domain = host.replace(/\.$/, "");
+    // Server block lists (suspend) first: in memory, subdomains included.
+    if (isFederationSuspended(domain)) return true;
     if (!this.isConnected) throw new Error("Queue not connected");
 
     const key = `ap:domain:blocked:${domain}`;
@@ -1175,11 +1356,16 @@ export class RedisStreamsQueue {
   async getMetrics(): Promise<Record<string, number>> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const inboundLen = await this.redis.xLen(this.inboundStreamKey);
-    const outboundLen = await this.redis.xLen(this.outboundStreamKey);
-    const outboxIntentLen = await this.redis.xLen(this.outboxIntentStreamKey);
-    const originReconcileLen = await this.redis.xLen(this.originReconcileStreamKey);
-    const [dlqInboundLen, dlqOutboundLen, dlqOutboxIntentLen, dlqOriginReconcileLen] = await Promise.all([
+    // Independent read-only commands can share node-redis auto-pipelining.
+    // These gauges remain observations, not an atomic backlog snapshot.
+    const [
+      inboundLen, outboundLen, outboxIntentLen, originReconcileLen,
+      dlqInboundLen, dlqOutboundLen, dlqOutboxIntentLen, dlqOriginReconcileLen,
+    ] = await Promise.all([
+      this.redis.xLen(this.inboundStreamKey),
+      this.redis.xLen(this.outboundStreamKey),
+      this.redis.xLen(this.outboxIntentStreamKey),
+      this.redis.xLen(this.originReconcileStreamKey),
       this.redis.xLen(this.inboundDlqStreamKey),
       this.redis.xLen(this.outboundDlqStreamKey),
       this.redis.xLen(this.outboxIntentDlqStreamKey),
@@ -1258,7 +1444,22 @@ export class RedisStreamsQueue {
    * Removes entries that every group has already passed and acknowledged,
    * e.g. history acknowledged by builds that used XACK without XDEL.
    */
-  async reclaimAcknowledgedHistory(): Promise<number> {
+  reclaimAcknowledgedHistory(): Promise<number> {
+    if (this.historySweepInFlight) return this.historySweepInFlight;
+    const epoch = this.consumerEpoch;
+    // Assign the flight before starting any broker command. Timer ticks or
+    // explicit calls share one sweep rather than queueing more commands
+    // while an earlier broker operation is slow.
+    const sweep: Promise<number> = Promise.resolve()
+      .then(() => this.sweepAcknowledgedHistory(epoch))
+      .finally(() => {
+        if (this.historySweepInFlight === sweep) this.historySweepInFlight = null;
+      });
+    this.historySweepInFlight = sweep;
+    return sweep;
+  }
+
+  private async sweepAcknowledgedHistory(epoch: number): Promise<number> {
     let total = 0;
     for (const streamKey of [
       this.inboundStreamKey,
@@ -1266,13 +1467,16 @@ export class RedisStreamsQueue {
       this.outboxIntentStreamKey,
       this.originReconcileStreamKey,
     ]) {
+      if (epoch !== this.consumerEpoch) break;
       try {
         const { trimmed } = await reclaimAcknowledgedHistory(this.redis as any, streamKey);
         total += trimmed;
+        if (epoch !== this.consumerEpoch) break;
         if (trimmed > 0) {
           logger.info("Reclaimed acknowledged stream history", { stream: streamKey, trimmed });
         }
       } catch (error) {
+        if (epoch !== this.consumerEpoch) break;
         logger.warn("Acknowledged stream history sweep failed", {
           stream: streamKey,
           error: error instanceof Error ? error.message : String(error),

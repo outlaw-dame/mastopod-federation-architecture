@@ -1,0 +1,12 @@
+[
+  {"path": "parakeet/encoder.int8.onnx", "repo": "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "file": "encoder.int8.onnx", "revision": "1b9656b62082e659d631466eedad15e7fa75b2e0", "sha256": "75746d7d8c3c386eb12e4a853f97bc821c577f2635aba078777ed3466c5dfd2f"},
+  {"path": "parakeet/decoder.int8.onnx", "repo": "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "file": "decoder.int8.onnx", "revision": "1b9656b62082e659d631466eedad15e7fa75b2e0", "sha256": "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5"},
+  {"path": "parakeet/joiner.int8.onnx", "repo": "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "file": "joiner.int8.onnx", "revision": "1b9656b62082e659d631466eedad15e7fa75b2e0", "sha256": "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98"},
+  {"path": "parakeet/tokens.txt", "repo": "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "file": "tokens.txt", "revision": "1b9656b62082e659d631466eedad15e7fa75b2e0", "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"},
+  {"path": "whisper/encoder.int8.onnx", "repo": "csukuangfj/sherpa-onnx-whisper-turbo", "file": "turbo-encoder.int8.onnx", "revision": "2ca6ff69fc878651b770880507669577ac41c2ff", "sha256": "b02dcdf54f348741e93fe732b67d933c8dcb6735655f710640143081db38878b"},
+  {"path": "whisper/decoder.int8.onnx", "repo": "csukuangfj/sherpa-onnx-whisper-turbo", "file": "turbo-decoder.int8.onnx", "revision": "2ca6ff69fc878651b770880507669577ac41c2ff", "sha256": "20accd02388482eb3a46bd615631adfdc85e1eb2c7db9ea3f02a40ffe6b81547"},
+  {"path": "whisper/tokens.txt", "repo": "csukuangfj/sherpa-onnx-whisper-turbo", "file": "turbo-tokens.txt", "revision": "2ca6ff69fc878651b770880507669577ac41c2ff", "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126"},
+  {"path": "language/encoder.int8.onnx", "repo": "csukuangfj/sherpa-onnx-whisper-base", "file": "base-encoder.int8.onnx", "revision": "main", "sha256": "0b8fb1304b6109976038efff5ace81720e00386f3ff6b54ee8c75291ca0a1e11"},
+  {"path": "language/decoder.int8.onnx", "repo": "csukuangfj/sherpa-onnx-whisper-base", "file": "base-decoder.int8.onnx", "revision": "main", "sha256": "9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d"},
+  {"path": "silero_vad.onnx", "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx", "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"}
+]

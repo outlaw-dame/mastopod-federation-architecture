@@ -1,10 +1,11 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import sharp from './safeSharp';
 import { config } from '../config/config';
-import { runFfmpeg, runFfmpegWithEncoderFallback } from './ffmpeg';
+import { runFfmpeg } from './ffmpeg';
 import { processImage } from './image';
+import { probeVideoCodecs } from './video';
 
 /**
  * ATProto renditions of canonical media.
@@ -99,42 +100,57 @@ export async function renderForAtproto(
   throw new RenditionTooLargeError(profile);
 }
 
+/** Fits a frame within 1920 by 1920 (1080p, either way up), at even sizes, never larger than it was. */
+const TRANSCODE_FILTER =
+  "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2";
+
 /**
  * MP4 for app.bsky.embed.video with container metadata (including location)
- * removed. H.264/AAC sources are remuxed without re-encoding; anything else
- * is transcoded, as Bluesky's and Blacksky's video services do.
+ * removed. An H.264 picture and AAC sound are copied without re-encoding; HEVC
+ * and anything else is transcoded, at no more than 1080p, as Bluesky's and Blacksky's video services do.
  */
+export async function renderVideoFileForAtproto(
+  source: string,
+  mimeType: string,
+  workDir: string
+): Promise<{ path: string; size: number; mimeType: string }> {
+  const output = path.join(workDir, 'output.mp4');
+  const streams = await probeVideoCodecs(source);
+  // Only what every Bluesky app plays is copied: iPhones record HEVC, often in 10 bits, which many browsers can't show.
+  const copyVideo = streams.video === 'h264' && ['yuv420p', 'yuvj420p'].includes(streams.pixelFormat ?? '');
+  const audio = streams.audio === 'aac' ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '128k'];
+  const render = (video: string[]) => runFfmpeg([
+    '-y', '-v', 'error', '-i', source, '-map', '0:v:0', '-map', '0:a:0?', ...video, ...audio,
+    '-map_metadata', '-1', '-map_chapters', '-1', '-movflags', '+faststart', output
+  ]);
+  let copied = false;
+  if (copyVideo) {
+    try {
+      await render(['-c:v', 'copy']);
+      copied = true;
+    } catch {
+      copied = false;
+    }
+  }
+  if (!copied) {
+    await render([
+      '-vf', TRANSCODE_FILTER,
+      '-c:v', 'libx264', '-profile:v', 'main', '-pix_fmt', 'yuv420p', '-crf', '23', '-preset', 'veryfast'
+    ]);
+  }
+  const { size } = await stat(output);
+  if (size > ATPROTO_PROFILE_LIMITS['post-video']) throw new RenditionTooLargeError('post-video');
+  return { path: output, size, mimeType: 'video/mp4' };
+}
+
+/** The same from and to memory, for callers that hold the bytes already. */
 async function renderVideo(input: Buffer, mimeType: string): Promise<AtprotoRendition> {
   const workDir = await mkdtemp(path.join(tmpdir(), 'atproto-video-'));
   try {
     const source = path.join(workDir, 'source');
-    const output = path.join(workDir, 'output.mp4');
     await writeFile(source, input);
-    const strip = ['-map_metadata', '-1', '-map_chapters', '-1', '-movflags', '+faststart'];
-    let remuxed = false;
-    if (mimeType === 'video/mp4' || mimeType === 'video/quicktime') {
-      try {
-        await runFfmpeg(['-y', '-v', 'error', '-i', source, '-map', '0:v:0', '-map', '0:a?', '-c', 'copy', ...strip, output]);
-        remuxed = true;
-      } catch {
-        remuxed = false;
-      }
-    }
-    if (!remuxed) {
-      await runFfmpegWithEncoderFallback({
-        preferredEncoder: 'libx264',
-        buildArgs: (encoder) => [
-          '-y', '-v', 'error', '-i', source,
-          '-map', '0:v:0', '-map', '0:a?',
-          '-c:v', encoder, '-profile:v', 'main', '-pix_fmt', 'yuv420p', '-crf', '23', '-preset', 'veryfast',
-          '-c:a', 'aac', '-b:a', '128k',
-          ...strip, output
-        ]
-      });
-    }
-    const buffer = await readFile(output);
-    if (buffer.byteLength > ATPROTO_PROFILE_LIMITS['post-video']) throw new RenditionTooLargeError('post-video');
-    return { buffer, mimeType: 'video/mp4' };
+    const rendition = await renderVideoFileForAtproto(source, mimeType, workDir);
+    return { buffer: await readFile(rendition.path), mimeType: rendition.mimeType };
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

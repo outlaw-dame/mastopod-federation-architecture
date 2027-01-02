@@ -23,6 +23,8 @@ interface TopicDefinition {
   cleanupPolicy: "delete" | "compact,delete";
   retentionMs: number;
   maxMessageBytes?: number;
+  /** Size cap for each partition, applied as well as retentionMs. */
+  retentionBytes?: number;
 }
 
 interface ProfileSettings {
@@ -38,6 +40,9 @@ const PROFILE_SETTINGS: Record<DurabilityProfile, ProfileSettings> = {
 
 const TOPIC_RESOURCE_TYPE = 2;
 const TOPIC_COMPRESSION_POLICY = "producer";
+const MIN_RAW_RETENTION_BYTES = 64 * 1024 * 1024;
+/** The topics that carry posts from other fediverse servers. */
+const AP_REMOTE_TOPICS: ReadonlySet<string> = new Set(["ap.stream2.remote-public.v1", "ap.firehose.v1"]);
 
 export function resolveTopicGovernanceOptionsFromEnv(): TopicGovernanceOptions {
   const brokers = (process.env["REDPANDA_BROKERS"] || "localhost:9092")
@@ -251,6 +256,15 @@ export async function verifyRedpandaTopics(options: TopicGovernanceOptions): Pro
         }
       }
 
+      if (topic.retentionBytes !== undefined) {
+        const found = Number(configEntries.get("retention.bytes"));
+        if (found !== topic.retentionBytes) {
+          failures.push(
+            `${topic.topic}: retention.bytes must be ${topic.retentionBytes} (found ${configEntries.get("retention.bytes") ?? "unset"})`,
+          );
+        }
+      }
+
       const retentionRaw = configEntries.get("retention.ms");
       const retentionMs = Number.parseInt(retentionRaw ?? "", 10);
       if (!Number.isFinite(retentionMs) || retentionMs < topic.retentionMs) {
@@ -297,6 +311,7 @@ async function fetchTopicConfigEntries(
           "compression.type",
           "min.insync.replicas",
           "max.message.bytes",
+          "retention.bytes",
         ],
       })),
     }),
@@ -331,6 +346,9 @@ export function buildConfigEntries(
   if (topic.maxMessageBytes !== undefined) {
     entries.push({ name: "max.message.bytes", value: String(topic.maxMessageBytes) });
   }
+  if (topic.retentionBytes !== undefined) {
+    entries.push({ name: "retention.bytes", value: String(topic.retentionBytes) });
+  }
 
   if (topic.cleanupPolicy.includes("compact")) {
     entries.push({ name: "delete.retention.ms", value: String(24 * 60 * 60 * 1000) });
@@ -349,6 +367,7 @@ export function buildTopicDefinitions(
   // an optional, disabled producer. When enabled, strict durability and
   // replication governance still applies to the required topic.
   const apTopicNames = resolveApPublicTopicNames();
+  const apRetentionBytes = parseRetentionBytes("AP_REMOTE_RETENTION_BYTES");
   const v6Topics = Object.values(V6_TOPICS).filter(topic =>
     (topic.name !== "at.jetstream.unverified.v1" || options.enableUnverifiedJetstream === true) &&
     (topic.name !== "canonical.notifications.dlq.v1" || options.enableNotificationDlq === true)
@@ -358,8 +377,18 @@ export function buildTopicDefinitions(
     replicationFactor: Math.min(topic.replicationFactor, profileSettings.replicationFactor),
     cleanupPolicy: topic.name === "ap.tombstones.v1" ? "compact,delete" : "delete",
     retentionMs: sanitizeInt(String(topic.retentionMs), topic.retentionMs, 60_000, 365 * 24 * 60 * 60 * 1000),
+    ...(apRetentionBytes !== undefined && AP_REMOTE_TOPICS.has(topic.name) ? { retentionBytes: apRetentionBytes } : {}),
   }));
 
+  const rawRetentionBytes = options.enableVerifiedExternalFirehose === true
+    ? parseRetentionBytes("AT_EXTERNAL_FIREHOSE_RAW_RETENTION_BYTES")
+    : undefined;
+  // Verified and failed events come from the same feed, so the cap on the raw
+  // topic applies to each of these as well. Otherwise they grow without a size
+  // limit until their own time limits.
+  const relayRetention = rawRetentionBytes !== undefined
+    ? { retentionBytes: rawRetentionBytes }
+    : {};
   const atTopics: TopicDefinition[] = [
     {
       topic: sanitizeTopicName(process.env["PROTOCOL_BRIDGE_AT_COMMIT_TOPIC"] || "at.commit.v1"),
@@ -388,6 +417,7 @@ export function buildTopicDefinitions(
       replicationFactor: profileSettings.replicationFactor,
       cleanupPolicy: "delete",
       retentionMs: 7 * 24 * 60 * 60 * 1000,
+      ...relayRetention,
     },
     {
       topic: sanitizeTopicName(process.env["AT_EXTERNAL_FIREHOSE_RAW_TOPIC"] || "at.firehose.raw.v1"),
@@ -397,6 +427,7 @@ export function buildTopicDefinitions(
       retentionMs: 3 * 24 * 60 * 60 * 1000,
       ...(options.enableVerifiedExternalFirehose === true ? {
         maxMessageBytes: AT_SYNC_RAW_TOPIC_MAX_MESSAGE_BYTES,
+        ...relayRetention,
       } : {}),
     },
     {
@@ -412,6 +443,7 @@ export function buildTopicDefinitions(
       replicationFactor: profileSettings.replicationFactor,
       cleanupPolicy: "delete",
       retentionMs: 30 * 24 * 60 * 60 * 1000,
+      ...relayRetention,
     },
     {
       topic: sanitizeTopicName("at.identity.v1"),
@@ -544,6 +576,25 @@ function normalizeCleanupPolicy(value: string): string {
     .filter(Boolean)
     .sort()
     .join(",");
+}
+
+/**
+ * Per-partition size cap, read from the environment, for topics filled by relays:
+ * the raw Bluesky feed, the verified and failed events made from it, and posts
+ * from other fediverse servers. A broker low on disk refuses writes to every topic, so a small broker needs a cap as well as
+ * the time limit. Unset keeps the time limit alone. A bad value fails the
+ * deploy instead of being ignored.
+ */
+function parseRetentionBytes(name: string): number | undefined {
+  const value = process.env[name]?.trim();
+  if (!value) return undefined;
+  const bytes = /^\d+$/.test(value) ? Number(value) : Number.NaN;
+  if (!Number.isSafeInteger(bytes) || bytes < MIN_RAW_RETENTION_BYTES) {
+    throw new Error(
+      `${name} must be a whole number of bytes, at least ${MIN_RAW_RETENTION_BYTES}`,
+    );
+  }
+  return bytes;
 }
 
 function sanitizeTopicName(value: string): string {

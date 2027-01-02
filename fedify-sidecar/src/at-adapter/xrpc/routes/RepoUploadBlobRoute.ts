@@ -12,11 +12,15 @@
  * allows (https://atproto.com/specs/blob): the stored bytes must stay exactly
  * as uploaded, so refusing is the only way to keep a location out of them.
  *
+ * The body is streamed to a file, never held whole in memory (SpooledBlob).
+ *
  * Accounts hosted on an external PDS upload there, not here.
  */
 
+import type { Readable } from 'node:stream';
 import type { AtSessionContext } from '../../auth/AtSessionTypes.js';
 import type { AtBlobLifecycle } from '../../blob/AtBlobLifecycle.js';
+import { BlobBodyTooLargeError, withSpooledBlob } from '../../blob/SpooledBlob.js';
 import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
 
 export interface RepoUploadBlobRouteDeps {
@@ -34,23 +38,34 @@ export class RepoUploadBlobRoute {
   constructor(private readonly deps: RepoUploadBlobRouteDeps) {}
 
   async handle(
-    body: Buffer | undefined,
+    body: Readable | undefined,
     contentType: string | undefined,
-    auth: AtSessionContext
+    auth: AtSessionContext,
+    contentLength?: number
   ): Promise<{ headers: Record<string, string>; body: unknown }> {
     if (this.deps.isExternalAccount && (await this.deps.isExternalAccount(auth))) {
       throw XrpcErrors.linkedAccountUnsupported();
     }
-    if (!body || body.byteLength === 0) {
+    if (!body || contentLength === 0) {
       throw XrpcErrors.invalidRequest('Request body is required');
     }
-    if (body.byteLength > this.deps.maxBytes) {
-      throw XrpcErrors.payloadTooLarge(`Blob is larger than ${this.deps.maxBytes} bytes`);
+    const { maxBytes } = this.deps;
+    if (contentLength !== undefined && contentLength > maxBytes) {
+      throw XrpcErrors.payloadTooLarge(`Blob is larger than ${maxBytes} bytes`);
     }
     const declared = (contentType || 'application/octet-stream').split(';')[0]!.trim().toLowerCase();
-    const blob = await this.deps.blobLifecycle.putTemporary(auth.did, new Uint8Array(body), declared, {
-      rejectLocationMetadata: this.deps.rejectLocationMetadata,
-    });
+    let blob;
+    try {
+      blob = await withSpooledBlob(body, maxBytes, async (upload) => {
+        if (upload.size === 0) throw XrpcErrors.invalidRequest('Request body is required');
+        return this.deps.blobLifecycle.putTemporary(auth.did, upload, declared, {
+          rejectLocationMetadata: this.deps.rejectLocationMetadata,
+        });
+      });
+    } catch (error) {
+      if (error instanceof BlobBodyTooLargeError) throw XrpcErrors.payloadTooLarge(error.message);
+      throw error;
+    }
     return { headers: { 'Content-Type': 'application/json' }, body: { blob } };
   }
 }

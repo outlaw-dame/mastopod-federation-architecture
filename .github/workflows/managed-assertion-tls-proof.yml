@@ -1,0 +1,296 @@
+name: Managed assertion TLS and retained witness proof (inactive)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/managed-assertion-tls-proof.yml'
+      - 'fedify-sidecar/src/remote-fetch/**'
+      - 'fedify-sidecar/src/delivery/managed-original-create-proof.ts'
+      - 'fedify-sidecar/src/delivery/managed-original-witness*.ts'
+      - 'fedify-sidecar/src/delivery/inbound-worker.ts'
+      - 'fedify-sidecar/src/delivery/tests/ManagedOriginalWitnessAofProof.ts'
+      - 'fedify-sidecar/src/delivery/tests/ManagedOutboxAdmissionAofProof.ts'
+      - 'fedify-sidecar/src/delivery/tests/ManagedOutboxLifecycleAofProof.ts'
+      - 'fedify-sidecar/src/delivery/tests/ManagedProviderReceiptLoopbackProof.ts'
+      - 'fedify-sidecar/src/delivery/tests/ManagedZeroTargetEvent*.ts'
+      - 'fedify-sidecar/src/queue/**'
+      - 'fedify-sidecar/src/security/activitypub-egress-policy.ts'
+      - 'fedify-sidecar/package-lock.json'
+
+permissions:
+  contents: read
+
+jobs:
+  actual-managed-assertion-tls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: fedify-sidecar/package-lock.json
+      - name: Install pinned sidecar dependencies
+        run: npm ci --prefix fedify-sidecar
+      - name: Prepare isolated exact host and short-lived fixture CA
+        run: |
+          set -euo pipefail
+          umask 077
+          host_ip="$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1)"
+          test -n "$host_ip"
+          echo "$host_ip managed-assertion.test" | sudo tee -a /etc/hosts
+          certdir="$(mktemp -d "$RUNNER_TEMP/managed-tls.XXXXXX")"
+          openssl genrsa -out "$certdir/ca.key" 2048
+          openssl req -x509 -new -key "$certdir/ca.key" -sha256 -days 1 -subj "/CN=Disposable managed assertion CA" -out "$certdir/ca.crt"
+          openssl genrsa -out "$certdir/peer.key" 2048
+          openssl req -new -key "$certdir/peer.key" -subj "/CN=managed-assertion.test" -out "$certdir/peer.csr"
+          printf 'subjectAltName=DNS:managed-assertion.test\nextendedKeyUsage=serverAuth\n' > "$certdir/peer.ext"
+          openssl x509 -req -in "$certdir/peer.csr" -CA "$certdir/ca.crt" -CAkey "$certdir/ca.key" -CAcreateserial -out "$certdir/peer.crt" -days 1 -sha256 -extfile "$certdir/peer.ext"
+          rm "$certdir/ca.key"
+          echo "MANAGED_ASSERTION_PRIVATE_IP=$host_ip" >> "$GITHUB_ENV"
+          echo "MANAGED_ASSERTION_CERT=$certdir/peer.crt" >> "$GITHUB_ENV"
+          echo "MANAGED_ASSERTION_KEY=$certdir/peer.key" >> "$GITHUB_ENV"
+          echo "NODE_EXTRA_CA_CERTS=$certdir/ca.crt" >> "$GITHUB_ENV"
+          echo "MANAGED_ASSERTION_TLS_DIR=$certdir" >> "$GITHUB_ENV"
+      - name: Actual trusted HTTPS peer and existing authenticated internal route
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: development
+          AP_INTEROP_ENABLE_MEDIA_FIXTURES: 'true'
+          APDM_INTEROP_PRIVATE_HOSTS: managed-assertion.test
+        run: node --import tsx src/remote-fetch/ManagedAssertionTlsProof.ts
+      - name: Start isolated exact Valkey durable witness fixture
+        run: |
+          set -euo pipefail
+          docker volume create managed-witness-aof
+          docker run -d --name managed-witness-valkey --publish 127.0.0.1:30503:6379 \
+            --mount source=managed-witness-aof,target=/data \
+            valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+            valkey-server --bind 0.0.0.0 --requirepass witness-disposable --appendonly yes --appendfsync always --save '' --dir /data
+          for attempt in {1..30}; do
+            if docker exec -e VALKEYCLI_AUTH=witness-disposable managed-witness-valkey valkey-cli ping | grep -qx PONG; then
+              docker exec managed-witness-valkey valkey-server --version | grep -F 'v=9.1.5'; exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+      - name: Store exact genuine managed original and pending existing queue witness
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: development
+          APDM_COMPLETION_MARKER_V2_CUTOVER: fresh
+          MANAGED_WITNESS_FIXTURE: confirmed
+          MANAGED_WITNESS_REDIS_URL: redis://:witness-disposable@127.0.0.1:30503
+          MANAGED_WITNESS_EVIDENCE: ${{ runner.temp }}/managed-witness.json
+        run: node --import tsx src/delivery/tests/ManagedOriginalWitnessAofProof.ts
+      - name: Force replace broker retaining only the AOF volume
+        run: |
+          set -euo pipefail
+          docker rm -f managed-witness-valkey
+          docker run -d --name managed-witness-valkey --publish 127.0.0.1:30503:6379 \
+            --mount source=managed-witness-aof,target=/data \
+            valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+            valkey-server --bind 0.0.0.0 --requirepass witness-disposable --appendonly yes --appendfsync always --save '' --dir /data
+          for attempt in {1..30}; do
+            if docker exec -e VALKEYCLI_AUTH=witness-disposable managed-witness-valkey valkey-cli ping | grep -qx PONG; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+      - name: Verify exact retained original, current proof and non-activation quarantine
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: development
+          APDM_COMPLETION_MARKER_V2_CUTOVER: fresh
+          MANAGED_WITNESS_FIXTURE: confirmed
+          MANAGED_WITNESS_REDIS_URL: redis://:witness-disposable@127.0.0.1:30503
+          MANAGED_WITNESS_EVIDENCE: ${{ runner.temp }}/managed-witness.json
+        run: node --import tsx src/delivery/tests/ManagedOriginalWitnessAofProof.ts verify
+      - name: Remove isolated witness broker and evidence
+        if: always()
+        run: |
+          docker rm -f managed-witness-valkey || true
+          docker volume rm managed-witness-aof || true
+          rm -f "${{ runner.temp }}/managed-witness.json"
+      - name: Actual inactive existing outbox admission digest and AOF replacement
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: development
+          APDM_COMPLETION_MARKER_V2_CUTOVER: fresh
+          MANAGED_OUTBOX_ADMISSION_DISPOSABLE: confirmed
+          MANAGED_ADMISSION_REDIS_URL: redis://:disposable-managed-admission@127.0.0.1:30505
+          MANAGED_ADMISSION_EVIDENCE: ${{ runner.temp }}/managed-outbox-admission.json
+        run: |
+          set -euo pipefail
+          docker volume create managed-outbox-admission-aof
+          cleanup() {
+            docker rm -f managed-outbox-admission-valkey >/dev/null 2>&1 || true
+            docker volume rm managed-outbox-admission-aof >/dev/null 2>&1 || true
+            rm -f "$MANAGED_ADMISSION_EVIDENCE"
+          }
+          trap cleanup EXIT
+          start() {
+            docker run -d --name managed-outbox-admission-valkey --publish 127.0.0.1:30505:6379 \
+              --mount source=managed-outbox-admission-aof,target=/data \
+              valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+              valkey-server --bind 0.0.0.0 --requirepass disposable-managed-admission --appendonly yes --appendfsync always --save '' --dir /data
+            for attempt in {1..30}; do
+              if docker exec -e VALKEYCLI_AUTH=disposable-managed-admission managed-outbox-admission-valkey valkey-cli ping | grep -qx PONG; then
+                docker exec managed-outbox-admission-valkey valkey-server --version | grep -F 'v=9.1.5'; return 0
+              fi
+              sleep 1
+            done
+            return 1
+          }
+          start
+          node --import tsx src/delivery/tests/ManagedOutboxAdmissionAofProof.ts
+          docker rm -f managed-outbox-admission-valkey
+          start
+          node --import tsx src/delivery/tests/ManagedOutboxAdmissionAofProof.ts verify
+      - name: Actual inactive managed outbox lane, delayed lifecycle and withheld receipt replacements
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: development
+          APDM_COMPLETION_MARKER_V2_CUTOVER: fresh
+          MANAGED_OUTBOX_ADMISSION_DISPOSABLE: confirmed
+          MANAGED_ADMISSION_REDIS_URL: redis://:disposable-managed-lifecycle@127.0.0.1:30505
+          MANAGED_ADMISSION_EVIDENCE: ${{ runner.temp }}/managed-outbox-lifecycle.json
+        run: |
+          set -euo pipefail
+          docker volume create managed-outbox-lifecycle-aof
+          cleanup() {
+            docker rm -f managed-outbox-lifecycle-valkey >/dev/null 2>&1 || true
+            docker volume rm managed-outbox-lifecycle-aof >/dev/null 2>&1 || true
+            rm -f "$MANAGED_ADMISSION_EVIDENCE"
+          }
+          trap cleanup EXIT
+          start() {
+            docker run -d --name managed-outbox-lifecycle-valkey --publish 127.0.0.1:30505:6379 \
+              --mount source=managed-outbox-lifecycle-aof,target=/data \
+              valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+              valkey-server --bind 0.0.0.0 --requirepass disposable-managed-lifecycle --appendonly yes --appendfsync always --save '' --dir /data
+            for attempt in {1..30}; do
+              if docker exec -e VALKEYCLI_AUTH=disposable-managed-lifecycle managed-outbox-lifecycle-valkey valkey-cli ping | grep -qx PONG; then
+                docker exec managed-outbox-lifecycle-valkey valkey-server --version | grep -F 'v=9.1.5'; return 0
+              fi
+              sleep 1
+            done
+            return 1
+          }
+          replace() {
+            docker rm -f managed-outbox-lifecycle-valkey
+            start
+          }
+          start
+          node --import tsx src/delivery/tests/ManagedOutboxLifecycleAofProof.ts prepare
+          replace
+          node --import tsx src/delivery/tests/ManagedOutboxLifecycleAofProof.ts promote
+          replace
+          node --import tsx src/delivery/tests/ManagedOutboxLifecycleAofProof.ts completed
+      - name: Check out exact disposable provider handoff fixture source
+        uses: actions/checkout@v4
+        with:
+          repository: outlaw-dame/activity-pods
+          ref: e9be7682e7435bb5d1499c36116147c672a69e57
+          path: managed-provider-receipt-fixture
+      - name: Install exact provider locked production dependencies for Bull proof
+        working-directory: managed-provider-receipt-fixture/pod-provider/backend
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+      - name: Actual controlled provider Bull retry and digest-bound sidecar HTTP receipt replacement
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: development
+          APDM_COMPLETION_MARKER_V2_CUTOVER: fresh
+          MANAGED_OUTBOX_ADMISSION_DISPOSABLE: confirmed
+          MANAGED_PROVIDER_RECEIPT_DISPOSABLE: confirmed
+          MANAGED_PROVIDER_PROOF_DIR: ${{ github.workspace }}/managed-provider-receipt-fixture
+          MANAGED_RECEIPT_REDIS_URL: redis://:disposable-managed-receipt@127.0.0.1:30505
+          MANAGED_RECEIPT_EVIDENCE: ${{ runner.temp }}/managed-provider-receipt.json
+        run: |
+          set -euo pipefail
+          docker volume create managed-provider-receipt-aof
+          cleanup() {
+            docker rm -f managed-provider-receipt-valkey >/dev/null 2>&1 || true
+            docker volume rm managed-provider-receipt-aof >/dev/null 2>&1 || true
+            rm -f "$MANAGED_RECEIPT_EVIDENCE"
+          }
+          trap cleanup EXIT
+          start() {
+            docker run -d --name managed-provider-receipt-valkey --publish 127.0.0.1:30505:6379 \
+              --mount source=managed-provider-receipt-aof,target=/data \
+              valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+              valkey-server --bind 0.0.0.0 --requirepass disposable-managed-receipt --appendonly yes --appendfsync always --save '' --dir /data
+            for attempt in {1..30}; do
+              if docker exec -e VALKEYCLI_AUTH=disposable-managed-receipt managed-provider-receipt-valkey valkey-cli ping | grep -qx PONG; then
+                docker exec managed-provider-receipt-valkey valkey-server --version | grep -F 'v=9.1.5'; return 0
+              fi
+              sleep 1
+            done
+            return 1
+          }
+          start
+          node --import tsx src/delivery/tests/ManagedProviderReceiptLoopbackProof.ts prepare
+          docker rm -f managed-provider-receipt-valkey
+          start
+          node --import tsx src/delivery/tests/ManagedProviderReceiptLoopbackProof.ts verify
+      - name: Actual managed authored zero-target event ACK-to-state replay (inactive)
+        working-directory: fedify-sidecar
+        env:
+          NODE_ENV: development
+          APDM_COMPLETION_MARKER_V2_CUTOVER: fresh
+          MANAGED_OUTBOX_ADMISSION_DISPOSABLE: confirmed
+          MANAGED_EVENT_MARKER_DISPOSABLE: confirmed
+          MANAGED_EVENT_REDIS_URL: redis://:disposable-managed-event@127.0.0.1:30505
+          MANAGED_EVENT_EVIDENCE: ${{ runner.temp }}/managed-observed-event.json
+          MANAGED_EVENT_BROKER: 127.0.0.1:30502
+        run: |
+          set -euo pipefail
+          docker volume create managed-event-aof
+          cleanup() {
+            docker rm -f managed-event-valkey managed-event-redpanda >/dev/null 2>&1 || true
+            docker volume rm managed-event-aof >/dev/null 2>&1 || true
+            rm -f "$MANAGED_EVENT_EVIDENCE"
+          }
+          trap cleanup EXIT
+          docker run -d --name managed-event-redpanda --publish 127.0.0.1:30502:19092 \
+            docker.redpanda.com/redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd \
+            redpanda start --overprovisioned --smp 1 --memory 768M --reserve-memory 0M --node-id 0 --check=false \
+            --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092 \
+            --advertise-kafka-addr internal://127.0.0.1:9092,external://127.0.0.1:30502
+          ready=false
+          for attempt in {1..60}; do
+            if docker exec managed-event-redpanda rpk cluster health --exit-when-healthy >/dev/null 2>&1; then ready=true; break; fi
+            sleep 1
+          done
+          test "$ready" = true
+          start() {
+            docker run -d --name managed-event-valkey --publish 127.0.0.1:30505:6379 \
+              --mount source=managed-event-aof,target=/data \
+              valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc \
+              valkey-server --bind 0.0.0.0 --requirepass disposable-managed-event --appendonly yes --appendfsync always --save '' --dir /data
+            for attempt in {1..30}; do
+              if docker exec -e VALKEYCLI_AUTH=disposable-managed-event managed-event-valkey valkey-cli ping | grep -qx PONG; then
+                docker exec managed-event-valkey valkey-server --version | grep -F 'v=9.1.5'; return 0
+              fi
+              sleep 1
+            done
+            return 1
+          }
+          replace() {
+            docker rm -f managed-event-valkey
+            start
+          }
+          start
+          node --import tsx src/delivery/tests/ManagedZeroTargetEventAofProof.ts prepare
+          replace
+          node --import tsx src/delivery/tests/ManagedZeroTargetEventAofProof.ts verify
+          replace
+          node --import tsx src/delivery/tests/ManagedZeroTargetEventAofProof.ts completed
+      - name: Remove isolated key material
+        if: always()
+        run: |
+          if [[ -n "${MANAGED_ASSERTION_TLS_DIR:-}" && "$MANAGED_ASSERTION_TLS_DIR" == "$RUNNER_TEMP"/managed-tls.* ]]; then
+            rm -rf -- "$MANAGED_ASSERTION_TLS_DIR"
+          fi

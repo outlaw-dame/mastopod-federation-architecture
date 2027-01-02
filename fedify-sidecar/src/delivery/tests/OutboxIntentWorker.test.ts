@@ -12,6 +12,8 @@ import {
 import type { OutboxIntent } from "../../queue/sidecar-redis-queue.js";
 import { DEFAULT_ACTIVITYPUB_OUTBOUND_DELIVERY_POLICY } from "../../protocol-bridge/projectors/activitypub/ActivityPubDeliveryPolicy.js";
 import { APDM_OUTBOX_INTENT_MAX_AGE_MS } from "../apdm-replay-horizon.js";
+import { ContentTermScreen } from "../../content-terms/ContentTermScreen.js";
+import { ContentTermFilter, resolveContentTermConfig } from "../../content-terms/ContentTermFilter.js";
 
 class TestOutboxIntentWorker extends OutboxIntentWorker {
   async runIntent(messageId: string, intent: OutboxIntent): Promise<void> {
@@ -111,6 +113,44 @@ function expectCalledBefore(first: ReturnType<typeof vi.fn>, second: ReturnType<
 }
 
 describe("OutboxIntentWorker", () => {
+  it("tells onCommitted of each activity once, also a private one, and not again when an intent is resumed", async () => {
+    const onCommitted = vi.fn();
+    const base = makeIntent();
+    const like = JSON.stringify({ id: base.activityId, type: "Like", actor: base.actorUri, object: "https://example.com/bob/data/1", to: ["https://example.com/bob"] });
+    const intent: OutboxIntent = { ...base, activity: like, targets: [], meta: { visibility: "direct", isPublicActivity: false } as any };
+    await new TestOutboxIntentWorker(makeQueue(), makeRedpanda(), makeConfig({ onCommitted })).runIntent("m1", intent);
+    expect(onCommitted).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: "Like", object: "https://example.com/bob/data/1" }), base.actorUri);
+
+    const resumed = makeQueue({ getOutboxIntentState: vi.fn().mockResolvedValue({ eventLogPublishedAt: Date.now() }) });
+    await new TestOutboxIntentWorker(resumed, makeRedpanda(), makeConfig({ onCommitted })).runIntent("m2", intent);
+    expect(onCommitted).toHaveBeenCalledTimes(1);
+  });
+
+  it("withdraws the public copy, by id only, when an edit makes a post private", async () => {
+    const redpanda = makeRedpanda();
+    const worker = new TestOutboxIntentWorker(makeQueue(), redpanda, makeConfig());
+    const base = makeIntent();
+    const followers = [`${base.actorUri}/followers`];
+    const objectId = new URL("/notes/private-now", base.actorUri).toString();
+    const edit = (type: string): OutboxIntent => ({
+      ...base,
+      targets: [], // nobody on another server follows the author
+      activity: JSON.stringify({ id: base.activityId, type, actor: base.actorUri, to: followers,
+        object: { id: objectId, type: "Note", attributedTo: base.actorUri, content: "secret", to: followers } }),
+      meta: { visibility: "followers", isPublicActivity: false } as any,
+    });
+
+    await worker.runIntent("msg-private", edit("Update"));
+    expect(redpanda.publishToStream1).not.toHaveBeenCalled();
+    expect(redpanda.publishTombstone).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ objectId, actorUri: base.actorUri, reason: "made_private" }),
+    );
+    expect(JSON.stringify(redpanda.publishTombstone.mock.calls)).not.toContain("secret");
+
+    await worker.runIntent("msg-new-private", edit("Create"));
+    expect(redpanda.publishTombstone).toHaveBeenCalledTimes(1);
+  });
+
   it("publishes the event log and atomically fans out outbound jobs on success", async () => {
     const queue = makeQueue();
     const redpanda = makeRedpanda();
@@ -144,6 +184,28 @@ describe("OutboxIntentWorker", () => {
     expect(queue.ack).toHaveBeenCalledWith("outbox_intent", "msg-001");
     expect(queue.enqueueOutboxIntent).not.toHaveBeenCalled();
     expect(queue.moveToDlq).not.toHaveBeenCalled();
+  });
+
+  it("withholds our user's post that matches an enforced content term from every destination", async () => {
+    const queue = makeQueue();
+    const redpanda = makeRedpanda();
+    const contentTerms = new ContentTermScreen(new ContentTermFilter(resolveContentTermConfig({
+      CONTENT_TERMS: "Hello", CONTENT_TERMS_MODE: "enforce",
+    })));
+    const worker = new TestOutboxIntentWorker(queue, redpanda, makeConfig({ contentTerms }));
+
+    await worker.runIntent("msg-001", makeIntent());
+
+    expect(redpanda.publishToStream1).not.toHaveBeenCalled();
+    expect(queue.enqueueOutboundBatchForIntent).not.toHaveBeenCalled();
+    expect(queue.markOutboxIntentCompleted).toHaveBeenCalledWith("intent-001");
+    expect(queue.ack).toHaveBeenCalledWith("outbox_intent", "msg-001");
+
+    // Report-only, the same post goes out as usual.
+    const reportQueue = makeQueue();
+    const reportOnly = new ContentTermScreen(new ContentTermFilter(resolveContentTermConfig({ CONTENT_TERMS: "Hello" })));
+    await new TestOutboxIntentWorker(reportQueue, makeRedpanda(), makeConfig({ contentTerms: reportOnly })).runIntent("msg-002", makeIntent());
+    expect(reportQueue.enqueueOutboundBatchForIntent).toHaveBeenCalledTimes(1);
   });
 
   it("deduplicates recipients only when ActivityPods supplied the same exact shared inbox", async () => {
@@ -650,5 +712,114 @@ describe("OUTBOUND_SHARED_INBOX_MIN_RECIPIENTS", () => {
     expect(parseSharedInboxMinRecipients("5")).toBe(5);
     expect(parseSharedInboxMinRecipients("0")).toBe(2);
     expect(parseSharedInboxMinRecipients("abc")).toBe(2);
+  });
+});
+
+describe("OutboxIntentWorker lifecycle", () => {
+  it("does not reopen intake when stop races scheduler startup", async () => {
+    let finishStartup!: () => void;
+    const gate = new Promise<void>(resolve => { finishStartup = resolve; });
+    const scheduler = makeDelayScheduler({ start: vi.fn(() => gate) });
+    const consumeOutboxIntents = vi.fn(async function* () {});
+    const worker = new OutboxIntentWorker(makeQueue({ consumeOutboxIntents }), null, makeConfig({ delayScheduler: scheduler }));
+    const running = worker.start();
+    await Promise.resolve();
+    expect(scheduler.start).toHaveBeenCalledTimes(1);
+    const stopping = worker.stop();
+    try {
+      expect(worker.stop()).toBe(stopping);
+      expect(scheduler.stop).not.toHaveBeenCalled();
+      finishStartup();
+      await Promise.all([running, stopping]);
+      expect(consumeOutboxIntents).not.toHaveBeenCalled();
+      expect(scheduler.stop).toHaveBeenCalledTimes(1);
+      await worker.stop();
+      expect(scheduler.stop).toHaveBeenCalledTimes(1);
+    } finally {
+      finishStartup();
+      await Promise.allSettled([running, stopping]);
+    }
+  });
+
+  it("cleans up partially started scheduler without swallowing startup failure", async () => {
+    const scheduler = makeDelayScheduler({ start: vi.fn().mockRejectedValue(new Error("fixture connection failure")) });
+    const consumeOutboxIntents = vi.fn(async function* () {});
+    const worker = new OutboxIntentWorker(makeQueue({ consumeOutboxIntents }), null, makeConfig({ delayScheduler: scheduler }));
+    await expect(worker.start()).rejects.toThrow("fixture connection failure");
+    await worker.stop();
+    expect(consumeOutboxIntents).not.toHaveBeenCalled();
+    expect(scheduler.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("stop before start cannot launch the scheduler or consume a queue entry", async () => {
+    const scheduler = makeDelayScheduler();
+    const consumeOutboxIntents = vi.fn(async function* () {});
+    const worker = new OutboxIntentWorker(makeQueue({ consumeOutboxIntents }), null, makeConfig({ delayScheduler: scheduler }));
+    await worker.stop();
+    await worker.start();
+    expect(scheduler.start).not.toHaveBeenCalled();
+    expect(scheduler.stop).not.toHaveBeenCalled();
+    expect(consumeOutboxIntents).not.toHaveBeenCalled();
+  });
+
+  it("drains a real intent retry before scheduler teardown and leaves the prefetched entry pending", async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    let prefetched!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const secondPulled = new Promise<void>(resolve => { prefetched = resolve; });
+    const intent = makeIntent();
+    let open = false;
+    const scheduler = makeDelayScheduler({
+      start: vi.fn(async () => { open = true; }),
+      stop: vi.fn(async () => { open = false; }),
+      persistReplacementAndAck: vi.fn(async () => {
+        if (!open) throw new Error("fixture scheduler was closed");
+      }),
+    });
+    const queue = makeQueue({
+      consumeOutboxIntents: async function* () {
+        yield { messageId: "first", intent };
+        prefetched();
+        yield { messageId: "second", intent: makeIntent({ intentId: "second" }) };
+      },
+      getOutboxIntentState: vi.fn(async () => {
+        await gate;
+        throw new Error("fixture broker unavailable");
+      }),
+    });
+    const worker = new OutboxIntentWorker(queue, null, makeConfig({ delayScheduler: scheduler }));
+    const running = worker.start();
+    let stopping: Promise<void> | undefined;
+    try {
+      await secondPulled;
+      stopping = worker.stop();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(scheduler.stop).not.toHaveBeenCalled();
+      release();
+      await vi.advanceTimersByTimeAsync(200);
+      await Promise.all([running, stopping]);
+      expect(queue.getOutboxIntentState).toHaveBeenCalledExactlyOnceWith(intent.intentId);
+      expect(scheduler.persistReplacementAndAck).toHaveBeenCalledExactlyOnceWith(
+        "first", expect.objectContaining({
+          intentId: intent.intentId, attempt: 1, lastError: "fixture broker unavailable",
+          notBeforeMs: expect.any(Number),
+        }),
+      );
+      const [, retry] = scheduler.persistReplacementAndAck.mock.calls[0] as [string, OutboxIntent];
+      expect(retry.notBeforeMs).toBeGreaterThan(intent.createdAt);
+      expectCalledBefore(scheduler.persistReplacementAndAck, scheduler.stop);
+      expect(scheduler.stop).toHaveBeenCalledTimes(1);
+      expect(queue.ack).not.toHaveBeenCalled(); // only the durable retry transition owns ACK
+      expect(queue.moveToDlq).not.toHaveBeenCalled();
+      await worker.stop();
+      expect(scheduler.stop).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      stopping ??= worker.stop();
+      await vi.advanceTimersByTimeAsync(30_100);
+      await Promise.allSettled([running, stopping]);
+      vi.useRealTimers();
+    }
   });
 });

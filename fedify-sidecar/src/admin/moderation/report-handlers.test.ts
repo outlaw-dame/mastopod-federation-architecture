@@ -64,9 +64,6 @@ describe("handleIngestReportCreate", () => {
       expect.objectContaining({
         kind: "ReportCreate",
         sourceProtocol: "activitypods",
-        actor: expect.objectContaining({
-          webId: "https://pod.example/alice#me",
-        }),
         report: expect.objectContaining({
           subjectKind: "account",
           authoritativeProtocol: "ap",
@@ -77,6 +74,10 @@ describe("handleIngestReportCreate", () => {
       }),
       expect.any(Object),
     );
+    // The log is kept for a month: it holds neither who reported nor what they wrote.
+    const logged = JSON.stringify(rawPublisher.publish.mock.calls[0]);
+    expect(logged).not.toContain("alice");
+    expect(logged).not.toContain("Targeted harassment");
   });
 });
 
@@ -216,6 +217,27 @@ describe("handleRetryReportForwarding", () => {
       results: { activityPub?: { status: string } };
     };
     expect(payload.results.activityPub?.status).toBe("queued");
+  });
+
+  it.each([
+    ["an hour ago", "2026-04-22T12:00:00.000Z", 0],
+    ["a day ago", "2026-04-21T13:00:00.000Z", 1],
+  ])("sends one that was queued %s again only once it must be lost", async (_when, lastAttemptAt, times) => {
+    const caseRecord = makeCase({
+      forwarding: { activityPub: { status: "queued", canonicalIntentId: "c".repeat(64), lastAttemptAt } },
+    });
+    const activityPubReportForwardingService = {
+      handleCanonicalEvent: vi.fn().mockResolvedValue({ status: "queued", caseId: caseRecord.id }),
+    };
+    await handleRetryReportForwarding(
+      new Request(`http://localhost/internal/admin/moderation/cases/${caseRecord.id}/forwarding/retry`, {
+        method: "POST",
+        headers: { authorization: "Bearer admin-token", "x-provider-permissions": "provider:write" },
+      }),
+      makeDeps(caseRecord),
+      { caseId: caseRecord.id, activityPubReportForwardingService, now: () => "2026-04-22T13:00:00.000Z" },
+    );
+    expect(activityPubReportForwardingService.handleCanonicalEvent).toHaveBeenCalledTimes(times);
   });
 
   it("returns already-forwarded without calling the forwarder when the case is already delivered", async () => {

@@ -17,6 +17,7 @@ const DOCUMENT_FIELDS: Record<keyof PublicContentDocument, 'mapped' | 'never-wri
   at: 'mapped',
   author: 'mapped',
   text: 'mapped',
+  searchText: 'mapped',
   textRaw: 'mapped',
   contentKind: 'mapped',
   sourceSafety: 'mapped',
@@ -42,6 +43,8 @@ const DOCUMENT_FIELDS: Record<keyof PublicContentDocument, 'mapped' | 'never-wri
   embeddingStatus: 'never-written',
   embeddingUpdatedAt: 'never-written',
   bridge: 'mapped',
+  searchableByPost: 'mapped',
+  hashtagOnly: 'mapped',
   isDeleted: 'mapped',
   indexedAt: 'mapped',
 };

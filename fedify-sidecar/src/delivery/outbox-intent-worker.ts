@@ -1,3 +1,5 @@
+import type { ContentTermScreen } from "../content-terms/ContentTermScreen.js";
+import { HandlerProgress } from "./handler-progress.js";
 import {
   RedisStreamsQueue,
   type OutboxIntent,
@@ -18,6 +20,7 @@ import type { RemoteSharedInboxCache } from "./RemoteSharedInboxCache.js";
 import { metrics } from "../metrics/index.js";
 import type { ActivityEventMeta, RedPandaProducer } from "../streams/redpanda-producer.js";
 import { logger } from "../utils/logger.js";
+import { postMadePrivate } from "../utils/searchConsent.js";
 import {
   APDM_OUTBOX_INTENT_MAX_AGE_MS,
   outboxIntentAgeMs,
@@ -52,6 +55,10 @@ export interface OutboxIntentWorkerConfig {
    * without fetching it again. Returns null to send it unsigned.
    */
   relayActivitySigner?: RelayActivitySigner;
+  /** Our operator's content terms: a matching post by one of our users is not federated (either protocol). */
+  contentTerms?: ContentTermScreen | null;
+  /** Told of every activity our accounts commit, once, whoever it is addressed to (discovery/ReactedPosts). Never throws. */
+  onCommitted?: (activity: Record<string, unknown>, actorUri: string) => void;
   /** Longest a relay signature may hold up fan-out before the relay gets the activity unsigned (default 5 s). */
   relaySignatureDeadlineMs?: number;
   /**
@@ -93,6 +100,13 @@ export class OutboxIntentWorker {
   private readonly delayScheduler: OutboxIntentDelayScheduler | null;
   private isRunning = false;
   private activeJobs = 0;
+  private readonly handlerProgress = new HandlerProgress();
+
+  getHandlerProgress() { return this.handlerProgress.snapshot(); }
+  private schedulerStartup: Promise<void> | null = null;
+  // This process owns one worker lifetime. Retain the settled stop promise
+  // so a later loop exit or repeated signal cannot close the scheduler twice.
+  private stopInFlight: Promise<void> | null = null;
 
   constructor(
     queue: RedisStreamsQueue,
@@ -109,22 +123,32 @@ export class OutboxIntentWorker {
     if (!this.delayScheduler) {
       throw new Error("Outbox intent worker requires a durable delay scheduler before queue consumption");
     }
-    await this.delayScheduler.start();
-    this.isRunning = true;
-    logger.info("Outbox intent worker started", {
-      concurrency: this.config.concurrency,
-      outboundJobMaxAttempts: this.config.outboundJobMaxAttempts,
-    });
+    if (this.stopInFlight) return;
+    if (this.schedulerStartup) throw new Error("Outbox intent worker already started");
+    const scheduler = this.delayScheduler;
+    this.schedulerStartup = Promise.resolve().then(() => scheduler.start());
 
     try {
+      await this.schedulerStartup;
+      // Shutdown may have begun while the scheduler connected or promoted
+      // due work. Never reopen admission or read the queue in that case.
+      if (this.stopInFlight) return;
+      this.isRunning = true;
+      logger.info("Outbox intent worker started", {
+        concurrency: this.config.concurrency,
+        outboundJobMaxAttempts: this.config.outboundJobMaxAttempts,
+      });
       for await (const { messageId, intent } of this.queue.consumeOutboxIntents()) {
         if (!this.isRunning) break;
 
-        while (this.activeJobs >= this.config.concurrency) {
+        while (this.isRunning && this.activeJobs >= this.config.concurrency) {
           await this.sleep(100);
         }
+        // The read may already be pending in Valkey. Leave it unacknowledged
+        // for recovery rather than dispatching new work during shutdown.
+        if (!this.isRunning) break;
 
-        this.processIntent(messageId, intent).catch((error: Error) => {
+        this.handlerProgress.observe(() => this.processIntent(messageId, intent)).catch((error: Error) => {
           logger.error("Unhandled error in outbox intent processing", {
             intentId: intent.intentId,
             error: error.message,
@@ -132,8 +156,10 @@ export class OutboxIntentWorker {
         });
       }
     } finally {
-      this.isRunning = false;
-      await this.delayScheduler.stop().catch(error => {
+      // Loop exit and external shutdown share one drain. A prefetched
+      // entry can be abandoned while an earlier active intent still needs
+      // the scheduler to persist a retry before acknowledging its source.
+      await this.stop().catch(error => {
         logger.error(
           { error: error instanceof Error ? error.message : String(error) },
           "Failed to stop outbox-intent delay scheduler",
@@ -142,15 +168,24 @@ export class OutboxIntentWorker {
     }
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
     this.isRunning = false;
+    if (this.stopInFlight) return this.stopInFlight;
+    this.stopInFlight = Promise.resolve().then(() => this.drainAndStop());
+    return this.stopInFlight;
+  }
 
+  private async drainAndStop(): Promise<void> {
+    // Startup may have opened a connection before rejecting. Await its
+    // settlement (the process-wide shutdown deadline still applies), then
+    // close any resources it acquired. The start caller retains the error.
+    if (this.schedulerStartup) await this.schedulerStartup.catch(() => {});
     const timeoutAt = Date.now() + 30_000;
     while (this.activeJobs > 0 && Date.now() < timeoutAt) {
       await this.sleep(100);
     }
 
-    if (this.delayScheduler) await this.delayScheduler.stop();
+    if (this.schedulerStartup && this.delayScheduler) await this.delayScheduler.stop();
     logger.info("Outbox intent worker stopped", { remainingJobs: this.activeJobs });
   }
 
@@ -189,6 +224,22 @@ export class OutboxIntentWorker {
       }
 
       const activity = this.parseIntentActivity(intent);
+
+      // Content terms: a post by one of our users that matches an enforced term goes nowhere, neither to
+      // ActivityPub servers nor to the event log that feeds ATProto, relays and search.
+      const termDecision = await this.config.contentTerms?.screenLocal(activity, intent.activityId, intent.actorUri) ?? null;
+      if (termDecision?.appliedAction === "reject") {
+        await this.queue.markOutboxIntentCompleted(intent.intentId);
+        await this.queue.ack("outbox_intent", messageId);
+        metrics.queueMessagesProcessed.inc({ topic: "outbox_intent", status: "content_terms" });
+        logger.info("Outbox intent withheld by content terms", {
+          intentId: intent.intentId,
+          activityId: intent.activityId,
+          actorUri: intent.actorUri,
+        });
+        return;
+      }
+
       const relayed = await this.withRelayTargets(intent, activity);
       intent = relayed.intent;
       const relayDeliveryUrls = relayed.relayDeliveryUrls;
@@ -203,6 +254,7 @@ export class OutboxIntentWorker {
       if (!state.eventLogPublishedAt) {
         await this.publishEventLog(intent, activity);
         await this.queue.markOutboxIntentEventLogPublished(intent.intentId);
+        this.config.onCommitted?.(activity, intent.actorUri);
       }
 
       // A committed Activity with no remote recipients is a legitimate APDM
@@ -220,6 +272,10 @@ export class OutboxIntentWorker {
         logger.info("Zero-target outbox intent completed after local observation", {
           intentId: intent.intentId,
           activityId: intent.activityId,
+          // Whether it went to Stream1 (and so to the ATProto bridge) depends on these.
+          activityType: typeof activity["type"] === "string" ? activity["type"] : undefined,
+          visibility: intent.meta?.visibility,
+          isPublicActivity: intent.meta?.isPublicActivity,
           explicitObservationOnly: this.isExplicitObservationOnlyIntent(intent),
           outboundEnqueued: enqueueResult.enqueued,
           jobCount: enqueueResult.jobCount,
@@ -454,7 +510,25 @@ export class OutboxIntentWorker {
       });
     }
 
-    if (!isPublicActivity) return;
+    if (!isPublicActivity) {
+      // An edit that makes a public post private never enters the public
+      // stream, so say (by id only) that the public copy must go.
+      const objectId = postMadePrivate(activity, intent.actorUri);
+      if (!objectId) return;
+      if (!this.redpanda) {
+        throw new OutboxIntentProcessingError("RedPanda producer is unavailable for visibility change publication", false);
+      }
+      await this.redpanda.publishTombstone({
+        activityId: intent.activityId,
+        objectId,
+        actorUri: intent.actorUri,
+        deletedAt: intent.createdAt,
+        outboxIntentId: intent.intentId,
+        streamTimestamp: intent.createdAt,
+        reason: "made_private",
+      });
+      return;
+    }
 
     if (!this.redpanda) {
       throw new OutboxIntentProcessingError(

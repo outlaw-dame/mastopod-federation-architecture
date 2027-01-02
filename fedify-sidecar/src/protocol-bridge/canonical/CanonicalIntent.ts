@@ -55,6 +55,8 @@ export type CanonicalIntentKind =
   | "ReactionRemove"
   | "ShareAdd"
   | "ShareRemove"
+  | "PinAdd"
+  | "PinRemove"
   | "FollowAdd"
   | "FollowRemove"
   | "ProfileUpdate"
@@ -90,6 +92,12 @@ export interface CanonicalPostEditIntent extends CanonicalIntentBase {
   kind: "PostEdit";
   object: CanonicalObjectRef;
   content: CanonicalContent;
+  /**
+   * When this edit was made (AP `updated`, or the ATProto commit time). `createdAt` stays the
+   * post's original publish time on an edit, because ATProto locks a post's createdAt.
+   * Absent on older intents: projectors fall back to `observedAt`.
+   */
+  editedAt?: string | null;
   inReplyTo?: CanonicalObjectRef | null;
   /** FEP-7888 / FEP-11dd: root of the reply thread, used as the AP `context` property. */
   replyRoot?: CanonicalObjectRef | null;
@@ -242,6 +250,20 @@ export interface CanonicalShareRemoveIntent extends CanonicalIntentBase {
   object: CanonicalObjectRef;
 }
 
+/**
+ * A post pinned to, or unpinned from, the author's profile. On ActivityPub an Add or Remove on the actor's featured
+ * collection (Mastodon's pins); on ATProto the profile's pinnedPost (one post: the newest public pin).
+ */
+export interface CanonicalPinAddIntent extends CanonicalIntentBase {
+  kind: "PinAdd";
+  object: CanonicalObjectRef;
+}
+
+export interface CanonicalPinRemoveIntent extends CanonicalIntentBase {
+  kind: "PinRemove";
+  object: CanonicalObjectRef;
+}
+
 export interface CanonicalFollowAddIntent extends CanonicalIntentBase {
   kind: "FollowAdd";
   subject?: CanonicalActorRef | null;
@@ -377,6 +399,8 @@ export type CanonicalIntent =
   | CanonicalReactionRemoveIntent
   | CanonicalShareAddIntent
   | CanonicalShareRemoveIntent
+  | CanonicalPinAddIntent
+  | CanonicalPinRemoveIntent
   | CanonicalFollowAddIntent
   | CanonicalFollowRemoveIntent
   | CanonicalProfileUpdateIntent

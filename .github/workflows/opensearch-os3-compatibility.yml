@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'fedify-sidecar/src/search/**'
+      - 'fedify-sidecar/src/discovery/**'
       - 'fedify-sidecar/src/config/**'
       - 'fedify-sidecar/scripts/smoke-opensearch-3-8.ts'
       - 'fedify-sidecar/docker-compose.v6.yml'
@@ -80,7 +81,7 @@ jobs:
 
       - name: Run focused OS3 unit tests
         working-directory: fedify-sidecar
-        run: npx vitest run src/search/tests/OpenSearchBootstrapService.test.ts src/search/tests/Os3SearchPolicy.test.ts src/search/tests/OpenSearchTransport.test.ts
+        run: npx vitest run src/search/tests/OpenSearchBootstrapService.test.ts src/search/tests/Os3SearchPolicy.test.ts src/search/tests/OpenSearchTransport.test.ts src/search/tests/Os4SearchReplay.test.ts src/search/tests/Os4bBatchWriter.test.ts
 
       - name: Diagnostics
         if: failure()

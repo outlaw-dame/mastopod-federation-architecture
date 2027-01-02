@@ -25,6 +25,8 @@ import type { EventPublisher } from '../../core-domain/events/CoreIdentityEvents
 import type { PodRepoClient, PodRepoWrite } from './PodRepoClient.js';
 import { PodRepoError } from './PodRepoClient.js';
 import type { AtprotoRepositoryReadiness } from './AtprotoRepositoryReadiness.js';
+import type { AtBlockRecordsReplaced } from '../blocks/AtBlockRelationService.js';
+import type { AtLocalFollowObserver } from '../ingress/AtIngressRelevancePolicy.js';
 
 /** Bridge metadata kept with the shard's outbox row is capped by the shard at 16 KiB; stay well under it. */
 const MAX_INTERNAL_JSON_BYTES = 8 * 1024;
@@ -41,8 +43,16 @@ export interface AtRepoCommitWriter {
   commit(ops: AtRepoOpV1[], options: { idempotencyKey: string }): Promise<AtRepoCommitResult>;
   /** Whether the account's repository holds a record at collection/rkey. */
   recordExists(did: string, collection: string, rkey: string): Promise<boolean>;
+  /** The record's current value, or null when the repository holds none (one read, like recordExists). */
+  getRecordValue?(did: string, collection: string, rkey: string): Promise<Record<string, unknown> | null>;
   /** Fail closed (AtprotoRepositoryNotReadyError) when the repository service cannot take writes. */
   assertReady?(): Promise<void>;
+}
+
+/** Who keeps state per record, told when the shard replaced earlier copies of a record. */
+export interface AtReplacedRecordObservers {
+  follows?: AtLocalFollowObserver;
+  blocks?: { replaced(replaced: AtBlockRecordsReplaced): Promise<void> };
 }
 
 export class AtRepoCommitService implements AtRepoCommitWriter {
@@ -51,6 +61,7 @@ export class AtRepoCommitService implements AtRepoCommitWriter {
     private readonly aliasStore: AtAliasStore,
     private readonly eventPublisher: EventPublisher,
     private readonly readiness?: Pick<AtprotoRepositoryReadiness, 'assertReady'>,
+    private readonly observers: AtReplacedRecordObservers = {},
   ) {}
 
   public async assertReady(): Promise<void> {
@@ -58,12 +69,16 @@ export class AtRepoCommitService implements AtRepoCommitWriter {
   }
 
   public async recordExists(did: string, collection: string, rkey: string): Promise<boolean> {
+    return (await this.getRecordValue(did, collection, rkey)) !== null;
+  }
+
+  public async getRecordValue(did: string, collection: string, rkey: string): Promise<Record<string, unknown> | null> {
     await this.readiness?.assertReady();
     try {
-      await this.podRepo.getRecord(did, collection, rkey);
-      return true;
+      const record = await this.podRepo.getRecord(did, collection, rkey);
+      return record.value && typeof record.value === 'object' ? record.value : {};
     } catch (error) {
-      if (error instanceof PodRepoError && error.status === 404 && error.error === 'RecordNotFound') return false;
+      if (error instanceof PodRepoError && error.status === 404 && error.error === 'RecordNotFound') return null;
       throw error;
     }
   }
@@ -107,6 +122,8 @@ export class AtRepoCommitService implements AtRepoCommitWriter {
       if (op.opType === 'delete') await this.aliasStore.markDeleted(op.canonicalRefId, now);
       else if (op.cid) await this.aliasStore.updateCidAndRev(op.canonicalRefId, op.cid, result.commit.rev, result.commit.cid);
     }
+
+    if (result.removed?.length) await this.forgetRemoved(did, result.removed, ops, now);
 
     const commitOps = await Promise.all(committed.map(async (op) => {
       const alias = await this.aliasStore.getByCanonicalRefId(op.canonicalRefId);
@@ -155,6 +172,48 @@ export class AtRepoCommitService implements AtRepoCommitWriter {
 
     return { did, rev: result.commit.rev, commitCid: result.commit.cid, ops: committed };
   }
+
+  /**
+   * Earlier copies of a follow, block, like or repost, which the shard deleted with this commit. Only what is kept
+   * here about those records goes: the account still follows, blocks, likes or reposts the subject, so no
+   * `at.commit.v1` delete is published that a bridge could read as undoing it.
+   * The commit has landed, so a failure here is not the write's failure.
+   */
+  private async forgetRemoved(did: string, uris: string[], ops: AtRepoOpV1[], deletedAt: string): Promise<void> {
+    try {
+      for (const op of ops) {
+        const prefix = `at://${did}/${op.collection}/`;
+        const rkeys = uris.filter((uri) => uri.startsWith(prefix)).map((uri) => uri.slice(prefix.length));
+        if (op.opType === 'delete' || rkeys.length === 0) continue;
+        await this.observers.blocks?.replaced({
+          by: {
+            repoDid: did,
+            operation: op.opType,
+            collection: op.collection,
+            rkey: op.rkey,
+            record: op.record as Record<string, unknown> | null,
+            source: 'local-repo',
+          },
+          rkeys,
+        });
+      }
+      for (const uri of new Set(uris)) {
+        const [repoDid, collection, rkey] = uri.slice('at://'.length).split('/');
+        if (repoDid !== did || !collection || !rkey) continue;
+        const alias = await this.aliasStore.getByRecord(did, collection, rkey);
+        if (!alias) continue;
+        await this.aliasStore.markDeleted(alias.canonicalRefId, deletedAt);
+        if (alias.collection !== 'app.bsky.graph.follow') continue;
+        await this.observers.follows?.observeLocalFollow({
+          action: 'delete',
+          followRefId: alias.canonicalRefId,
+          subjectDid: alias.subjectDid ?? null,
+        });
+      }
+    } catch {
+      // A stale alias keeps a followed account's posts coming in at worst; the repository itself is right.
+    }
+  }
 }
 
 function egressKind(collection: string): AtEgressV1['kind'] {
@@ -164,6 +223,10 @@ function egressKind(collection: string): AtEgressV1['kind'] {
     case 'app.bsky.graph.follow': return 'follow';
     case 'app.bsky.graph.block': return 'block';
     case 'app.bsky.graph.listblock': return 'listblock';
+    case 'app.bsky.graph.list': return 'list';
+    case 'app.bsky.graph.listitem': return 'listitem';
+    case 'app.bsky.graph.starterpack': return 'starterpack';
+    case 'app.bsky.graph.referencelistoptout': return 'referencelistoptout';
     case 'app.bsky.feed.like': return 'like';
     case 'org.activitypods.emojiReaction': return 'emojiReaction';
     case 'app.bsky.feed.repost': return 'repost';

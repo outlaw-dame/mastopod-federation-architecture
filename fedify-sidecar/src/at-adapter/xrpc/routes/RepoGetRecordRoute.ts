@@ -15,15 +15,15 @@
 import { AtRecordReader } from '../../repo/AtRecordReader.js';
 import { HandleResolutionReader } from '../../identity/HandleResolutionReader.js';
 import { XrpcErrors } from '../middleware/XrpcErrorMapper.js';
+// The same collections the write routes take, so a record any app wrote can be read and deleted again.
+import { isValidCollection, isValidRecordKey } from '../../writes/UnprojectedRecordWriteGateway.js';
 import { RepoRevLookup, withRepoRevHeader } from '../middleware/AtRepoRevHeader.js';
 import type { IdentityBindingRepository } from '../../../core-domain/identity/IdentityBindingRepository.js';
 import { isExternalAtprotoBinding } from '../../identity/ExternalAccountMode.js';
 
 /** Lexicon NSID: segments of [a-zA-Z0-9-], joined by dots, 2+ segments. */
-const NSID_RE = /^[a-zA-Z][a-zA-Z0-9-]*(\.[a-zA-Z][a-zA-Z0-9-]*){1,}$/;
 
 /** rkey: 1-512 chars, alphanumeric + hyphen + underscore. */
-const RKEY_RE = /^[a-zA-Z0-9_-]{1,512}$/;
 
 /** CID: base32 or base58 encoded multihash, 8-200 chars. */
 const CID_RE = /^[a-zA-Z0-9+/=]{8,200}$/;
@@ -50,10 +50,10 @@ export class RepoGetRecordRoute {
     const trimmedCollection = collection.trim();
     const trimmedRkey = rkey.trim();
 
-    if (!NSID_RE.test(trimmedCollection)) {
+    if (!isValidCollection(trimmedCollection)) {
       throw XrpcErrors.invalidCollection(trimmedCollection);
     }
-    if (!RKEY_RE.test(trimmedRkey)) {
+    if (!isValidRecordKey(trimmedRkey)) {
       throw XrpcErrors.invalidRkey(trimmedRkey);
     }
     if (cid !== undefined && cid !== '' && !CID_RE.test(cid)) {

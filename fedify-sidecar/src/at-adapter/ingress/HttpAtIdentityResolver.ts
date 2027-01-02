@@ -25,12 +25,40 @@ export interface HttpAtIdentityResolverOptions {
   redisCacheTtlSeconds?: number;
 }
 
-export interface ResolvedAtIdentityDocument {
+export interface ResolvedAtDidDocument {
   did: string;
   didDocument: Record<string, unknown>;
-  handle: string | null;
   pdsEndpoint: string | null;
 }
+
+export interface ResolvedAtIdentityDocument extends ResolvedAtDidDocument {
+  handle: string | null;
+}
+
+type TimedCache<T> = Map<string, { resolved: T; expiresAt: number }>;
+
+interface LoadedDocument {
+  document: ResolvedAtDidDocument;
+  /** The last good document, because the authority could not be reached. */
+  fallback: boolean;
+}
+
+/** How long the last good document stands in before the authority is asked again. */
+const FALLBACK_TTL_MS = 30_000;
+/**
+ * All attempts at a document together. A commit waits for this, and its whole
+ * batch with it. The PLC directory gets longer than a did:web host, which can
+ * be anybody's server. A followed repo's commit lost to a longer outage is
+ * recovered by the sync rebuild its next commit asks for.
+ */
+const PLC_TOTAL_TIMEOUT_MS = 20_000;
+const DID_WEB_TOTAL_TIMEOUT_MS = 10_000;
+/**
+ * Limits for checking a handle. Its DNS and web servers belong to whoever owns
+ * the name; without a limit, dead ones took over half a minute to give up on.
+ */
+const HANDLE_DNS_TIMEOUT_MS = 4_000;
+const HANDLE_WELL_KNOWN_TOTAL_TIMEOUT_MS = 6_000;
 
 export class HttpAtIdentityResolver implements AtIdentityResolver {
   private readonly httpClient: AtIngressHttpClient;
@@ -38,23 +66,25 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
   private readonly maxJsonBytes: number;
   private readonly didDocumentCacheTtlMs: number;
   private readonly didDocumentCacheMaxEntries: number;
-  private readonly didDocumentCache = new Map<string, {
-    resolved: ResolvedAtIdentityDocument;
-    expiresAt: number;
-  }>();
+  private readonly didDocumentCache: TimedCache<ResolvedAtIdentityDocument> = new Map();
+  /** Documents whose handle has not been checked (see resolveDocumentOnly). */
+  private readonly documentOnlyCache: TimedCache<ResolvedAtDidDocument> = new Map();
   private readonly failedResolutionCacheTtlMs: number;
   private readonly failedResolutionCache = new Map<string, {
     reason: string;
     expiresAt: number;
   }>();
   private readonly inFlightResolutions = new Map<string, Promise<ResolvedAtIdentityDocument>>();
+  private readonly inFlightDocuments = new Map<string, Promise<LoadedDocument>>();
   /**
    * DIDs whose cached document was set aside by invalidate(): the next
    * lookup asks the authority, and falls back to the set-aside document if
    * the authority can't be reached, so an outage never costs a working key.
    */
-  private readonly setAside = new Map<string, ResolvedAtIdentityDocument | null>();
-  private readonly generation = new Map<string, number>();
+  private readonly setAside = new Map<string, ResolvedAtDidDocument | null>();
+  /** Which invalidate() call last hit each DID, to notice one during a lookup. */
+  private readonly invalidatedAt = new Map<string, number>();
+  private invalidations = 0;
   private readonly redisCache: DidDocRedisCache | null;
   private readonly redisCacheTtlSeconds: number;
 
@@ -116,22 +146,43 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
     }
   }
 
-  public async invalidate(did: string): Promise<void> {
-    const previous = this.didDocumentCache.get(did)?.resolved ?? this.setAside.get(did) ?? null;
-    if (this.setAside.size >= this.didDocumentCacheMaxEntries && !this.setAside.has(did)) {
-      const oldest = this.setAside.keys().next().value;
-      if (oldest !== undefined) {
-        this.setAside.delete(oldest);
-        this.generation.delete(oldest);
-      }
+  /**
+   * The DID document alone, for callers that need the signing key or the PDS:
+   * neither depends on the handle. Checking a handle means asking servers its
+   * owner runs, and one that never answers must not hold up a signature check.
+   */
+  public async resolveDidDocument(did: string): Promise<{
+    success: boolean;
+    didDocument?: Record<string, unknown>;
+    reason?: string;
+  }> {
+    try {
+      return { success: true, didDocument: (await this.resolveDocumentOnly(did)).didDocument };
+    } catch (error) {
+      return { success: false, reason: error instanceof Error ? error.message : String(error) };
     }
-    this.setAside.set(did, previous);
+  }
+
+  /** resolveDocument() without the handle; throws when the document can't be had. */
+  public async resolveDocumentOnly(did: string): Promise<ResolvedAtDidDocument> {
+    return (await this.loadDocument(did)).document;
+  }
+
+  public async invalidate(did: string): Promise<void> {
+    const previous = this.didDocumentCache.get(did)?.resolved
+      ?? this.documentOnlyCache.get(did)?.resolved
+      ?? this.setAside.get(did)
+      ?? null;
+    setBounded(this.setAside, did, previous, this.didDocumentCacheMaxEntries);
     this.didDocumentCache.delete(did);
+    this.documentOnlyCache.delete(did);
     this.failedResolutionCache.delete(did);
     // A lookup already under way may return the old document; don't let it
     // be cached or shared with callers that asked after this point.
     this.inFlightResolutions.delete(did);
-    this.generation.set(did, (this.generation.get(did) ?? 0) + 1);
+    this.inFlightDocuments.delete(did);
+    this.invalidations += 1;
+    setBounded(this.invalidatedAt, did, this.invalidations, this.didDocumentCacheMaxEntries);
   }
 
   public async resolveDocument(did: string): Promise<ResolvedAtIdentityDocument> {
@@ -139,72 +190,99 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
       throw new Error(`Unsupported or invalid DID: ${did}`);
     }
 
-    const now = Date.now();
-    const cached = this.didDocumentCache.get(did);
-    if (cached && cached.expiresAt > now) {
-      this._positiveCacheHits += 1;
-      return cached.resolved;
-    }
+    const cached = readFresh(this.didDocumentCache, did);
     if (cached) {
-      this.didDocumentCache.delete(did);
+      this._positiveCacheHits += 1;
+      return cached;
+    }
+    this.throwIfRecentlyFailed(did);
+
+    const inflight = this.inFlightResolutions.get(did);
+    if (inflight) {
+      this._inFlightDedup += 1;
+      return inflight;
+    }
+    return trackInFlight(this.inFlightResolutions, did, this.resolveDocumentInner(did));
+  }
+
+  private async resolveDocumentInner(did: string): Promise<ResolvedAtIdentityDocument> {
+    const invalidatedAt = this.invalidatedAt.get(did);
+    const shared = await this.readRedis<ResolvedAtIdentityDocument>(redisIdentityKey(did), did);
+    if (shared) {
+      if (this.invalidatedAt.get(did) === invalidatedAt) {
+        this.cacheLocally(this.didDocumentCache, did, shared);
+      }
+      return shared;
     }
 
-    if (this.failedResolutionCacheTtlMs > 0) {
-      const failedCached = this.failedResolutionCache.get(did);
-      if (failedCached && failedCached.expiresAt > now) {
-        this._negativeCacheHits += 1;
-        throw new Error(failedCached.reason);
-      }
-      if (failedCached) {
-        this.failedResolutionCache.delete(did);
-      }
+    const { document, fallback } = await this.loadDocument(did);
+    if (fallback && "handle" in document) {
+      const resolved = document as ResolvedAtIdentityDocument;
+      this.didDocumentCache.set(did, { resolved, expiresAt: Date.now() + FALLBACK_TTL_MS });
+      return resolved;
     }
 
-    // After invalidate() the shared Redis copy is what is in doubt too.
-    if (this.redisCache && !this.setAside.has(did)) {
-      try {
-        const raw = await this.redisCache.get(`at:did:doc:${did}`);
-        if (raw) {
-          const resolved = JSON.parse(raw) as ResolvedAtIdentityDocument;
-          this._redisCacheHits += 1;
-          this.cacheDidDocument(did, resolved);
-          return resolved;
-        }
-      } catch {
-        // Redis unavailable — fall through to HTTP resolution
-      }
+    const handle = await this.resolvePrimaryHandle(document.didDocument, did);
+    const resolved: ResolvedAtIdentityDocument = {
+      did,
+      didDocument: document.didDocument,
+      handle,
+      pdsEndpoint: document.pdsEndpoint,
+    };
+    // Not when the document was set aside meanwhile, or stands in for one
+    // the authority could not give.
+    if (!fallback && this.invalidatedAt.get(did) === invalidatedAt) {
+      this.cacheLocally(this.didDocumentCache, did, resolved);
+      this.writeRedis(redisIdentityKey(did), resolved);
+    }
+    return resolved;
+  }
+
+  private async loadDocument(did: string): Promise<LoadedDocument> {
+    if (!isValidDid(did)) {
+      throw new Error(`Unsupported or invalid DID: ${did}`);
     }
 
-      const inflight = this.inFlightResolutions.get(did);
-      if (inflight) {
-        this._inFlightDedup += 1;
-        return inflight;
-      }
+    const cached = readFresh(this.documentOnlyCache, did) ?? readFresh(this.didDocumentCache, did);
+    if (cached) {
+      this._positiveCacheHits += 1;
+      return { document: cached, fallback: this.setAside.has(did) };
+    }
+    this.throwIfRecentlyFailed(did);
 
-      const promise = this.resolveDocumentInner(did).finally(() => {
-        this.inFlightResolutions.delete(did);
-      });
-      this.inFlightResolutions.set(did, promise);
-      return promise;
+    const inflight = this.inFlightDocuments.get(did);
+    if (inflight) {
+      this._inFlightDedup += 1;
+      return inflight;
+    }
+    return trackInFlight(this.inFlightDocuments, did, this.loadDocumentInner(did));
+  }
+
+  private async loadDocumentInner(did: string): Promise<LoadedDocument> {
+    const invalidatedAt = this.invalidatedAt.get(did);
+    const shared = await this.readRedis<ResolvedAtDidDocument>(redisDocumentKey(did), did);
+    if (shared) {
+      if (this.invalidatedAt.get(did) === invalidatedAt) {
+        this.cacheLocally(this.documentOnlyCache, did, shared);
+      }
+      return { document: shared, fallback: false };
     }
 
-    private async resolveDocumentInner(did: string): Promise<ResolvedAtIdentityDocument> {
-      this._fetchAttempts += 1;
-      const generation = this.generation.get(did) ?? 0;
-      const didDocumentUrl = buildDidResolutionUrl(did);
+    this._fetchAttempts += 1;
     let didDocument: Record<string, unknown>;
     try {
-      didDocument = await this.httpClient.requestJson(didDocumentUrl, {
+      didDocument = await this.httpClient.requestJson(buildDidResolutionUrl(did), {
         accept: "application/json, application/did+ld+json, application/did+json",
         maxBytes: this.maxJsonBytes,
+        totalTimeoutMs: did.startsWith("did:web:") ? DID_WEB_TOTAL_TIMEOUT_MS : PLC_TOTAL_TIMEOUT_MS,
       });
     } catch (error) {
       const fallback = this.setAside.get(did);
       if (fallback) {
         // Keep using the last good document for a short while and ask the
         // authority again after that.
-        this.didDocumentCache.set(did, { resolved: fallback, expiresAt: Date.now() + 30_000 });
-        return fallback;
+        this.documentOnlyCache.set(did, { resolved: fallback, expiresAt: Date.now() + FALLBACK_TTL_MS });
+        return { document: fallback, fallback: true };
       }
       if (this.failedResolutionCacheTtlMs > 0) {
         this.failedResolutionCache.set(did, {
@@ -219,22 +297,31 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
       throw new Error(`Resolved DID document did not match ${did}`);
     }
 
-    const handle = await this.resolvePrimaryHandle(didDocument, did);
-    const pdsEndpoint = extractPdsEndpoint(didDocument);
-
-    const resolved = {
+    const document: ResolvedAtDidDocument = {
       did,
       didDocument,
-      handle,
-      pdsEndpoint,
+      pdsEndpoint: extractPdsEndpoint(didDocument),
     };
-
-    if ((this.generation.get(did) ?? 0) === generation) {
-      this.setAside.delete(did);
-      this.generation.delete(did);
-      this.cacheDidDocument(did, resolved);
+    if (this.invalidatedAt.get(did) === invalidatedAt) {
+      if (this.setAside.delete(did)) {
+        // The shared copy with the handle still holds the document that was
+        // in doubt, and would be read again now that nothing is set aside.
+        this.redisCache?.del?.(redisIdentityKey(did))?.catch(() => { /* expires on its own */ });
+      }
+      this.cacheLocally(this.documentOnlyCache, did, document);
+      this.writeRedis(redisDocumentKey(did), document);
     }
-    return resolved;
+    return { document, fallback: false };
+  }
+
+  private throwIfRecentlyFailed(did: string): void {
+    const failed = this.failedResolutionCache.get(did);
+    if (!failed) return;
+    if (failed.expiresAt > Date.now()) {
+      this._negativeCacheHits += 1;
+      throw new Error(failed.reason);
+    }
+    this.failedResolutionCache.delete(did);
   }
 
   private async resolvePrimaryHandle(
@@ -278,6 +365,7 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
       const body = await this.httpClient.requestText(wellKnownUrl, {
         accept: "text/plain",
         maxBytes: 4_096,
+        totalTimeoutMs: HANDLE_WELL_KNOWN_TOTAL_TIMEOUT_MS,
       });
       const candidate = body.trim();
       return isValidDid(candidate) ? candidate : null;
@@ -290,8 +378,14 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
   }
 
   private async resolveHandleViaDns(handle: string): Promise<string | null> {
+    let timer: NodeJS.Timeout | undefined;
     try {
-      const records = await this.resolveTxtImpl(`_atproto.${handle}`);
+      const records = await Promise.race([
+        this.resolveTxtImpl(`_atproto.${handle}`),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Handle DNS lookup timed out")), HANDLE_DNS_TIMEOUT_MS);
+        }),
+      ]);
       for (const record of records) {
         const joined = record.join("");
         const did = extractDidFromTxtRecord(joined);
@@ -302,31 +396,77 @@ export class HttpAtIdentityResolver implements AtIdentityResolver {
       return null;
     } catch {
       return null;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
-  private cacheDidDocument(did: string, resolved: ResolvedAtIdentityDocument): void {
-    if (this.didDocumentCacheTtlMs > 0) {
-      while (this.didDocumentCache.size >= this.didDocumentCacheMaxEntries) {
-        const oldestKey = this.didDocumentCache.keys().next().value;
-        if (!oldestKey) {
-          break;
-        }
-        this.didDocumentCache.delete(oldestKey);
-      }
+  private cacheLocally<T>(cache: TimedCache<T>, did: string, resolved: T): void {
+    if (this.didDocumentCacheTtlMs <= 0) return;
+    setBounded(
+      cache,
+      did,
+      { resolved, expiresAt: Date.now() + this.didDocumentCacheTtlMs },
+      this.didDocumentCacheMaxEntries,
+    );
+  }
 
-      this.didDocumentCache.set(did, {
-        resolved,
-        expiresAt: Date.now() + this.didDocumentCacheTtlMs,
-      });
-    }
-
-    if (this.redisCache) {
-      this.redisCache
-        .set(`at:did:doc:${did}`, JSON.stringify(resolved), "EX", this.redisCacheTtlSeconds)
-        .catch(() => { /* Redis write failure is non-fatal */ });
+  private async readRedis<T>(key: string, did: string): Promise<T | null> {
+    // After invalidate() the shared Redis copy is what is in doubt too.
+    if (!this.redisCache || this.setAside.has(did)) return null;
+    try {
+      const raw = await this.redisCache.get(key);
+      if (!raw) return null;
+      const resolved = JSON.parse(raw) as T;
+      this._redisCacheHits += 1;
+      return resolved;
+    } catch {
+      // Redis unavailable: fall through to HTTP resolution.
+      return null;
     }
   }
+
+  private writeRedis(key: string, value: unknown): void {
+    this.redisCache
+      ?.set(key, JSON.stringify(value), "EX", this.redisCacheTtlSeconds)
+      .catch(() => { /* Redis write failure is non-fatal */ });
+  }
+}
+
+function redisIdentityKey(did: string): string {
+  return `at:did:doc:${did}`;
+}
+
+function redisDocumentKey(did: string): string {
+  return `at:did:doc-only:${did}`;
+}
+
+function readFresh<T>(cache: TimedCache<T>, did: string): T | null {
+  const entry = cache.get(did);
+  if (!entry) return null;
+  if (entry.expiresAt > Date.now()) return entry.resolved;
+  cache.delete(did);
+  return null;
+}
+
+/** Set a key as the newest entry, dropping the oldest ones beyond maxEntries. */
+function setBounded<T>(map: Map<string, T>, key: string, value: T, maxEntries: number): void {
+  map.delete(key);
+  while (map.size >= maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+/** Share one lookup between callers. invalidate() may have replaced it by the time it ends. */
+function trackInFlight<T>(inFlight: Map<string, Promise<T>>, did: string, lookup: Promise<T>): Promise<T> {
+  const tracked = lookup.finally(() => {
+    if (inFlight.get(did) === tracked) inFlight.delete(did);
+  });
+  inFlight.set(did, tracked);
+  return tracked;
 }
 
 function buildDidResolutionUrl(did: string): string {

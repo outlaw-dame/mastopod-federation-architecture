@@ -2,7 +2,11 @@ import { z } from "zod";
 import type { FastifyInstance } from "fastify";
 import type { MRFAdminStore } from "../mrf/store.js";
 import type { MRFModuleConfig } from "../mrf/types.js";
-import type { KeywordFilterConfig, KeywordRule } from "../mrf/registry/modules/keyword-filter.js";
+import {
+  RETIRED_SEMANTIC_RULE_MESSAGE,
+  withoutRetiredKeywordSettings,
+  type KeywordRule,
+} from "../mrf/registry/modules/keyword-filter.js";
 
 // ---------------------------------------------------------------------------
 // Shared validation schema — mirrors KeywordRule Zod schema in the registry.
@@ -11,10 +15,9 @@ import type { KeywordFilterConfig, KeywordRule } from "../mrf/registry/modules/k
 
 const keywordRuleBodySchema = z.object({
   pattern: z.string().min(1, "pattern must not be empty").max(500, "pattern exceeds 500 chars"),
-  semantic: z.boolean().default(false),
-  similarityThreshold: z.number().min(0).max(1).default(0.75),
   wholeWord: z.boolean().default(false),
   caseSensitive: z.boolean().default(false),
+  semantic: z.literal(false, { errorMap: () => ({ message: RETIRED_SEMANTIC_RULE_MESSAGE }) }).optional(),
 });
 
 // ---------------------------------------------------------------------------
@@ -63,7 +66,7 @@ async function readConfig(
 ): Promise<{ moduleConfig: MRFModuleConfig; rules: KeywordRule[] } | null> {
   const moduleConfig = await store.getModuleConfig("keyword-filter");
   if (!moduleConfig) return null;
-  const raw = moduleConfig.config as { rules?: unknown };
+  const raw = withoutRetiredKeywordSettings(moduleConfig.config).config as { rules?: unknown };
   const rules: KeywordRule[] = Array.isArray(raw.rules)
     ? (raw.rules as KeywordRule[])
     : [];
@@ -77,7 +80,7 @@ async function writeRules(
 ): Promise<void> {
   await store.setModuleConfig("keyword-filter", {
     ...moduleConfig,
-    config: { ...moduleConfig.config, rules },
+    config: { ...withoutRetiredKeywordSettings(moduleConfig.config).config, rules },
     updatedAt: new Date().toISOString(),
     updatedBy: "keyword-rules-api",
     revision: moduleConfig.revision + 1,
@@ -91,7 +94,6 @@ async function writeRules(
 const ESCAPE_RE = /[.*+?^${}()|[\]\\]/g;
 
 function validateLiteralPattern(rule: KeywordRule): string | null {
-  if (rule.semantic) return null; // No regex for semantic rules.
   const escaped = rule.pattern.replace(ESCAPE_RE, "\\$&");
   const body = rule.wholeWord ? `\\b${escaped}\\b` : escaped;
   try {
@@ -155,8 +157,6 @@ export function registerKeywordRulesAdminRoutes(
 
       const newRule: KeywordRule = {
         pattern: parsed.pattern,
-        semantic: parsed.semantic,
-        similarityThreshold: parsed.similarityThreshold,
         wholeWord: parsed.wholeWord,
         caseSensitive: parsed.caseSensitive,
       };
@@ -198,8 +198,6 @@ export function registerKeywordRulesAdminRoutes(
 
       const updatedRule: KeywordRule = {
         pattern: parsed.pattern,
-        semantic: parsed.semantic,
-        similarityThreshold: parsed.similarityThreshold,
         wholeWord: parsed.wholeWord,
         caseSensitive: parsed.caseSensitive,
       };

@@ -14,7 +14,7 @@ import {
 } from './serializers/ArticleTeaserRecordSerializer.js';
 import { AtRecordRefResolver } from '../repo/AtRecordRefResolver.js';
 import type { AtRepoCommitWriter } from '../repo/AtRepoCommitService.js';
-import { AtRkeyService } from '../repo/AtRkeyService.js';
+import { AtRkeyService, articleTeaserRkey } from '../repo/AtRkeyService.js';
 import { AtAliasStore, type AtAliasRecord } from '../repo/AtAliasStore.js';
 import {
   AtRecordLocator,
@@ -25,6 +25,7 @@ import {
 import { IdentityBindingRepository } from '../../core-domain/identity/IdentityBindingRepository.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import {
+  ACTIVITYPODS_CUSTOM_EMOJIS_FIELD,
   ACTIVITYPODS_EMOJI_REACTION_COLLECTION,
   parseActivityPodsEmojiReactionRecord,
   toActivityPodsEmojiDefinition,
@@ -35,7 +36,92 @@ export interface CoreProfileUpsertedV1 {
   identity: any; // CanonicalIdentity
   nativeRecord?: Record<string, unknown>;
   bridge?: AtRepoBridgeMetadata;
+  /**
+   * Bridged updates only: the profile fields this update changes. Every other field of the stored record stays as
+   * it is (a pin change touches pinnedPost and nothing else). A field listed here but absent from the update is
+   * removed.
+   */
+  patchFields?: string[];
+  /**
+   * With patchFields ['pinnedPost'] and no new pin: clear the pin only while it still points at this post, so
+   * unpinning an older post never clears a newer pin.
+   */
+  unpinIfUri?: string;
   emittedAt: string;
+}
+
+/** Profile fields a bridged (ActivityPub) profile edit owns; the rest of the stored record (pinnedPost, links...) is kept. */
+export const BRIDGED_PROFILE_OWNED_FIELDS: readonly string[] = [
+  'displayName',
+  'description',
+  'avatar',
+  'banner',
+  ACTIVITYPODS_CUSTOM_EMOJIS_FIELD,
+];
+
+/** Fields a bridged profile patch may change. */
+export const BRIDGED_PROFILE_PATCHABLE_FIELDS: readonly string[] = ['pinnedPost'];
+
+/**
+ * The profile record to write. A native ATProto write replaces the record, as putRecord does. A bridged edit keeps
+ * the stored fields it does not own, so an ActivityPub profile edit never wipes a pin set from a Bluesky app.
+ */
+export function mergeProfileRecord(
+  built: Record<string, unknown>,
+  existing: Record<string, unknown> | null,
+  event: Pick<CoreProfileUpsertedV1, 'bridge' | 'patchFields' | 'nativeRecord' | 'unpinIfUri'>,
+): Record<string, unknown> {
+  if (!event.bridge) return built;
+  if (event.patchFields && event.patchFields.length > 0) {
+    const merged: Record<string, unknown> = { ...(existing ?? stripNullFields(built)), $type: 'app.bsky.actor.profile' };
+    for (const field of event.patchFields) {
+      if (!BRIDGED_PROFILE_PATCHABLE_FIELDS.includes(field)) continue;
+      const value = event.nativeRecord?.[field];
+      if (value === undefined || value === null) {
+        if (field === 'pinnedPost' && event.unpinIfUri && pinnedUri(merged[field]) !== event.unpinIfUri) continue;
+        delete merged[field];
+      } else {
+        merged[field] = value;
+      }
+    }
+    return merged;
+  }
+  if (!existing) return built;
+  const kept: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(existing)) {
+    if (!BRIDGED_PROFILE_OWNED_FIELDS.includes(key)) kept[key] = value;
+  }
+  return { ...kept, ...built };
+}
+
+/** True when a bridged patch would leave the stored record as it is (or would create a record holding nothing). */
+export function isNoopProfilePatch(
+  record: Record<string, unknown>,
+  existing: Record<string, unknown> | null,
+  event: Pick<CoreProfileUpsertedV1, 'bridge' | 'patchFields'>,
+): boolean {
+  if (!event.bridge || !event.patchFields || event.patchFields.length === 0) return false;
+  if (!existing) return !event.patchFields.some((field) => record[field] !== undefined);
+  return stableJson(record) === stableJson({ ...existing, $type: 'app.bsky.actor.profile' });
+}
+
+function pinnedUri(value: unknown): string | undefined {
+  return value && typeof value === 'object' && typeof (value as Record<string, unknown>)['uri'] === 'string'
+    ? (value as Record<string, unknown>)['uri'] as string
+    : undefined;
+}
+
+function stripNullFields(record: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).filter(([, value]) => value !== null && value !== undefined));
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value as Record<string, unknown>).sort()
+      .map((key) => `${JSON.stringify(key)}:${stableJson((value as Record<string, unknown>)[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
 }
 
 export interface CorePostCreatedV1 {
@@ -84,7 +170,7 @@ import {
   AtSocialRepoOpV1
 } from '../events/AtSocialRepoEvents.js';
 import { AtSubjectResolver } from '../identity/AtSubjectResolver.js';
-import { AtTargetAliasResolver } from '../repo/AtTargetAliasResolver.js';
+import { AtTargetAliasResolver, toValidStrongRef } from '../repo/AtTargetAliasResolver.js';
 import { FollowRecordSerializer } from './serializers/FollowRecordSerializer.js';
 import {
   DefaultBlockRecordSerializer,
@@ -230,18 +316,28 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
 
 
     const serializedRecord = await this.profileSerializer.serialize(event.profile, binding, this.deps.mediaResolver);
-    const record = event.nativeRecord && this.isNativeRecordForCollection(event.nativeRecord, 'app.bsky.actor.profile')
+    const builtRecord: Record<string, unknown> = event.nativeRecord && this.isNativeRecordForCollection(event.nativeRecord, 'app.bsky.actor.profile')
       ? {
           ...serializedRecord,
           ...cloneNativeRecord(event.nativeRecord),
         }
-      : serializedRecord;
+      : { ...serializedRecord };
     const rkey = this.rkeyService.profileRkey();
     const collection = 'app.bsky.actor.profile';
 
     const existingAlias = await this.aliasStore.getByCanonicalRefId(event.profile.id);
     // The repository, not the alias store, says whether the profile record exists (the alias may predate it).
-    const opType = await this.repoWriter.recordExists(binding.atprotoDid!, collection, rkey) ? 'update' : 'create';
+    // One read either way: the stored value also lets a bridged edit keep the fields it does not own.
+    let existingRecord: Record<string, unknown> | null;
+    if (this.repoWriter.getRecordValue) {
+      existingRecord = await this.repoWriter.getRecordValue(binding.atprotoDid!, collection, rkey);
+    } else {
+      existingRecord = await this.repoWriter.recordExists(binding.atprotoDid!, collection, rkey) ? {} : null;
+    }
+    const opType = existingRecord ? 'update' : 'create';
+    const record = mergeProfileRecord(builtRecord, existingRecord, event);
+    // A pin change that changes nothing (unpinning a post that is no longer the pin) writes nothing.
+    if (isNoopProfilePatch(record, existingRecord, event)) return;
 
     const op: AtRepoOpV1 = {
       did: binding.atprotoDid!,
@@ -310,7 +406,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     };
     const ops: AtRepoOpV1[] = [op];
     const teaserAlias = isArticle && event.generateTeaserCompanion
-      ? buildArticleTeaserAlias(event.canonicalPost.id, binding.atprotoDid!, rkey)
+      ? await this.teaserAliasFor(event.canonicalPost.id, binding.atprotoDid!, rkey)
       : null;
     if (teaserAlias) {
       ops.push({
@@ -344,7 +440,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
       rkey,
       atUri: `at://${binding.atprotoDid}/${collection}/${rkey}`,
       canonicalUrl: event.canonicalPost.canonicalUrl ?? this.defaultCanonicalUrl(collection, binding.atprotoDid!, rkey),
-      activityPubObjectId: null,
+      activityPubObjectId: activityPubOriginObjectId(event),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     });
@@ -357,7 +453,7 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
         rkey: teaserAlias.rkey,
         atUri: teaserAlias.atUri,
         canonicalUrl: teaserAlias.canonicalUrl,
-        activityPubObjectId: null,
+        activityPubObjectId: activityPubOriginObjectId(event),
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       });
@@ -886,7 +982,11 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const decision = this.policy.canProjectSocialAction(binding);
     if (!decision.allowed) return;
 
-    const targetRef = await this.deps.targetAliasResolver.resolvePostStrongRef(event.targetPost.id);
+    // A post this server holds an alias for resolves to its own StrongRef; a
+    // remote post (no alias) uses the record's own validated subject, as the
+    // emoji-reaction path does, so the record is still written.
+    const targetRef = (await this.deps.targetAliasResolver.resolvePostStrongRef(event.targetPost.id))
+      ?? toValidStrongRef(event.subjectRef);
     if (!targetRef) return;
 
 
@@ -972,7 +1072,11 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     const decision = this.policy.canProjectSocialAction(binding);
     if (!decision.allowed) return;
 
-    const targetRef = await this.deps.targetAliasResolver.resolvePostStrongRef(event.targetPost.id);
+    // A post this server holds an alias for resolves to its own StrongRef; a
+    // remote post (no alias) uses the record's own validated subject, as the
+    // emoji-reaction path does, so the record is still written.
+    const targetRef = (await this.deps.targetAliasResolver.resolvePostStrongRef(event.targetPost.id))
+      ?? toValidStrongRef(event.subjectRef);
     if (!targetRef) return;
 
 
@@ -1135,6 +1239,28 @@ export class DefaultAtProjectionWorker implements AtProjectionWorker {
     return placeholder;
   }
 
+  /**
+   * The teaser of an article being written: the one already stored, when a redelivered create meets it (its key
+   * may come from an older derivation), otherwise a new one derived from the article's key.
+   */
+  private async teaserAliasFor(
+    articleCanonicalRefId: string,
+    did: string,
+    articleRkey: string,
+  ): Promise<Pick<AtAliasRecord, 'canonicalRefId' | 'rkey' | 'atUri' | 'canonicalUrl'>> {
+    const derived = buildArticleTeaserAlias(articleCanonicalRefId, did, articleRkey);
+    const existing = await this.aliasStore.getByCanonicalRefId(derived.canonicalRefId);
+    if (existing && !existing.deletedAt && existing.collection === 'app.bsky.feed.post' && existing.did === did) {
+      return {
+        canonicalRefId: existing.canonicalRefId,
+        rkey: existing.rkey,
+        atUri: existing.atUri,
+        canonicalUrl: existing.canonicalUrl ?? derived.canonicalUrl,
+      };
+    }
+    return derived;
+  }
+
   private async ensureArticleTeaserAlias(
     articleCanonicalRefId: string,
     did: string,
@@ -1217,14 +1343,28 @@ function buildArticleTeaserAlias(
   did: string,
   articleRkey: string,
 ): Pick<AtAliasRecord, 'canonicalRefId' | 'rkey' | 'atUri' | 'canonicalUrl'> {
-  const teaserRkey = createHash('sha256')
-    .update(`article-teaser:${articleRkey}`)
-    .digest('hex')
-    .slice(0, 13);
+  const teaserRkey = articleTeaserRkey(articleRkey);
   return {
     canonicalRefId: `${articleCanonicalRefId}::teaser`,
     rkey: teaserRkey,
     atUri: `at://${did}/app.bsky.feed.post/${teaserRkey}`,
     canonicalUrl: `https://bsky.app/profile/${did}/post/${teaserRkey}`,
   };
+}
+
+/**
+ * The ActivityPub id of a post that was written on ActivityPub and copied to
+ * ATProto. An ATProto reply, like or repost of the copy is pointed back at this
+ * id, so ActivityPub servers see it on the original post rather than on a
+ * bsky.app page. Posts written on ATProto have none.
+ */
+function activityPubOriginObjectId(event: CorePostCreatedV1): string | null {
+  if (event.bridge?.provenance.originProtocol !== 'activitypub') return null;
+  const id = event.canonicalPost.id;
+  try {
+    const parsed = new URL(id);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? id : null;
+  } catch {
+    return null;
+  }
 }

@@ -5,6 +5,8 @@
  * Constructs lexical, semantic, and hybrid queries for OpenSearch.
  */
 
+import { excludeHashtagOnly } from './HashtagOnlyPosts.js';
+
 export class HybridQueryBuilder {
   /**
    * Build a purely lexical query (BM25)
@@ -17,14 +19,15 @@ export class HybridQueryBuilder {
             {
               multi_match: {
                 query,
-                fields: ['title^4', 'text^3', 'summary^2', 'author.displayName^1.5', 'tags^2']
+                fields: ['title^4', 'text^3', 'searchText^3', 'summary^2', 'author.displayName^1.5', 'tags^2']
               }
             }
           ],
           filter: [
             { term: { isDeleted: false } },
             ...filters
-          ]
+          ],
+          must_not: excludeHashtagOnly
         }
       }
     };
@@ -50,7 +53,8 @@ export class HybridQueryBuilder {
           filter: [
             { term: { isDeleted: false } },
             ...filters
-          ]
+          ],
+          must_not: excludeHashtagOnly
         }
       }
     };
@@ -71,22 +75,21 @@ export class HybridQueryBuilder {
                   {
                     multi_match: {
                       query,
-                      fields: ['title^4', 'text^3', 'summary^2', 'author.displayName^1.5', 'tags^2']
+                      fields: ['title^4', 'text^3', 'searchText^3', 'summary^2', 'author.displayName^1.5', 'tags^2']
                     }
                   }
                 ],
                 filter: [
                   { term: { isDeleted: false } },
                   ...filters
-                ]
+                ],
+                must_not: excludeHashtagOnly
               }
             },
             {
-              knn: {
-                embedding: {
-                  vector,
-                  k
-                }
+              bool: {
+                must: [{ knn: { embedding: { vector, k } } }],
+                must_not: excludeHashtagOnly
               }
             }
           ]

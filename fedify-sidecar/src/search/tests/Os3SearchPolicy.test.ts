@@ -94,6 +94,9 @@ describe('OS3 search runtime policy', () => {
       expect(args).toMatchObject({ index: 'public-content-v1', conflicts: 'abort', wait_for_completion: true, refresh: true });
     }
     expect(deleteByQuery.mock.calls[0]?.[0]).toMatchObject({ body: { query: { bool: { should: [{ term: { 'author.canonicalId': 'actor-1' } }], minimum_should_match: 1 } } } });
+    expect(JSON.stringify(deleteByQuery.mock.calls[0])).not.toContain('must_not');
+    await store.deleteByAuthor({ canonicalId: 'actor-1' }, { keepSearchableByPost: true });
+    expect(deleteByQuery.mock.calls[2]?.[0]).toMatchObject({ body: { query: { bool: { must_not: [{ term: { searchableByPost: true } }] } } } });
     expect(deleteByQuery.mock.calls[1]?.[0]).toMatchObject({ body: { query: { term: { publicationUri: 'at://did:plc:example/site.standard.publication/one' } } } });
   });
 

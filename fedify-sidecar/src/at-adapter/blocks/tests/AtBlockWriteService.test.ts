@@ -30,7 +30,7 @@ function harness(overrides: {
   const aliases = overrides.aliases ?? [];
   const aliasStore = {
     getByCanonicalRefId: vi.fn(async (id: string) => aliases.find((alias) => alias.canonicalRefId === id) ?? null),
-    listByDid: vi.fn(async (did: string) => aliases.filter((alias) => alias.did === did)),
+    listBlocksByDid: vi.fn(async (did: string) => aliases.filter((alias) => alias.did === did)),
   };
   const identityRepo = {
     getByCanonicalAccountId: vi.fn(async (id: string) => (binding && id === OWNER ? binding : null)),
@@ -236,7 +236,7 @@ describe("AtBlockWriteService", () => {
     const service = new AtBlockWriteService({
       writeGateway: { createRecord: vi.fn(), deleteRecord: vi.fn() },
       identityRepo: { getByCanonicalAccountId: vi.fn(), getByAtprotoHandle: vi.fn().mockResolvedValue(null) },
-      aliasStore: { getByCanonicalRefId: vi.fn(), listByDid: vi.fn() },
+      aliasStore: { getByCanonicalRefId: vi.fn(), listBlocksByDid: vi.fn() },
     });
     await expect(service.resolveSubjectDid("bob.example.com")).rejects.toBeInstanceOf(AtBlockWriteError);
     await expect(service.resolveSubjectDid("bob.example.com")).rejects.toMatchObject({ status: 503 });

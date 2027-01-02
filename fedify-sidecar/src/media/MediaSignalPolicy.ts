@@ -244,7 +244,15 @@ export async function evaluateMediaSignalPolicy(
   if (reviewLabels.length) await appendTrace(store, { traceId: randomUUID(), requestId, activityId: input.activityId,
     actorId: input.actorId, originHost: input.originHost, visibility: input.visibility, moduleId: 'media-policy',
     mode: 'dry-run', action: 'label', labels: reviewLabels, reason: 'Unqualified local visual review candidate', createdAt: now(), redacted: false });
-  const signals = filterSignalsBySource(normalized.filter(signal => signal.source !== 'local-visual-review-v1' && signal.source !== 'local-pdq-candidate-v1'), config.trustedSources);
+  const phishingReview = normalized.some(signal => signal.source === 'local-phishing-review-v1' &&
+    signal.labels.includes('review-phishing-source'));
+  if (phishingReview) await appendTrace(store, { traceId: randomUUID(), requestId, activityId: input.activityId,
+    actorId: input.actorId, originHost: input.originHost, visibility: input.visibility, moduleId: 'media-policy',
+    mode: 'dry-run', action: 'label', labels: ['review-phishing-source'], reason: 'Unqualified local phishing review candidate',
+    createdAt: now(), redacted: false });
+  const signals = filterSignalsBySource(normalized.filter(signal =>
+    signal.source !== 'local-visual-review-v1' && signal.source !== 'local-pdq-candidate-v1' &&
+    signal.source !== 'local-phishing-review-v1'), config.trustedSources);
 
   const blocked = pickMatch(signals, config.blockedLabels, config.minBlockedConfidence);
   const sensitive = pickMatch(signals, config.sensitiveLabels, config.minSensitiveConfidence);

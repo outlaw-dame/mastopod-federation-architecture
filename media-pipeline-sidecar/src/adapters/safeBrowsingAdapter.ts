@@ -53,6 +53,12 @@ export class SafeBrowsingAdapter implements SafetySignalAdapter {
       }
     );
     if (result.verdict === 'unknown') return null;
+    // The offline provider is a separate, unqualified review source; do
+    // not relabel it as Google's trusted media-blocking evidence.
+    if (checker.provider === 'local-phishing') return result.verdict === 'unsafe' ? {
+      source: 'local-phishing-review-v1', labels: ['review-phishing-source'],
+      raw: { provider: checker.provider, verdict: result.verdict, threats: result.threats }
+    } : null;
 
     return {
       source: 'safe-browsing',

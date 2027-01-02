@@ -261,8 +261,9 @@ function extractMediaDrafts(
   }
 
   const embedType = typeof embed["$type"] === "string" ? embed["$type"] : "";
-  if (embedType === "app.bsky.embed.images") {
-    const images = Array.isArray(embed["images"]) ? embed["images"] : [];
+  if (embedType === "app.bsky.embed.images" || embedType === "app.bsky.embed.gallery") {
+    const list = embedType === "app.bsky.embed.gallery" ? embed["items"] : embed["images"];
+    const images = Array.isArray(list) ? list : [];
     return images.flatMap((entry, index) => {
       const image = toPlainObject(entry);
       const blob = isBlobRef(image?.["image"]) ? image["image"] : null;

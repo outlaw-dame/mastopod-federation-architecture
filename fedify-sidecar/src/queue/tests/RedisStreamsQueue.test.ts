@@ -22,6 +22,7 @@ type FakeRedisClient = {
   xInfoGroups: ReturnType<typeof vi.fn>;
   eval: ReturnType<typeof vi.fn>;
   xPending: ReturnType<typeof vi.fn>;
+  xLen: ReturnType<typeof vi.fn>;
   xAutoClaim: ReturnType<typeof vi.fn>;
   xReadGroup: ReturnType<typeof vi.fn>;
 };
@@ -62,6 +63,7 @@ function makeClient(overrides: Partial<FakeRedisClient> = {}): FakeRedisClient {
     xInfoGroups: vi.fn().mockResolvedValue([{ name: "sidecar-workers" }]),
     eval: fakeEval(),
     xPending: vi.fn().mockResolvedValue({ pending: 0 }),
+    xLen: vi.fn().mockResolvedValue(0),
     xAutoClaim: vi.fn().mockResolvedValue({ messages: [] }),
     xReadGroup: vi.fn().mockResolvedValue([]),
     ...overrides,
@@ -71,6 +73,115 @@ function makeClient(overrides: Partial<FakeRedisClient> = {}): FakeRedisClient {
 describe("RedisStreamsQueue", () => {
   beforeEach(() => {
     fakeClients.length = 0;
+  });
+
+  it.each([
+    { inbound: false, outbound: false, outboxIntent: false, originReconciliation: false },
+    { inbound: true, outbound: false, outboxIntent: true, originReconciliation: false },
+    { inbound: false, outbound: true, outboxIntent: false, originReconciliation: true },
+  ])("connects and closes only selected blocking readers while preserving all queue groups", async lanes => {
+    const clients = Array.from({ length: 5 }, () => makeClient());
+    fakeClients.push(...clients);
+    const queue = new RedisStreamsQueue({ consumerLanes: lanes });
+    try {
+      for (let cycle = 1; cycle <= 2; cycle++) {
+        await queue.connect();
+        expect(clients[0]!.connect).toHaveBeenCalledTimes(cycle);
+        expect(clients[0]!.xInfoGroups).toHaveBeenCalledTimes(cycle * 4);
+        await queue.getMetrics();
+        expect(clients[0]!.xLen).toHaveBeenCalledTimes(cycle * 8);
+        const methods = [
+          [lanes.inbound, () => queue.consumeInbound()[Symbol.asyncIterator]().next()],
+          [lanes.outbound, () => queue.consumeOutbound()[Symbol.asyncIterator]().next()],
+          [lanes.outboxIntent, () => queue.consumeOutboxIntents()[Symbol.asyncIterator]().next()],
+          [lanes.originReconciliation, () => queue.consumeOriginReconciliation()[Symbol.asyncIterator]().next()],
+        ] as const;
+        for (const [idx, [enabled, read]] of methods.entries()) {
+          const client = clients[idx + 1]!;
+          expect(client.connect).toHaveBeenCalledTimes(enabled ? cycle : 0);
+          if (!enabled) {
+            await expect(read()).rejects.toThrow("Queue consumer lane disabled:");
+            expect(client.xAutoClaim).not.toHaveBeenCalled();
+            expect(client.xReadGroup).not.toHaveBeenCalled();
+          }
+        }
+        await queue.disconnect();
+        expect(clients[0]!.quit).toHaveBeenCalledTimes(cycle);
+        for (const [idx, [enabled]] of methods.entries()) {
+          expect(clients[idx + 1]!.quit).toHaveBeenCalledTimes(enabled ? cycle : 0);
+        }
+      }
+    } finally {
+      await queue.disconnect();
+    }
+  });
+
+  it.each(["inbound", "outbound", "outboxIntent", "originReconciliation"] as const)("reports the actual %s blocking reader and fences late poll settlement", async lane => {
+    let entered!: () => void;
+    let release!: () => void;
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const clients = Array.from({ length: 5 }, () => makeClient());
+    const index = ["inbound", "outbound", "outboxIntent", "originReconciliation"].indexOf(lane) + 1;
+    clients[index]!.xReadGroup.mockImplementation(async () => {
+      entered();
+      await gate;
+      return [];
+    });
+    fakeClients.push(...clients);
+    const queue = new RedisStreamsQueue();
+    await queue.connect();
+    const consume = {
+      inbound: () => queue.consumeInbound(), outbound: () => queue.consumeOutbound(),
+      outboxIntent: () => queue.consumeOutboxIntents(), originReconciliation: () => queue.consumeOriginReconciliation(),
+    }[lane]();
+    const iterator = consume[Symbol.asyncIterator]();
+    const next = iterator.next();
+    try {
+      await reading;
+      expect(queue.getConsumerProgress()[lane]).toMatchObject({ phase: "polling", operation: "read", stalledPoll: false });
+      await queue.disconnect();
+      expect(queue.getConsumerProgress()[lane].phase).toBe("stopped");
+      release();
+      expect((await next).done).toBe(true);
+      expect(queue.getConsumerProgress()[lane]).toMatchObject({ phase: "stopped", lastSuccessfulPollAgeMs: null });
+    } finally {
+      release();
+      await queue.disconnect();
+      await next;
+      await iterator.return?.();
+    }
+  });
+
+  it("issues all eight queue gauges together and preserves their individual values", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let calls = 0;
+    const xLen = vi.fn(async () => {
+      const value = ++calls;
+      await gate;
+      return value;
+    });
+    const command = makeClient({ xLen });
+    fakeClients.push(command, ...Array.from({ length: 4 }, () => makeClient()));
+    const queue = new RedisStreamsQueue();
+    await queue.connect();
+    const reading = queue.getMetrics();
+    try {
+      expect(xLen).toHaveBeenCalledTimes(8);
+    } finally {
+      release();
+      try {
+        expect(await reading).toEqual({
+          inboundQueueLength: 1, outboundQueueLength: 2,
+          outboxIntentQueueLength: 3, originReconcileQueueLength: 4,
+          dlqInboundLength: 5, dlqOutboundLength: 6,
+          dlqOutboxIntentLength: 7, dlqOriginReconcileLength: 8,
+        });
+      } finally {
+        await queue.disconnect();
+      }
+    }
   });
 
   it("gives simultaneous queue instances unique consumer identities and respects explicit IDs", async () => {
@@ -235,6 +346,89 @@ describe("RedisStreamsQueue", () => {
       await queue.disconnect();
       vi.useRealTimers();
       sweep.mockRestore();
+    }
+  });
+
+  it("coalesces slow periodic history sweeps and explicit calls without accumulating broker work", async () => {
+    let release!: (result: [number, string]) => void;
+    const gate = new Promise<[number, string]>(resolve => { release = resolve; });
+    const admin = makeClient();
+    fakeClients.push(admin, makeClient(), makeClient(), makeClient(), makeClient());
+    const queue = new RedisStreamsQueue();
+    vi.useFakeTimers();
+    try {
+      await queue.connect();
+      expect(admin.eval).toHaveBeenCalledTimes(4);
+      admin.eval.mockImplementationOnce(() => gate);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(admin.eval).toHaveBeenCalledTimes(5);
+      const sweep = queue.reclaimAcknowledgedHistory();
+      expect(queue.reclaimAcknowledgedHistory()).toBe(sweep);
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(admin.eval).toHaveBeenCalledTimes(5);
+      release([2, ""]);
+      await expect(sweep).resolves.toBe(2);
+      expect(admin.eval).toHaveBeenCalledTimes(8);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(admin.eval).toHaveBeenCalledTimes(12);
+    } finally {
+      release([0, ""]);
+      await queue.disconnect();
+      vi.useRealTimers();
+    }
+  });
+
+  it("fences a late history sweep across disconnect/reopen without clearing the newer flight", async () => {
+    let releaseOld!: (result: [number, string]) => void;
+    let enterOld!: () => void;
+    let releaseNew!: (result: [number, string]) => void;
+    let enterNew!: () => void;
+    const oldGate = new Promise<[number, string]>(resolve => { releaseOld = resolve; });
+    const newGate = new Promise<[number, string]>(resolve => { releaseNew = resolve; });
+    const oldEntered = new Promise<void>(resolve => { enterOld = resolve; });
+    const newEntered = new Promise<void>(resolve => { enterNew = resolve; });
+    const admin = makeClient();
+    fakeClients.push(admin, makeClient(), makeClient(), makeClient(), makeClient());
+    const queue = new RedisStreamsQueue();
+    try {
+      await queue.connect();
+      expect(admin.eval).toHaveBeenCalledTimes(4);
+      admin.eval.mockImplementationOnce(() => { enterOld(); return oldGate; });
+      const old = queue.reclaimAcknowledgedHistory();
+      await oldEntered;
+      await queue.disconnect();
+      await queue.connect();
+      expect(admin.eval).toHaveBeenCalledTimes(9);
+      admin.eval.mockImplementationOnce(() => { enterNew(); return newGate; });
+      const fresh = queue.reclaimAcknowledgedHistory();
+      await newEntered;
+      releaseOld([0, ""]);
+      await old;
+      expect(admin.eval).toHaveBeenCalledTimes(10);
+      expect(queue.reclaimAcknowledgedHistory()).toBe(fresh);
+      releaseNew([0, ""]);
+      await fresh;
+      expect(admin.eval).toHaveBeenCalledTimes(13);
+    } finally {
+      releaseOld([0, ""]);
+      releaseNew([0, ""]);
+      await queue.disconnect();
+    }
+  });
+
+  it("continues other history lanes after an error and allows a subsequent sweep", async () => {
+    const admin = makeClient();
+    fakeClients.push(admin, makeClient(), makeClient(), makeClient(), makeClient());
+    const queue = new RedisStreamsQueue();
+    try {
+      await queue.connect();
+      admin.eval.mockRejectedValueOnce(new Error("fixture broker error"));
+      await expect(queue.reclaimAcknowledgedHistory()).resolves.toBe(0);
+      expect(admin.eval).toHaveBeenCalledTimes(8);
+      await expect(queue.reclaimAcknowledgedHistory()).resolves.toBe(0);
+      expect(admin.eval).toHaveBeenCalledTimes(12);
+    } finally {
+      await queue.disconnect();
     }
   });
 
@@ -409,6 +603,22 @@ describe("RedisStreamsQueue", () => {
     );
 
     await queue.disconnect();
+  });
+
+  it("does not repair a missing consumer group on a read-only pending observation", async () => {
+    const error = new Error("NOGROUP fixture");
+    const admin = makeClient({ xPending: vi.fn().mockRejectedValueOnce(error) });
+    fakeClients.push(admin, makeClient(), makeClient(), makeClient(), makeClient());
+    const queue = new RedisStreamsQueue();
+    try {
+      await queue.connect();
+      admin.xGroupCreate.mockClear();
+      await expect(queue.getPendingCount("outbound", { repairMissingGroup: false })).rejects.toBe(error);
+      expect(admin.xGroupCreate).not.toHaveBeenCalled();
+      expect(admin.xPending).toHaveBeenCalledTimes(1);
+    } finally {
+      await queue.disconnect();
+    }
   });
 
   it("recreates a missing consumer group when checking pending counts", async () => {

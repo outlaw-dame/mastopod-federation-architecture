@@ -5,15 +5,21 @@
  * automatic account rejection.
  */
 export const COMMUNITY_SAFETY_PROFILE = "community-safety-v1";
-export const COMMUNITY_SEMANTIC_PROFILE = "community-safety-v2";
+/** v1's phrases plus the same phrases as hashtags. */
+export const COMMUNITY_HASHTAG_PROFILE = "community-safety-v3";
+/** v2 was v3 plus the phrases matched by meaning, which are retired. Servers that ask for v2 get v3. */
+export const RETIRED_SEMANTIC_PROFILE = "community-safety-v2";
 
-export function resolveMrfBootstrapProfile(value: string | undefined): "standard" | typeof COMMUNITY_SAFETY_PROFILE | typeof COMMUNITY_SEMANTIC_PROFILE {
+export type MrfBootstrapProfile = "standard" | typeof COMMUNITY_SAFETY_PROFILE | typeof COMMUNITY_HASHTAG_PROFILE;
+
+export function resolveMrfBootstrapProfile(value: string | undefined): MrfBootstrapProfile {
   if (value === undefined || value === "standard") return "standard";
-  if (value === COMMUNITY_SAFETY_PROFILE || value === COMMUNITY_SEMANTIC_PROFILE) return value;
+  if (value === COMMUNITY_SAFETY_PROFILE || value === COMMUNITY_HASHTAG_PROFILE) return value;
+  if (value === RETIRED_SEMANTIC_PROFILE) return COMMUNITY_HASHTAG_PROFILE;
   throw Error("Invalid MRF_BOOTSTRAP_PROFILE");
 }
 
-export function communitySafetyKeywordDefaults(semantic = false) {
+export function communitySafetyKeywordDefaults(hashtags = false) {
   const concepts = [
     "anti-black harassment", "antiblack harassment", "white supremacy",
     "misogynoir", "targeted harassment", "death threat",
@@ -21,15 +27,12 @@ export function communitySafetyKeywordDefaults(semantic = false) {
     "normalization of sexual violence", "ableism", "fatphobia",
     "impersonation", "financial scam", "synthetic media", "deepfake",
   ];
+  const rule = (pattern: string) => ({ pattern, protocol: "ap", wholeWord: true, caseSensitive: false });
   return {
-    ...(semantic ? { matchStrategy: "best" } : {}),
-    rules: [...concepts.map(pattern => ({
-      pattern, protocol: "ap", semantic: false, wholeWord: true,
-      caseSensitive: false, similarityThreshold: 0.75,
-    })), ...(semantic ? [
-      ...concepts.map(pattern => ({ pattern, protocol: "ap", semantic: true, wholeWord: false, caseSensitive: false, similarityThreshold: 0.78 })),
-      ...concepts.map(pattern => ({ pattern: "#" + pattern.replace(/[^a-z]/g, ""), protocol: "ap", semantic: false, wholeWord: true, caseSensitive: false, similarityThreshold: 0.75 })),
-    ] : [])],
+    rules: [
+      ...concepts.map(rule),
+      ...(hashtags ? concepts.map(pattern => rule("#" + pattern.replace(/[^a-z]/g, ""))) : []),
+    ],
     minContentLength: 0, action: "label", traceReasons: true,
   };
 }

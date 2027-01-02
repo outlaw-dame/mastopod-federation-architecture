@@ -60,6 +60,32 @@ describe("CanonicalIntentPublisher serialization", () => {
     expect(event.mentions).toEqual(["https://remote.example/users/bob"]);
   });
 
+  it("carries the reply parent and the quoted post so their owners can be notified", () => {
+    const parent = { canonicalObjectId: "p", atUri: "at://did:plc:alice/app.bsky.feed.post/1" };
+    const quoted = { canonicalObjectId: "q", activityPubObjectId: "https://pod.example/alice/data/n1" };
+    const intent = {
+      ...baseIntent("PostCreate"),
+      object: { canonicalObjectId: "post-2", atUri: "at://did:plc:bob/app.bsky.feed.post/2" },
+      inReplyTo: parent,
+      quoteOf: quoted,
+      content: {
+        kind: "note",
+        title: null,
+        summary: null,
+        plaintext: "a reply",
+        html: null,
+        language: "en",
+        blocks: [],
+        facets: [],
+        attachments: [],
+      },
+      warnings: [],
+    } as unknown as CanonicalIntent;
+    const event = serializeCanonicalIntent(intent);
+    expect(event.inReplyTo).toEqual({ canonicalObjectId: "p", atUri: parent.atUri, activityPubObjectId: null, canonicalUrl: null });
+    expect(event.quoteOf).toEqual({ canonicalObjectId: "q", atUri: null, activityPubObjectId: quoted.activityPubObjectId, canonicalUrl: null });
+  });
+
   it("preserves non-public visibility for downstream admissibility checks", () => {
     const intent: CanonicalIntent = {
       ...baseIntent("ReactionAdd"),

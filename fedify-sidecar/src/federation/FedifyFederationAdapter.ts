@@ -1,3 +1,4 @@
+import { parseRetryAfterMs } from "../utils/http-retry-after.js";
 /**
  * FedifyFederationAdapter
  *
@@ -387,31 +388,16 @@ async function readLimitedResponseBody(
   return result;
 }
 
-function parseRetryAfterMs(value: string | string[] | undefined): number | undefined {
-  if (Array.isArray(value)) {
-    return parseRetryAfterMs(value[0]);
-  }
-  if (typeof value !== "string" || value.trim().length === 0) {
-    return undefined;
-  }
-
-  const trimmed = value.trim();
-  const seconds = Number.parseInt(trimmed, 10);
-  if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(seconds * 1000, 12 * 60 * 60 * 1000);
-  }
-
-  const retryAt = Date.parse(trimmed);
-  if (!Number.isFinite(retryAt)) {
-    return undefined;
-  }
-
-  return Math.min(Math.max(retryAt - Date.now(), 0), 12 * 60 * 60 * 1000);
-}
 
 // ---------------------------------------------------------------------------
 // FedifyFederationAdapter
 // ---------------------------------------------------------------------------
+
+/** Shown on the profile of the account that follows relays and creators for this server. */
+export function relayAccountSummary(domain: string): string {
+  return `<p>An automatic account of the server ${domain}. It follows relays and public accounts so that people on this server can see their new public posts, and it never posts or sends messages.</p>`
+    + "<p>To stop it from following you, block it, or put #NoBots in your profile.</p>";
+}
 
 export class FedifyFederationAdapter implements FederationRuntimeAdapter {
   readonly name = "fedify-v2";
@@ -664,6 +650,12 @@ export class FedifyFederationAdapter implements FederationRuntimeAdapter {
           signature: signResult.signedHeaders.signature,
           host: targetUrl.host,
           ...(signResult.signedHeaders.digest ? { digest: signResult.signedHeaders.digest } : {}),
+          ...(signResult.signedHeaders.signatureInput
+            ? { "signature-input": signResult.signedHeaders.signatureInput }
+            : {}),
+          ...(signResult.signedHeaders.contentDigest
+            ? { "content-digest": signResult.signedHeaders.contentDigest }
+            : {}),
           ...(collectionSyncHeader ? { [COLLECTION_SYNC_HEADER]: collectionSyncHeader } : {}),
         },
         body: input.activity,
@@ -863,6 +855,8 @@ ${responseBody}`,
               id: new URL(actorId),
               name: identifier,
               preferredUsername: identifier,
+              // People it follows see this account among their followers: it says what it is and how to be rid of it.
+              ...(identifier === "relay" ? { summary: relayAccountSummary(ctx.data.domain) } : {}),
               inbox: new URL(`https://${ctx.data.domain}/users/${identifier}/inbox`),
               outbox: new URL(`https://${ctx.data.domain}/users/${identifier}/outbox`),
               // Mastodon-dialect relays (Activity-Relay, pub-relay) register a

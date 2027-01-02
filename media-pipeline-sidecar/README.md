@@ -72,7 +72,7 @@ Environment controls:
 - `GIF_AS_VIDEO_ENABLED` (true), `GIF_VIDEO_CRF` (23): our own users' animated GIFs with no transparency are published as a short silent H.264 MP4 (plus the AV1 copy for our apps, no HLS/DASH), marked `presentation: "gif"` so clients autoplay it muted and looping. It is 62–94% smaller than animated WebP and far cheaper to play. GIFs with any transparent pixel, still GIFs and remote GIFs stay animated WebP. Mastodon shows the silent MP4 as "gifv"; Bluesky gets a video embed with `presentation: "gif"`. Misskey and Sharkey show it as an ordinary video.
 - `IMAGE_AVIF_QUALITY` (64), `IMAGE_AVIF_EFFORT` (2): the AVIF copy for our own apps.
 - `ASSET_STORE_COMPRESSION` (true): asset records in Redis are deflated with a built-in dictionary (~75% smaller). Records of either kind are read; `false` writes JSON.
-- `REDPANDA_COMPRESSION` (`gzip`; `zstd`, `none`): compression for media events. Every KafkaJS consumer reads gzip; `zstd` needs Node's built-in zstd and a zstd codec on every consumer.
+- `REDPANDA_COMPRESSION` (`zstd`; `gzip`, `none`): compression for media events. `zstd` needs Node's built-in zstd (it falls back to gzip without it); set `gzip` while any consumer still lacks a zstd decoder.
 - `PDQ_HASH_SERVICE_BASE_URL`: optional PieFed-compatible PDQ hashing service base URL. When set, image jobs call `GET /pdq-hash?image_url=...` and emit raw PDQ hash signals for downstream MRF policy.
 - `PDQ_HASH_SERVICE_BEARER_TOKEN`: optional bearer token sent to the PDQ hash service.
 
@@ -106,6 +106,11 @@ of owners is one object, and the object never changes, so it can be cached for a
   two workers racing on the same hash cannot both write; `S3_CONDITIONAL_WRITES` is `auto` (on for AWS S3 and
   Cloudflare R2), and a provider answering `501` gets one unconditional retry. Transient hand-off objects are never
   conditional.
+- **Uploads from files:** a file up to `MEDIA_UPLOAD_PART_BYTES` (8 MiB, at least 5 MiB) is read into memory and
+  sent whole; a larger one goes as a multipart upload of in-memory parts of that size, four at a time, so memory stays
+  near 32 MiB per upload however big the file is. Cloudflare R2 refuses a PutObject whose body is a file stream
+  (`SignatureDoesNotMatch`), so files are never streamed. A failed multipart upload is aborted. Large files skip the
+  conditional write and rely on the `HEAD` check above.
 
 ## Private media tier
 
@@ -167,15 +172,17 @@ ActivityPub media:
   The body is hashed and must match the path. The sniffed type wins over the declared one, as in the reference PDS, and
   the response returns it. With `x-reject-location-metadata: 1` an image with an EXIF GPS block or a video with
   location atoms is refused (422): ATProto blobs must stay byte-exact, so refusing is the only way to keep a location
-  out of them. Stored at `<sha256>.<ext>`. Limit: `MEDIA_BLOB_MAX_BYTES` (100 MB).
+  out of them. Stored at `<sha256>.<ext>`. Limit: `MEDIA_BLOB_MAX_BYTES` (99 MB, mastodon.social's
+  video limit). A video over `VIDEO_MAX_PIXELS` (4K) or `VIDEO_MAX_FRAME_RATE` (120) is refused (422). The body passes
+  through a scratch file, never whole through memory.
 - `GET /internal/blobs/<sha256>?mimeType=<type>` returns the bytes; `GET .../<sha256>/meta?mimeType=` returns size and
   CDN URL.
 - `POST /internal/blobs/prepare?profile=<p>` (body = source bytes) or `POST /internal/blobs/<sha256>/prepare?profile=<p>
   &mimeType=` stores an ATProto rendition and returns its SHA-256. Profiles follow the app.bsky lexicon limits:
   `post-image` (image/*, 2,000,000 bytes), `external-thumb` (image/*, 1,000,000), `profile-image` (PNG or JPEG,
   1,000,000), `post-video` (MP4, 300 MB). An image that fits is the pipeline's own canonical WebP, so ActivityPub and
-  ATProto publish the same bytes; otherwise it is downscaled with the same privacy processing. Video is remuxed (or
-  transcoded) to MP4 without container metadata.
+  ATProto publish the same bytes; otherwise it is downscaled with the same privacy processing. H.264 video is
+  remuxed, and HEVC and anything else is transcoded to H.264 at up to 1080p, as MP4 without container metadata.
 - `DELETE /internal/blobs/<sha256>?mimeType=` deletes the object unless a canonical media asset uses the same SHA-256.
 - `POST /internal/blobs/<sha256>/quarantine?mimeType=` and `/unquarantine` move the object to the private store
   (`private/quarantine/...`) and back, for takedowns. The CDN may still hold a cached copy: purge it separately.
@@ -194,13 +201,24 @@ pipeline's processed copy. See `docs/architecture/canonical-media-asset.md` sect
   410 after a takedown; 404 for a link this service did not sign.
 - `POST /internal/remote-media/links` `{"urls": [...]}` returns signed proxy links.
 - `POST /internal/remote-media/block` and `/unblock` `{"sourceUrl"?, "sha256"?, "reason"?}`.
+- `POST /internal/remote-media/refresh` `{"items": [{"url", "account"?}]}` (up to 8): a remote profile's
+  avatar and banner when the profile changed or one of our accounts followed it. Fetched now, or again
+  when the copy is older than `REMOTE_MEDIA_REFRESH_MIN_AGE_SECONDS` (default 600), so the first view
+  doesn't wait and a replaced image is picked up.
+- `REMOTE_MEDIA_REVALIDATE_HOURS` (default 168): a view of a copy older than this still gets the copy, and
+  the source is fetched again in the background (once an hour per source at most). New bytes at the same
+  address replace the copy, and the old bytes are removed once nothing else holds them.
 - `REMOTE_MEDIA_RETENTION_DAYS` (default 45): media not viewed for that long is dropped and fetched again
   on the next view. Bytes a local account also holds are kept.
+- `REMOTE_MEDIA_MAX_BYTES` (default 53687091200, 50 GiB; 0 for no limit): when remote media takes more than this
+  together, the files viewed longest ago are dropped sooner, down to 90% of it. Files viewed in the last six hours stay.
+  A whole number of bytes; anything else means the default.
 - Settings: `MEDIA_PROXY_SECRET` (enables the proxy and the eviction timer), `MEDIA_PROXY_PUBLIC_BASE_URL`.
 
 ## Production hardening defaults
 
 - Stream payloads carry object references instead of inline media bytes.
+- Other servers' videos are cached as they are, with a poster: no smaller MP4s, HLS, DASH or AV1 are made of them, as the proxy only ever serves the original.
 - Fetch workers spool remote media to local scratch disk and upload transient objects by stream instead of buffering large payloads wholly in memory.
 - Retryable worker failures are rescheduled through Redis with bounded exponential backoff before falling through to DLQ.
 - Worker scratch directories are pruned opportunistically so stale crash leftovers do not accumulate forever on disk.
