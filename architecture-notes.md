@@ -26,7 +26,7 @@ Core Services:
 - **RelayService**: Manages relay subscriptions (Buzz Relay, etc.)
 
 ### TIER 3 (Full - Optional)
-- **Stream2**: Remote public activities from relays
+- **Stream2**: Remote public activities from relays. Written only when something reads it; the firehose has them all
 - **Firehose Merger**: Combines Stream1 + Stream2
 - **OpenSearch**: Activity index for feeds/search
 - **Tombstones**: Critical for delete/update semantics

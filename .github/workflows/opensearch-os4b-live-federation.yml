@@ -166,7 +166,7 @@ jobs:
             REDPANDA_BROKERS=127.0.0.1:19092 \
             REDPANDA_ENFORCE_TOPIC_GOVERNANCE=false \
             REDPANDA_COMPRESSION=zstd REDPANDA_ZSTD_LEVEL=1 \
-            STREAM1_TOPIC=ap.stream1.local-public.v1 STREAM2_TOPIC=ap.stream2.remote-public.v1 \
+            STREAM1_TOPIC=ap.stream1.local-public.v1 STREAM2_TOPIC=ap.stream2.remote-public.v1 AP_STREAM2_ENABLED=true \
             FIREHOSE_TOPIC=ap.firehose.v1 TOMBSTONE_TOPIC=ap.tombstones.v1 \
             REDPANDA_FIREHOSE_TOPIC=ap.firehose.v1 REDPANDA_TOMBSTONE_TOPIC=ap.tombstones.v1 \
             SEARCH_INDEXER_DLQ_TOPIC=ap.firehose.dlq.v1 SEARCH_INDEXER_MAX_BATCH_SIZE=100 \

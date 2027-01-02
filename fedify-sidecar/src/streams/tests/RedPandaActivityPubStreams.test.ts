@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { CompressionTypes } from "kafkajs";
 import {
+  createRedPandaProducer,
   RedPandaProducer,
   type ActivityEvent,
   type RedPandaConfig,
@@ -31,8 +32,8 @@ const config: RedPandaConfig = {
   lingerMs: 5,
 };
 
-function makeProducer() {
-  const producer = new RedPandaProducer(config) as any;
+function makeProducer(overrides: Partial<RedPandaConfig> = {}) {
+  const producer = new RedPandaProducer({ ...config, ...overrides }) as any;
   const sendBatch = vi.fn(async (_input: TopicMessageBatch) => undefined);
   const send = vi.fn(async (_input: TopicSend) => undefined);
   producer.producer = { sendBatch, send };
@@ -144,6 +145,28 @@ describe("ActivityPub RedPanda stream semantics", () => {
     const payload = JSON.parse(requireFirstMessage(stream2).value);
     expect(payload.origin).toBe("remote");
     expect(payload.activity.id).toBe("https://remote.example/bob/activities/1");
+  });
+
+  it("publishes a remote public event once where nothing reads Stream2", async () => {
+    const { producer, sendBatch } = makeProducer({ stream2Enabled: false });
+
+    await producer.publishToStream2(remoteEvent());
+
+    const call = requireFirstCall(sendBatch.mock.calls, "sendBatch");
+    expect(call.topicMessages.map(entry => entry.topic)).toEqual([config.firehoseTopic]);
+  });
+
+  it("writes Stream2 only for its readers", () => {
+    const enabled = () => (createRedPandaProducer() as unknown as { config: RedPandaConfig }).config.stream2Enabled;
+    vi.stubEnv("ENABLE_PUBLIC_FEED_STREAMS", "");
+    vi.stubEnv("AP_STREAM2_ENABLED", "");
+    try {
+      expect(enabled()).toBe(false);
+      vi.stubEnv("ENABLE_PUBLIC_FEED_STREAMS", "true");
+      expect(enabled()).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("keeps tombstones separate from the AP firehose", async () => {

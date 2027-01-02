@@ -2783,7 +2783,8 @@ export class InboundWorker {
       const sent = relayHydrated?.activity ?? activity;
       await this.forwardToMemory(sent, {
         requestId: envelope.envelopeId,
-        source: verifiedActorUri,
+        // Memory takes this address for the relay that passed the post on: a person's own boost is not that.
+        source: this.isSubscribedRelayActor(verifiedActorUri) ? verifiedActorUri : "sidecar-actor",
         counts: relayHydrated ? readOriginEngagementCounts((relayHydrated.activity as Record<string, unknown>)?.["object"]) : null,
       });
     }

@@ -57,8 +57,8 @@ export interface FetchAdmissionLimits {
 
 export type FetchAdmission = 'ok' | 'host-rate' | 'global-rate' | 'recently-failed';
 
-/** Deletes an asset's bytes and record if no local account holds it. */
-export type RemoteAssetRemover = (sha256: string) => Promise<void>;
+/** Deletes an asset's bytes and record if no local account holds it. Resolves to false when it has to be tried again. */
+export type RemoteAssetRemover = (sha256: string) => Promise<boolean | void>;
 
 export interface RemoteMediaCacheOptions {
   /** Whether the provider blocks this server (remote/federationBlocks.ts). */
@@ -149,7 +149,7 @@ export class RemoteMediaCache {
     const id = remoteSourceId(sourceUrl);
     if (await this.isBlocked(sourceUrl, sha256)) {
       await this.store.del(this.key('fetching', id));
-      if (remover && (await this.store.sCard(this.key('sources', sha256))) === 0) await remover(sha256);
+      if (remover && (await this.store.sCard(this.key('sources', sha256))) === 0) await this.remove(sha256, remover);
       return;
     }
     const previous = await this.lookup(sourceUrl);
@@ -219,7 +219,37 @@ export class RemoteMediaCache {
     if ((await this.store.sCard(this.key('sources', sha256))) > 0) return;
     const size = Number(await this.store.hGet(this.key('sizes'), sha256)) || 0;
     if ((await this.store.hDel(this.key('sizes'), sha256)) > 0 && size > 0) await this.store.incrBy(this.key('bytes'), -size);
-    await remover(sha256);
+    await this.remove(sha256, remover);
+  }
+
+  /**
+   * Nothing points to these bytes any more, so a removal that doesn't go through (an upload of the same bytes holds
+   * them, or storage didn't answer) is noted first, or they would stay in storage for good.
+   */
+  private async remove(sha256: string, remover: RemoteAssetRemover): Promise<void> {
+    await this.store.zAdd(this.key('removals'), [{ score: this.now(), value: sha256 }]);
+    if ((await remover(sha256)) !== false) await this.store.zRem(this.key('removals'), sha256);
+  }
+
+  /** Tries removals again that didn't go through. Returns how many are done. */
+  async retryRemovals(remover: RemoteAssetRemover, limit = 100): Promise<number> {
+    const due = await this.store.zRangeByScore(this.key('removals'), '-inf', this.now(), { LIMIT: { offset: 0, count: limit } });
+    let done = 0;
+    for (const sha256 of due) {
+      // Someone viewed it since, and it was fetched again.
+      if ((await this.store.sCard(this.key('sources', sha256))) > 0) {
+        await this.store.zRem(this.key('removals'), sha256);
+        continue;
+      }
+      // One that fails goes to the back, so that it can't hold up the others.
+      if ((await remover(sha256).catch(() => false)) === false) {
+        await this.store.zAdd(this.key('removals'), [{ score: this.now(), value: sha256 }]);
+        continue;
+      }
+      await this.store.zRem(this.key('removals'), sha256);
+      done += 1;
+    }
+    return done;
   }
 
   /** How long ago a cached copy was fetched, in ms (Infinity when the date is unreadable). */

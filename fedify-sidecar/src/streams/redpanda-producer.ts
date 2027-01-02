@@ -30,6 +30,8 @@ export interface RedPandaConfig {
   // Topic names
   stream1Topic: string;  // Local public activities
   stream2Topic: string;  // Remote public activities
+  /** False leaves Stream2 out: everything in it is in the firehose as well. */
+  stream2Enabled?: boolean;
   firehoseTopic: string; // Combined
   tombstoneTopic: string; // Deletes (compacted)
   
@@ -249,7 +251,7 @@ export class RedPandaProducer {
   }
 
   /**
-   * Publish a remote public activity to Stream2
+   * Publish a remote public activity to the firehose, and to Stream2 where something reads it
    */
   async publishToStream2(event: ActivityEvent): Promise<void> {
     const activity = event.activity;
@@ -279,7 +281,7 @@ export class RedPandaProducer {
 
     await this.producer.sendBatch({
       topicMessages: [
-        { topic: this.config.stream2Topic, messages: [message] },
+        ...(this.config.stream2Enabled === false ? [] : [{ topic: this.config.stream2Topic, messages: [message] }]),
         { topic: this.config.firehoseTopic, messages: [message] },
       ],
       compression: this.config.compressionType,
@@ -456,6 +458,9 @@ export function createRedPandaProducer(overrides?: Partial<RedPandaConfig>): Red
     // is an alias kept for backwards-compat — prefer the shared name.
     stream1Topic: process.env["STREAM1_TOPIC"] || process.env["REDPANDA_STREAM1_TOPIC"] || "ap.stream1.local-public.v1",
     stream2Topic: process.env["STREAM2_TOPIC"] || process.env["REDPANDA_STREAM2_TOPIC"] || "ap.stream2.remote-public.v1",
+    // Its readers are the in-process feed streams, off by default; without them it is a second copy of the firehose.
+    stream2Enabled: [process.env["ENABLE_PUBLIC_FEED_STREAMS"], process.env["AP_STREAM2_ENABLED"]]
+      .some((value) => /^(true|1|on|yes)$/i.test(value ?? "")),
     firehoseTopic: process.env["FIREHOSE_TOPIC"] || process.env["REDPANDA_FIREHOSE_TOPIC"] || "ap.firehose.v1",
     tombstoneTopic: process.env["TOMBSTONE_TOPIC"] || process.env["REDPANDA_TOMBSTONE_TOPIC"] || "ap.tombstones.v1",
     compressionType,
