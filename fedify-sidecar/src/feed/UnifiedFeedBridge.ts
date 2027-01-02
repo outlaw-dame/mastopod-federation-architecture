@@ -34,6 +34,7 @@ import { createHash } from "node:crypto";
 import { verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import { MANUAL_RESOLVE_COMMIT_POLICY } from "../streams/kafka-commit-policy.js";
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
+import { followReader } from "../streams/StreamReaderWatch.js";
 import { logger } from "../utils/logger.js";
 import type { DurableStreamSubscriptionService } from "./DurableStreamSubscriptionService.js";
 import type { StreamEnvelope } from "./DurableStreamContracts.js";
@@ -232,12 +233,12 @@ export class UnifiedFeedBridge {
     topic: string,
     handler: (parsed: unknown, partition: number, offset: string) => Promise<void>,
   ): Promise<void> {
-    const consumer = this.kafka.consumer({
+    const consumer = followReader(groupId, this.kafka.consumer({
       groupId,
       sessionTimeout: 30_000,
       heartbeatInterval: 3_000,
       allowAutoTopicCreation: false,
-    });
+    }));
 
     await consumer.connect();
     await consumer.subscribe({ topic, fromBeginning: false });

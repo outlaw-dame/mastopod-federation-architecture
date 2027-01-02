@@ -20,6 +20,7 @@
  * Stories go to the Pod the same way (stories/StoriesToPod), with a `forwarder` of their own.
  */
 import { type Consumer, type EachBatchPayload, Kafka, logLevel } from "kafkajs";
+import { followReader } from "../../streams/StreamReaderWatch.js";
 import { type MemoryApWebhookConfig, resolveMemoryApWebhookConfig } from "../../delivery/memory-ap-webhook-config.js";
 import { ensureRedpandaCompressionCodec } from "../../streams/kafka-compression.js";
 import type { AtCommitV1 } from "../events/AtRepoEvents.js";
@@ -132,7 +133,7 @@ export class AtIngressToMemory {
     const client = this.config.to?.clientId ?? `${this.config.select ? "own-at" : "at"}-to-memory`;
     const kafka = new Kafka({ clientId: `${this.config.clientId}-${client}`, brokers: this.config.brokers, logLevel: logLevel.WARN });
     // Retries go on for as long as Memory can't be reached.
-    const consumer = kafka.consumer({ groupId: this.config.groupId, allowAutoTopicCreation: false, sessionTimeout: 90_000, retry: { retries: 8, restartOnFailure: async () => true } });
+    const consumer = followReader(this.config.groupId, kafka.consumer({ groupId: this.config.groupId, allowAutoTopicCreation: false, sessionTimeout: 90_000, retry: { retries: 8, restartOnFailure: async () => true } }));
     this.consumer = consumer;
     await consumer.connect();
     await consumer.subscribe({ topic: this.config.topic, fromBeginning: true });

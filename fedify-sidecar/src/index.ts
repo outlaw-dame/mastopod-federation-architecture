@@ -81,6 +81,7 @@ import {
   OriginReconciliationWorker,
 } from "./delivery/origin-reconciliation-worker.js";
 import { logger } from "./utils/logger.js";
+import { operatorAlertToPod, startStreamReaderWatch, type StreamReaderWatch } from "./streams/StreamReaderWatch.js";
 import type { ApReader } from "./discovery/AccountConsent.js";
 import type { ProfileScreen } from "./discovery/AccountProfiles.js";
 import { createDiscovery, discoveryAppView, outsideList } from "./discovery/createDiscovery.js";
@@ -1021,6 +1022,8 @@ let ownAtPostsToMemory: AtIngressToMemory | null = null;
 let stories: StoriesToPod | null = null;
 let storyConsumers: AtIngressToMemory[] = [];
 let samePostsToMemory: SamePostsToMemory | null = null;
+/** Tells the operator when a reader of Redpanda stops (REDPANDA_READER_ALERTS=false turns it off). */
+let streamReaderWatch: StreamReaderWatch | null = null;
 let fep3ab2Runtime: Fep3ab2Runtime | null = null;
 let entrywayPostgres: Awaited<ReturnType<typeof openEntrywayPostgres>> | null = null;
 let entrywayRecoveryWorker: EntrywayRecoveryWorker | null = null;
@@ -6162,6 +6165,21 @@ async function main() {
     await app.listen({ port: config.port, host: config.host });
     if (shutdownState.active) return;
 
+    if (process.env["REDPANDA_READER_ALERTS"] !== "false") {
+      const alertRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
+      alertRedis.on("error", (err: Error) => logger.error("Reader alert Redis error", { error: err.message }));
+      const podUrl = process.env["ACTIVITYPODS_URL"];
+      const token = process.env["ACTIVITYPODS_TOKEN"];
+      streamReaderWatch = startStreamReaderWatch({
+        brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092").split(",").map((broker) => broker.trim()).filter(Boolean),
+        clientId: process.env["REDPANDA_CLIENT_ID"] || "fedify-sidecar",
+        store: alertRedis,
+        alert: podUrl && token ? operatorAlertToPod({ podUrl, token }) : async () => false,
+        logger,
+        onLag: (labels, waiting) => promMetrics.streamLag.set(labels, waiting),
+      });
+    }
+
     // XRPC is listening: relays may be asked to crawl once the sequencer answers.
     startRelayCrawl?.();
 
@@ -6239,6 +6257,8 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
   }, 30000);
 
   try {
+    // First, so that readers stopping below aren't taken for stuck ones.
+    streamReaderWatch?.stop();
     await federationTraffic?.stop();
 
     // Stop relay subscription service

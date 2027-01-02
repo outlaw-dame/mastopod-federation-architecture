@@ -5,6 +5,7 @@
  * again rather than lost.
  */
 import { Kafka, logLevel, type Admin, type Consumer, type Producer, type SASLOptions } from "kafkajs";
+import { followReader } from "../../streams/StreamReaderWatch.js";
 import { ensureRedpandaCompressionCodec } from "../../streams/kafka-compression.js";
 import { logger } from "../../utils/logger.js";
 import { PUBLIC_STREAM_NAMES, toPublicRecord, type PublicStreamName, type PublicStreamRecord } from "../catalog.js";
@@ -39,7 +40,7 @@ export class PublicFirehoseMirror {
   ) {
     this.compression = ensureRedpandaCompressionCodec(process.env["REDPANDA_COMPRESSION"] ?? "zstd");
     const source = new Kafka({ clientId: "fedify-public-firehose-mirror", brokers: internal.brokers, logLevel: logLevel.WARN, retry: { initialRetryTime: 200, retries: 8 } });
-    this.consumer = source.consumer({ groupId: config.mirrorGroupId, sessionTimeout: 30_000, heartbeatInterval: 3_000 });
+    this.consumer = followReader(config.mirrorGroupId, source.consumer({ groupId: config.mirrorGroupId, sessionTimeout: 30_000, heartbeatInterval: 3_000 }));
     const target = publicBrokerClient(config, "fedify-public-firehose-writer");
     this.producer = target.producer({ idempotent: true, maxInFlightRequests: 1, allowAutoTopicCreation: false });
     this.admin = target.admin();

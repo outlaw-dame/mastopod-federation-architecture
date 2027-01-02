@@ -1,5 +1,6 @@
 import { MANUAL_RESOLVE_COMMIT_POLICY } from "../../streams/kafka-commit-policy.js";
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
+import { followReader } from "../../streams/StreamReaderWatch.js";
 import type { AtFirehoseRawEnvelope } from "./AtIngressEvents.js";
 import type { AtFirehoseConsumer, AtFirehoseSource } from "./AtFirehoseConsumer.js";
 import type { AtRelaySelector } from "./AtRelaySelector.js";
@@ -438,14 +439,14 @@ function buildKafkaConsumerFactory(
     },
   });
 
-  return (groupId: string) => kafka.consumer({
+  return (groupId: string) => followReader(groupId, kafka.consumer({
     groupId,
     allowAutoTopicCreation: false,
     // KafkaJS defaults to a 1 MiB partition fetch. A legitimate 5 MiB
     // CBOR frame expands to ~6.67 MiB inside the raw JSON envelope.
     maxBytesPerPartition: AT_SYNC_RAW_FETCH_BYTES_PER_PARTITION,
     maxBytes: AT_SYNC_RAW_FETCH_BYTES,
-  });
+  }));
 }
 
 function readMessageValue(value: Buffer | Uint8Array | null): string | null {

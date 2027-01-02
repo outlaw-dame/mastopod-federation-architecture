@@ -6,6 +6,7 @@
  * subscriber on any replica sees every record.
  */
 import { Kafka, logLevel, type Consumer } from "kafkajs";
+import { followReader } from "../streams/StreamReaderWatch.js";
 import { ensureRedpandaCompressionCodec } from "../streams/kafka-compression.js";
 import { logger } from "../utils/logger.js";
 import { toPublicRecord, type PublicStreamName } from "./catalog.js";
@@ -31,7 +32,7 @@ export class PublicStreamWriter {
   constructor(private readonly buffer: PublicStreamBuffer, private readonly options: PublicStreamWriterOptions) {
     ensureRedpandaCompressionCodec(process.env["REDPANDA_COMPRESSION"] ?? "zstd");
     const kafka = new Kafka({ clientId: "fedify-public-streams-writer", brokers: options.brokers, logLevel: logLevel.WARN, retry: { initialRetryTime: 200, retries: 8 } });
-    this.consumer = kafka.consumer({ groupId: options.groupId, sessionTimeout: 30_000, heartbeatInterval: 3_000 });
+    this.consumer = followReader(options.groupId, kafka.consumer({ groupId: options.groupId, sessionTimeout: 30_000, heartbeatInterval: 3_000 }));
     for (const [stream, topic] of Object.entries(options.topics) as Array<[PublicStreamName, string | undefined]>) {
       if (topic) this.topicToStream.set(topic, stream);
     }
