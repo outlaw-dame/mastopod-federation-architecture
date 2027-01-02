@@ -19,6 +19,7 @@ import {
   type AtIngressRelevancePolicy,
 } from "./AtIngressRelevancePolicy.js";
 import type { RelayFeedCounts } from "../../discovery/RelayFeedCounts.js";
+import type { LikedTogether } from "../../discovery/LikedTogether.js";
 import type { RelayPostCounts } from "../../discovery/RelayPostCounts.js";
 import type { RelayTagCounts } from "../../discovery/RelayTagCounts.js";
 import type { RelayLinkCounts } from "../../discovery/RelayLinkCounts.js";
@@ -81,6 +82,8 @@ export interface AtExternalFirehoseBootstrapOptions {
   feedCounts?: Pick<RelayFeedCounts, "observe">;
   /** Counts the web pages posts link to and remembers where those posts are. Works where the prefilter runs. */
   links?: { counts: Pick<RelayLinkCounts, "observe">; posts: Pick<RelayTagPosts, "observe"> };
+  /** Finds videos the same people like, for Clips. Works where the prefilter runs. */
+  likedTogether?: Pick<LikedTogether, "observe">;
   /**
    * Drop irrelevant frames before the raw topic instead of after it. On unless
    * false; has no effect when every frame is relevant (AT_INGRESS_RELEVANCE=all).
@@ -170,7 +173,7 @@ export function buildAtExternalFirehoseBootstrap(
   let gapRecovery: AtIngressGapRecovery | null = null;
   const relevancePolicy = options.relevancePolicy ?? new AcceptAllAtIngressRelevancePolicy();
   const prefilter = options.prefilter !== false && relevancePolicy.mode !== "all"
-    ? new RelevanceAtFirehosePrefilter(relevancePolicy, undefined, undefined, options.tagCounts, options.postCounts, options.tagPosts, options.feedCounts, options.links)
+    ? new RelevanceAtFirehosePrefilter(relevancePolicy, undefined, undefined, options.tagCounts, options.postCounts, options.tagPosts, options.feedCounts, options.links, options.likedTogether)
     : undefined;
   const firehoseConsumer = new DefaultAtFirehoseConsumer(
     decoder,

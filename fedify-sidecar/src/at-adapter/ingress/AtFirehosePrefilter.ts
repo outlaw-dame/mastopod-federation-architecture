@@ -18,6 +18,7 @@ import { metrics } from '../../metrics/index.js';
 import type { AtFirehoseEventType } from './AtIngressEvents.js';
 import { hasLikeCreateOp, type RelayFeedCounts } from '../../discovery/RelayFeedCounts.js';
 import { hasEngagementCreateOp, type RelayPostCounts } from '../../discovery/RelayPostCounts.js';
+import type { LikedTogether } from '../../discovery/LikedTogether.js';
 import type { RelayTagCounts } from '../../discovery/RelayTagCounts.js';
 import type { RelayLinkCounts } from '../../discovery/RelayLinkCounts.js';
 import type { RelayTagPosts } from '../../discovery/RelayTagPosts.js';
@@ -57,12 +58,14 @@ export class RelevanceAtFirehosePrefilter implements AtFirehosePrefilter {
     private readonly feedCounts?: Pick<RelayFeedCounts, 'observe'>,
     /** Counts who links to which web page, and remembers where those posts are (discovery/RelayLinkCounts). */
     private readonly links?: { counts: Pick<RelayLinkCounts, 'observe'>; posts: Pick<RelayTagPosts, 'observe'> },
+    /** Finds videos the same people like, for Clips (discovery/LikedTogether). */
+    private readonly likedTogether?: Pick<LikedTogether, 'observe'>,
   ) {}
 
   async classify(frame: PrefilterFrame): Promise<AtIngressRelevanceDecision | null> {
     if (!frame.did) return null;
     try {
-      if ((this.tagCounts || this.postCounts || this.tagPosts || this.feedCounts || this.links) && frame.eventType === '#commit') {
+      if ((this.tagCounts || this.postCounts || this.tagPosts || this.feedCounts || this.links || this.likedTogether) && frame.eventType === '#commit') {
         const body = frame.body as Record<string, unknown> | null;
         if ((this.tagCounts || this.tagPosts || this.links) && hasPostCreateOp(body?.['ops'])) {
           this.tagCounts?.observe(frame.did, body?.['blocks']);
@@ -72,6 +75,7 @@ export class RelevanceAtFirehosePrefilter implements AtFirehosePrefilter {
         }
         if (this.postCounts && hasEngagementCreateOp(body?.['ops'])) this.postCounts.observe(frame.did, body?.['blocks']);
         if (this.feedCounts && hasLikeCreateOp(body?.['ops'])) this.feedCounts.observe(frame.did, body?.['blocks']);
+        this.likedTogether?.observe(frame.did, body?.['blocks'], body?.['ops']);
       }
       return await this.policy.classifyFrame({
         eventType: frame.eventType, did: frame.did, body: frame.body, peek: true,
