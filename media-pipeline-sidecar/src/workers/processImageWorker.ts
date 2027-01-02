@@ -35,6 +35,7 @@ runSecureWorker({
   handler: async (message) => {
     const transientKey = message.sourceObjectKey || '';
     let scratchDir: string | undefined;
+    const startedAt = Date.now();
 
     try {
       const visibility = normalizeVisibility(message.visibility);
@@ -50,6 +51,7 @@ runSecureWorker({
               scratchDir = dir;
             })
           : await processInlineImage(message.bytesBase64 || '', options);
+      const convertedAt = Date.now();
       const blurPreview = await generateBlurPreview(processed.buffer);
       const fileHash = sha256(processed.buffer);
       // A takedown can name the processed bytes (assets are keyed by them):
@@ -58,9 +60,13 @@ runSecureWorker({
       // Same bytes may be under removal as unviewed remote media: wait it out.
       if (!isRemoteOwner(message.ownerId)) await pinAssetForWriteBestEffort(redis as unknown as AssetGcStore, fileHash);
       const existingSignals = message.visibility === 'public' ? parseSafetySignals(message.signals) : [];
-      const localSignals = await reviewPublicImage(processed.buffer, message.visibility === 'public' ? 'public' : 'private');
+      // The review only reports what it finds, it holds nothing back, and it
+      // takes one picture at a time: the copies are stored meanwhile, so that
+      // pictures in line for it don't wait for both. It never throws.
+      const reviewing = reviewPublicImage(processed.buffer, message.visibility === 'public' ? 'public' : 'private');
 
       if (!shouldUploadDerivatives(visibility)) {
+        const localSignals = await reviewing;
         // No private store: private media never leaves the pod. The pipeline
         // still extracts metadata and safety signals; the pod keeps serving
         // the original behind its own access check.
@@ -83,7 +89,8 @@ runSecureWorker({
       }
 
       const layout = mediaObjectLayout(fileHash, visibility);
-      const [original, preview, thumbnail, avif] = await Promise.all([
+      const [localSignals, original, preview, thumbnail, avif] = await Promise.all([
+        reviewing,
         uploadToFilebase({
           key: layout.original('webp'),
           body: processed.buffer,
@@ -114,6 +121,9 @@ runSecureWorker({
             })
           : Promise.resolve(null)
       ]);
+
+      // Of no one picture or person: only where the time goes.
+      logger.info({ convertMs: convertedAt - startedAt, storeAndReviewMs: Date.now() - convertedAt, bytes: processed.buffer.byteLength }, 'image-steps');
 
       const canonicalUrl = buildMediaObjectUrl(original.key);
       const contentSignals = await runSafetyAdapters(safetyAdapters, {
