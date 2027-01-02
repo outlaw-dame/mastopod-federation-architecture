@@ -8,22 +8,21 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   PYTHONUNBUFFERED: '1'
 
 jobs:
-  cloudflare:
+  score-now:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - run: |
-          pip install -q pillow
-          curl -sfL --retry 3 -o "$RUNNER_TEMP/w.tsv" https://huggingface.co/datasets/moonshotai/WorldVQA/resolve/main/WorldVQA.tsv
-          python3 trials/outside-ai/cloudflare.py "$RUNNER_TEMP/w.tsv"
-        env: { CF_KEY: '${{ secrets.CLOUDFLARE_AI_WORKERS }}', CF_ACCOUNT: '${{ secrets.CLOUDFLARE_ACCOUNT_ID }}' }
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: 'g-cf', path: 'cf.json', retention-days: 3 }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - uses: actions/download-artifact@v4
+        with: { pattern: 't-*', path: out, run-id: 53217681695, github-token: '${{ github.token }}' }
+      - run: pip install unbabel-comet --extra-index-url https://download.pytorch.org/whl/cpu 2>&1 | tail -3
+      - run: python3 trials/outside-ai/judge_translations.py 2>err.txt || { tail -30 err.txt; exit 1; }
