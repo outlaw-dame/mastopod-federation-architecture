@@ -594,6 +594,17 @@ test('a video whose reader went on is left out when its turn comes, and one stil
     assert.ok((await readers()) > 500);
   }
 
+  // The visual review asks for one that a reader started and left: it is wanted before it is looked for.
+  await redis.del(wanted);
+  const asked = await fetch(`${baseUrl}/internal/remote-media/links`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ items: [{ url: source, kind: 'video', fetch: true }] })
+  });
+  assert.equal(asked.status, 200);
+  assert.ok((await readers()) > 500);
+  assert.equal(await leaveOutUnwanted(job), false);
+
   // Gone while waiting: wanted no longer than that.
   await redis.del(wanted);
   const leaving = new AbortController();

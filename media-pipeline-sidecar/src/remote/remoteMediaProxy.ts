@@ -603,8 +603,9 @@ async function remoteFile(sourceUrl: string, isVideo: boolean, fetchNow: boolean
     if ((await remote.recentlyFailed(sourceUrl)) || (await remote.isBlocked(sourceUrl, entry?.sha256))) return { state: 'failed' };
     // Asked again and again while it is on its way: only the first counts against the remote host's limit.
     if (fetchNow) {
-      if (await remote.isFetching(sourceUrl)) await remote.keepWanted(sourceUrl, WANTED_ANYWAY_SECONDS);
-      else await startRemoteFetch(remote, sourceUrl, { refetch: false });
+      // First, so that one being given up just now is either kept or seen to be gone.
+      await remote.keepWanted(sourceUrl, WANTED_ANYWAY_SECONDS);
+      if (!(await remote.isFetching(sourceUrl))) await startRemoteFetch(remote, sourceUrl, { refetch: false });
     }
     return {};
   } catch {
