@@ -1,6 +1,6 @@
 /**
  * The process that runs EmbeddingGemma 2 (topic-model/worker.mjs), shared by what asks it things: the topics of
- * posts on Explore (TopicModel.ts), which headlines tell the same story (SameStory.ts), the sense of filtered words
+ * posts on Explore (TopicModel.ts), what posts mean (PostMeanings.ts), which headlines tell the same story (SameStory.ts), the sense of filtered words
  * (content-terms/TermSense.ts) and which posts look harmful (content-terms/HarmCheck.ts).
  *
  * The model runs in a process of its own: it would hold this one up for about a tenth of a second per post, and it
@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 
 const IDLE_MS = 5 * 60 * 1000;
 
-export interface ModelRequest { texts: string[]; picture?: string; about?: "sense" | "event" | "harm" }
+export interface ModelRequest { texts: string[]; picture?: string; about?: "sense" | "event" | "harm" | "meaning" }
 
 export interface TopicProcess {
   send(message: ModelRequest & { id: number }): void;

@@ -30,6 +30,7 @@
  *
  * POST /internal/discovery/trending-links — web pages many people share now on both networks (TrendingLinks).
  * POST /internal/discovery/same-story — which of some web pages are about the same event, by their headlines (SameStory).
+ * POST /internal/discovery/meanings — what public posts mean, as numbers to compare (PostMeanings).
  * POST /internal/discovery/link-posts — finds the posts about a web page and takes them in (LinkPosts).
  * POST /internal/discovery/popular-posts — popular posts on both networks, ranked together (PopularPosts).
  *
@@ -67,6 +68,7 @@ import { MAX_POPULAR } from "./PopularPosts.js";
 import { MAX_TRENDS } from "./Trending.js";
 import { MAX_LINKS } from "./TrendingLinks.js";
 import { type Headline, MAX_HEADLINE, MAX_STORY_PAGES, MAX_SUBJECTS, type Subject } from "./SameStory.js";
+import { MAX_MEANING_TEXT, MAX_MEANINGS, type PostWords } from "./PostMeanings.js";
 import { pageOf } from "./SharedLinks.js";
 import { MAX_WARM_TAGS, tagToOpen } from "./TagPosts.js";
 import { MAX_FEED_INFO, MAX_FEED_PEOPLE, MAX_FEED_SEARCH, MAX_FEED_TAGS, MAX_FEEDS } from "./FeedDirectory.js";
@@ -121,6 +123,11 @@ function jsonBody(req: FastifyRequest): Record<string, unknown> {
 /** Whether the request carries the sidecar token as a Bearer credential (compared in constant time). */
 export function bearerAuthorized(req: FastifyRequest, token: string): boolean {
   return authorized(req, token);
+}
+
+function isPostWords(value: unknown): value is PostWords {
+  const { text, author } = (value ?? {}) as Record<string, unknown>;
+  return typeof text === "string" && text.length <= MAX_MEANING_TEXT && typeof author === "string" && (HTTPS_ACTOR.test(author) || DID.test(author));
 }
 
 function authorized(req: FastifyRequest, token: string): boolean {
@@ -343,6 +350,22 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
       return reply.code(400).send({ error: "invalid_request", message: `send up to ${MAX_STORY_PAGES} pages with url and title` });
     }
     return suggestions.sameStory.group(pages);
+  });
+
+  /**
+   * POST /internal/discovery/meanings { posts: [{ text, author }] } → { meanings: [{ numbers, category } | null], complete }, in
+   * that order. Public posts only, and never who asks. null: not read yet, or not to be read. Not complete while some
+   * are still being read: ask again.
+   */
+  app.post("/internal/discovery/meanings", { bodyLimit: 1024 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    if (!suggestions.meanings) return reply.code(503).send({ error: "unavailable" });
+    const { posts } = jsonBody(req);
+    if (!Array.isArray(posts) || posts.length > MAX_MEANINGS || !posts.every(isPostWords)) {
+      return reply.code(400).send({ error: "invalid_request", message: `send up to ${MAX_MEANINGS} posts with text and author` });
+    }
+    return suggestions.meanings.of(posts);
   });
 
   /**
