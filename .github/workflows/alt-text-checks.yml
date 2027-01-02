@@ -1,0 +1,44 @@
+name: Alt text checks
+
+on:
+  pull_request:
+    paths: ['alt-text-sidecar/**', '.github/workflows/alt-text-checks.yml']
+  push:
+    branches: [master]
+    paths: ['alt-text-sidecar/**', '.github/workflows/alt-text-checks.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alt-text-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The image as it is deployed, with its model, on pictures drawn here.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false }
+      - name: Build the image
+        run: docker build -t alt-text alt-text-sidecar
+      - name: It does not start without a key
+        run: if docker run --rm alt-text; then exit 1; fi
+      - name: Describe pictures and a video
+        run: |
+          set -euo pipefail
+          command -v ffmpeg > /dev/null || { sudo apt-get update -qq; sudo apt-get install -yqq ffmpeg > /dev/null; }
+          key=$(openssl rand -hex 24)
+          docker run -d --name alt-text --memory 4g -e LLAMA_API_KEY="$key" -e SLEEP_AFTER_SECONDS=10 -p 127.0.0.1:8080:8080 alt-text
+          (while sleep 4; do docker stats --no-stream --format '{{.MemUsage}}' alt-text; done) & watching=$!
+          node alt-text-sidecar/tests/image.ts "$key"
+          kill "$watching"
+      - name: Its log has nothing of the pictures
+        run: |
+          docker logs alt-text > log.txt 2>&1
+          if grep -iE 'bake sale|library|BANANA|data:image' log.txt; then exit 1; fi
+      - name: What the service said
+        if: always()
+        run: docker logs alt-text 2>&1 | tail -40
