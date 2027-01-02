@@ -283,7 +283,10 @@ export class RemoteMediaCache {
   /** Somebody waits for it: it counts as wanted for at least `seconds` from now. */
   async keepWanted(sourceUrl: string, seconds: number): Promise<void> {
     const key = this.key('wanted', remoteSourceId(sourceUrl));
-    if (!await this.store.expire(key, seconds, 'GT')) await this.store.set(key, '1', { NX: true, EX: seconds });
+    if (await this.store.expire(key, seconds, 'GT')) return;
+    if ((await this.store.set(key, '1', { NX: true, EX: seconds })) !== null) return;
+    // It has a longer time already, or somebody else just made it, perhaps with a shorter one.
+    await this.store.expire(key, seconds, 'GT');
   }
 
   /**

@@ -35,9 +35,9 @@ import { isOwnMediaUrl, ownMediaOrigins } from './ownMediaOrigins';
  */
 export const REMOTE_OWNER_PREFIX = 'remote:';
 const MAX_WAITING_REQUESTS = 64;
-/** How long a video stays wanted after its reader was last seen waiting, and after they were told to ask again. */
+/** How long a video stays wanted after its reader was last seen waiting, and after the time they were told to ask again. */
 const WANTED_WHILE_WAITING_SECONDS = 10;
-const WANTED_UNTIL_ASKED_AGAIN_SECONDS = 30;
+const WANTED_UNTIL_ASKED_AGAIN_SECONDS = 25;
 /** As long as a fetch claim lasts. */
 const WANTED_ANYWAY_SECONDS = 600;
 let waitingRequests = 0;
@@ -152,7 +152,7 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
     // Each miss holds its request open while the pipeline fetches; past a
     // bound, answer at once instead of piling up waiting requests.
     if (waitingRequests >= MAX_WAITING_REQUESTS) {
-      send(response, 503, { 'retry-after': '5' });
+      await askAgainLater(remote, sourceUrl, response, 5);
       return true;
     }
     if (await remote.recentlyFailed(sourceUrl)) {
@@ -161,7 +161,7 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
     }
     if (!(await fetchQueueHasRoom())) {
       // Views must never push local uploads out of the shared fetch queue.
-      send(response, 503, { 'retry-after': '30' });
+      await askAgainLater(remote, sourceUrl, response, 30);
       return true;
     }
     const admission = await remote.admitFetch(sourceUrl, {
@@ -173,7 +173,7 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
       return true;
     }
     if (admission !== 'ok') {
-      send(response, 503, { 'retry-after': '30' });
+      await askAgainLater(remote, sourceUrl, response, 30);
       return true;
     }
     // Before the claim: whoever gives up an unwanted fetch looks at this again after letting go of it.
@@ -216,8 +216,7 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
       return true;
     }
     if (!asset) {
-      await remote.keepWanted(sourceUrl, WANTED_UNTIL_ASKED_AGAIN_SECONDS);
-      send(response, 503, { 'retry-after': '5' });
+      await askAgainLater(remote, sourceUrl, response, 5);
       return true;
     }
     if (await remote.isBlocked(sourceUrl, asset.sha256, link.account)) {
@@ -335,6 +334,12 @@ export function startRemoteMediaEviction(intervalMs = 15 * 60 * 1000): () => voi
   }, intervalMs);
   timer.unref();
   return () => clearInterval(timer);
+}
+
+/** Not here yet. A fetch that is under way stays wanted until the reader has had the time to ask again. */
+async function askAgainLater(remote: RemoteMediaCache, sourceUrl: string, response: ServerResponse, seconds: number): Promise<void> {
+  await remote.keepWanted(sourceUrl, seconds + WANTED_UNTIL_ASKED_AGAIN_SECONDS);
+  send(response, 503, { 'retry-after': String(seconds) });
 }
 
 function send(response: ServerResponse, status: number, headers: Record<string, string> = {}): void {

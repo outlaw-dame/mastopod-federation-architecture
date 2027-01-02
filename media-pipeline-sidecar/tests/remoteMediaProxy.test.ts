@@ -578,6 +578,22 @@ test('a video whose reader went on is left out when its turn comes, and one stil
   assert.equal(queued[0]?.message.sourceUrl, source);
   assert.equal(queued[0]?.message.onlyIfWanted, 'true');
 
+  // So it is when there is no room to start anything: one that is under way isn't lost for that.
+  await redis.del(wanted);
+  const { config } = await import('../src/config/config.ts');
+  const perMinute = config.remoteMediaFetchesPerMinute;
+  config.remoteMediaFetchesPerMinute = 0;
+  assert.equal((await fetch(`${baseUrl}${link}`, { redirect: 'manual' })).status, 503);
+  config.remoteMediaFetchesPerMinute = perMinute;
+  assert.ok((await readers()) > 45);
+
+  // Two who mark it at once: the longer time holds, whoever comes first.
+  for (let round = 0; round < 20; round += 1) {
+    await redis.del(wanted);
+    await Promise.all(round % 2 ? [remote.keepWanted(source, 10), remote.keepWanted(source, 600)] : [remote.keepWanted(source, 600), remote.keepWanted(source, 10)]);
+    assert.ok((await readers()) > 500);
+  }
+
   // Gone while waiting: wanted no longer than that.
   await redis.del(wanted);
   const leaving = new AbortController();
