@@ -8,7 +8,7 @@ it can't (activity-pods, `TRANSLATION_SERVICE=hymt`). Keep it on the private net
 | --- | --- |
 | `LLAMA_API_KEY` | Required, 16 characters or more. The Pod backend has the same one as `HYMT_API_KEY` |
 | `PORT` | 8080 unless set |
-| `THREADS` | 4 unless set: as many as the processors the container may use |
+| `THREADS` | 4 unless set: fewer than the processors the container may use. 8 on 8 processors was some five times slower than 4 |
 | `SLEEP_AFTER_SECONDS` | 1800 unless set. Without work for this long it lets go of the model. Reading it again took 20 seconds on Railway, so the Pod backend wakes it when someone opens an app, and uses LibreTranslate until then |
 
 `GET /health` needs no key and doesn't wake the model. Texts are not logged. The image holds the model (1.35 GB), pinned
