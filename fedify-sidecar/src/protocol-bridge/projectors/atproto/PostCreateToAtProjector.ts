@@ -243,7 +243,10 @@ export class PostCreateToAtProjector implements CanonicalProjector<AtProjectionC
     // require a separate gate update flow (not yet modelled in CanonicalIntent).
     const postAtUri = `at://${actor.did}/app.bsky.feed.post/${postRkey}`;
 
-    const threadgateRecord = buildThreadgateRecord(intent.interactionPolicy, postAtUri, intent.createdAt);
+    // A threadgate belongs to the post that starts a thread; who may answer a reply is that post's author's choice.
+    const threadgateRecord = postRecord["reply"]
+      ? null
+      : buildThreadgateRecord(intent.interactionPolicy, postAtUri, intent.createdAt);
     if (threadgateRecord) {
       commands.push({
         kind: "createRecord",

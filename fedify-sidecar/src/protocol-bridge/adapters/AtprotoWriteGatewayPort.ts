@@ -74,6 +74,12 @@ export interface AtprotoWriteGatewayPortOptions {
 }
 
 const POST_COLLECTION = "app.bsky.feed.post";
+/**
+ * Who may reply to a post and quote it. They have no ActivityPub side of their own, so they are kept in the repo as
+ * they are (UnprojectedRecordWriteGateway), and put rather than created: a retried or later change writes the same key.
+ */
+export const GATE_COLLECTIONS: ReadonlySet<string> = new Set(["app.bsky.feed.threadgate", "app.bsky.feed.postgate"]);
+const BRIDGED_COLLECTIONS: ReadonlySet<string> = new Set([...SUPPORTED_COLLECTIONS, ...GATE_COLLECTIONS]);
 /** Fields an ATProto post edit may change; every other stored field is kept as it was. */
 // The content warning travels in the text, and our copy of it in its own field (lifted back by
 // BskyPostTranslator), so the two change together.
@@ -95,7 +101,7 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
   ) {
     this.maxCommandsPerBatch = options.maxCommandsPerBatch ?? 8;
     this.maxRecordBytes = options.maxRecordBytes ?? 256_000;
-    this.supportedCollections = options.supportedCollections ?? SUPPORTED_COLLECTIONS;
+    this.supportedCollections = options.supportedCollections ?? BRIDGED_COLLECTIONS;
     this.linkPreviewThumbResolver = options.linkPreviewThumbResolver;
     this.attachmentMediaResolver = options.attachmentMediaResolver;
     this.recordReader = options.recordReader;
@@ -153,6 +159,13 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
     };
 
     for (const command of prepared) {
+      if (GATE_COLLECTIONS.has(command.collection) && command.kind !== "deleteRecord") {
+        await this.writeGateway.putRecord(
+          { repo: resolved.did, collection: command.collection, rkey: command.rkey!, validate: true, record: command.record! },
+          auth,
+        );
+        continue;
+      }
       switch (command.kind) {
         case "createRecord":
           await this.writeGateway.createRecord(
@@ -235,7 +248,7 @@ export class AtprotoWriteGatewayPort implements AtprotoWritePort {
       }
     }
 
-    if ((command.kind === "updateRecord" || command.kind === "deleteRecord") && !command.rkey) {
+    if ((command.kind !== "createRecord" || GATE_COLLECTIONS.has(command.collection)) && !command.rkey) {
       throw new ProtocolBridgeAdapterError(
         "AT_BRIDGE_RKEY_REQUIRED",
         `ATProto ${command.kind} requires an rkey for ${command.collection}.`,

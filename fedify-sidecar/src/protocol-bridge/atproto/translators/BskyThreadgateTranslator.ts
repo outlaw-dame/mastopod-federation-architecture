@@ -12,12 +12,12 @@ import type { ProtocolTranslator } from "../../registry/TranslatorRegistry.js";
 // ATProto threadgate rule schemas
 // ---------------------------------------------------------------------------
 
-const followingRuleSchema = z.object({
-  $type: z.literal("app.bsky.feed.threadgate#followingRule"),
+const followerRuleSchema = z.object({
+  $type: z.literal("app.bsky.feed.threadgate#followerRule"),
 });
 
-const mentionRuleSchema = z.object({
-  $type: z.literal("app.bsky.feed.threadgate#mentionRule"),
+const followingRuleSchema = z.object({
+  $type: z.literal("app.bsky.feed.threadgate#followingRule"),
 });
 
 const threadgateRecordSchema = z.object({
@@ -208,14 +208,12 @@ async function translateDirect(
  * `allow` array.
  *
  * Mapping:
- *   [followingRule]         → "followers"
- *   [mentionRule]           → "mentioned"
- *   [followingRule, mentionRule] or any unsupported mixed set → "followers"
- *     (more permissive interpretation; a warning is not emitted here because
- *      the data still round-trips safely — it just loses the "mentioned only"
- *      distinction which is an inherent AT/AP gap)
- *   []                      → "nobody"
- *   absent                  → "nobody" (treat missing allow as empty)
+ *   absent          → "everyone" (the lexicon: "If undefined, anyone can reply")
+ *   followerRule    → "followers", with or without other rules
+ *   followingRule   → "following", with or without a mentionRule
+ *   mentionRule     → "mentioned"
+ *   only a listRule → "mentioned": a list can't be named on ActivityPub, so fewer people may reply there, never more
+ *   []              → "nobody"
  */
 function parseReplyPolicyFromRecord(
   record: z.infer<typeof threadgateRecordSchema> | null | undefined,
@@ -223,22 +221,22 @@ function parseReplyPolicyFromRecord(
   if (!record) {
     return "nobody";
   }
-
-  const allow = record.allow ?? [];
-  const hasFollowing = allow.some(
-    (rule) => followingRuleSchema.safeParse(rule).success,
-  );
-  const hasMention = allow.some(
-    (rule) => mentionRuleSchema.safeParse(rule).success,
-  );
-
-  if (hasFollowing) {
+  const { allow } = record;
+  if (!allow) {
+    return "everyone";
+  }
+  if (allow.some((rule) => followerRuleSchema.safeParse(rule).success)) {
     return "followers";
   }
-  if (hasMention) {
-    return "mentioned";
+  if (allow.some((rule) => followingRuleSchema.safeParse(rule).success)) {
+    return "following";
   }
-  return "nobody";
+  return allow.length > 0 ? "mentioned" : "nobody";
+}
+
+/** Who may reply by a stored threadgate; anyone when there is none, and nobody when it can't be understood. */
+export function replyPolicyOfThreadgate(value: unknown): CanonicalReplyPolicy {
+  return value == null ? "everyone" : parseReplyPolicyFromRecord(threadgateRecordSchema.safeParse(value).data);
 }
 
 function deriveRkey(uri: string | undefined): string | null {

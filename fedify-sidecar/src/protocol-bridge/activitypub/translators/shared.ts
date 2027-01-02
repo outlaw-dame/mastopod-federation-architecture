@@ -714,27 +714,35 @@ function normalizePreviewText(value: string | null | undefined): string | null {
  * when both fields resolve to their defaults ("everyone"), so callers can
  * treat a null result as "no non-default policy".
  *
- * Reading rules:
- *   canReply:
- *     automaticApproval = Public, in any spelling        → "everyone" (default)
- *     automaticApproval = any followers URI              → "followers"
- *     automaticApproval = other IRI                     → "mentioned"
- *     automaticApproval absent (incl. empty object)     → "nobody"
+ * Reading rules (GoToSocial's interaction controls):
+ *   canReply, from everyone its automaticApproval lists:
+ *     absent or empty               → "everyone" (default)
+ *     Public, in any spelling       → "everyone"
+ *     a followers collection        → "followers"
+ *     a following collection        → "following"
+ *     others besides the author     → "mentioned"
+ *     the author alone, or only a manualApproval → "nobody"
+ *   A list of another account can't be said on ATProto and counts as "mentioned": fewer people, never more.
+ *   A `canReply` on the post itself (FEP-5624, which Pods also hold replies to) wins over this one; there an empty
+ *   list means nobody.
  *   canQuote:
- *     automaticApproval = Public, in any spelling        → "everyone" (default)
- *     automaticApproval absent (incl. empty object)     → "nobody"
+ *     Public, in any spelling       → "everyone" (default)
+ *     anything else, or empty       → "nobody"
  */
 export function parseApInteractionPolicy(
   activityObject: Record<string, unknown>,
   actorId: string,
 ): CanonicalInteractionPolicy | null {
   const rawPolicy = asObject(activityObject["interactionPolicy"]);
-  if (!rawPolicy) {
+  const ownLimit = OWN_CAN_REPLY.map((name) => activityObject[name]).find((value) => value !== undefined && value !== null);
+  if (!rawPolicy && ownLimit === undefined) {
     return null;
   }
 
-  const canReply = parseReplyPolicy(asObject(rawPolicy["canReply"]), actorId);
-  const canQuote = parseQuotePolicy(asObject(rawPolicy["canQuote"]));
+  const canReply = ownLimit === undefined
+    ? parseReplyPolicy(asObject(rawPolicy?.["canReply"]), actorId)
+    : replyPolicyFor(extractIris(ownLimit), actorId);
+  const canQuote = parseQuotePolicy(asObject(rawPolicy?.["canQuote"]));
 
   // Return null when both are defaults to avoid storing no-op policy objects.
   if (canReply === "everyone" && canQuote === "everyone") {
@@ -744,6 +752,9 @@ export function parseApInteractionPolicy(
   return { canReply, canQuote };
 }
 
+/** FEP-5624's `canReply` on a post, under each name a Pod gives it. */
+const OWN_CAN_REPLY = ["canReply", "toot:canReply", "http://joinmastodon.org/ns#canReply"] as const;
+
 function parseReplyPolicy(
   raw: Record<string, unknown> | null,
   actorId: string,
@@ -752,24 +763,25 @@ function parseReplyPolicy(
     return "everyone"; // absent interactionPolicy → default
   }
 
-  const autoApproval = extractFirstIri(raw["automaticApproval"]);
-  if (!autoApproval) {
-    return "nobody"; // present but no automaticApproval → nobody allowed automatically
+  const allowed = extractIris(raw["automaticApproval"]);
+  if (allowed.length === 0) {
+    return extractIris(raw["manualApproval"]).length > 0 ? "nobody" : "everyone";
   }
+  return replyPolicyFor(allowed, actorId);
+}
 
-  if (isPublicAudience(autoApproval)) {
+/** The limit that says the same as this list of actors and collections; nobody when it names no one else. */
+function replyPolicyFor(allowed: readonly string[], actorId: string): CanonicalReplyPolicy {
+  if (allowed.some(isPublicAudience)) {
     return "everyone";
   }
-
-  // Followers URI: either the well-known pattern or the actor's own followers collection.
-  const followersUri = `${actorId}/followers`;
-  if (autoApproval === followersUri || autoApproval.endsWith("/followers")) {
+  if (allowed.includes(`${actorId}/followers`)) {
     return "followers";
   }
-
-  // A non-public, non-followers IRI is best interpreted as a specific audience
-  // (e.g. a list or "mentioned users" substitute).
-  return "mentioned";
+  if (allowed.includes(`${actorId}/following`)) {
+    return "following";
+  }
+  return allowed.some((iri) => iri !== actorId) ? "mentioned" : "nobody";
 }
 
 function parseQuotePolicy(
@@ -779,44 +791,18 @@ function parseQuotePolicy(
     return "everyone"; // absent interactionPolicy → default
   }
 
-  const autoApproval = extractFirstIri(raw["automaticApproval"]);
-  if (!autoApproval) {
-    return "nobody"; // present but no automaticApproval → quoting disabled
-  }
-
-  if (isPublicAudience(autoApproval)) {
-    return "everyone";
-  }
-
-  // Any non-public automaticApproval on canQuote is treated as restricted.
-  return "nobody";
+  // Anything but Public is restricted, and a postgate can only say "nobody".
+  return extractIris(raw["automaticApproval"]).some(isPublicAudience) ? "everyone" : "nobody";
 }
 
-/**
- * Extract the first IRI string from an ActivityPub audience value.
- * Accepts a plain string, an array of strings, or a `{id: string}` object.
- */
-function extractFirstIri(value: unknown): string | null {
-  if (typeof value === "string" && value.trim().length > 0) {
-    return value.trim();
-  }
-
+/** Every IRI of an ActivityPub audience value: a string, an `{id}`, `{@id}` or `{@value}` object, or an array of them. */
+function extractIris(value: unknown): string[] {
   if (Array.isArray(value)) {
-    for (const entry of value) {
-      const iri = extractFirstIri(entry);
-      if (iri) {
-        return iri;
-      }
-    }
-    return null;
+    return value.flatMap(extractIris);
   }
-
-  if (value && typeof value === "object") {
-    const id = (value as Record<string, unknown>)["id"];
-    return typeof id === "string" && id.trim().length > 0 ? id.trim() : null;
-  }
-
-  return null;
+  const node = asObject(value);
+  const iri = typeof value === "string" ? value : node?.["id"] ?? node?.["@id"] ?? node?.["@value"];
+  return typeof iri === "string" && iri.trim().length > 0 ? [iri.trim()] : [];
 }
 
 export async function resolveOptionalObjectRef(

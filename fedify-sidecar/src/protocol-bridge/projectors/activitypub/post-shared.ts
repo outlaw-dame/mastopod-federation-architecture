@@ -465,50 +465,48 @@ export function toApIri(value: string): string {
  * object (GoToSocial vocabulary, used by GTS and advertised on all published
  * Note/Article objects).
  *
- * Encoding rules:
+ * Encoding rules (`others` are the accounts the post mentions, who may always answer):
  *   canReply "everyone"  → { automaticApproval: PUBLIC }
- *   canReply "followers" → { automaticApproval: "${actorId}/followers" }
- *   canReply "mentioned" → {} (empty — AP has no mentionRule equivalent)
- *   canReply "nobody"    → {} (empty — no automatic or manual approval)
+ *   canReply "followers" → { automaticApproval: [actorId, "${actorId}/followers", ...others] }
+ *   canReply "following" → { automaticApproval: [actorId, "${actorId}/following", ...others] }
+ *   canReply "mentioned" → { automaticApproval: [actorId, ...others] }
+ *   canReply "nobody"    → { automaticApproval: [actorId] }
  *   canQuote "everyone"  → { automaticApproval: PUBLIC }
- *   canQuote "nobody"    → {} (empty)
+ *   canQuote "nobody"    → { automaticApproval: [actorId] }
  *
- * Note: both "mentioned" and "nobody" produce an empty canReply object.  The
- * distinction exists only on ATProto (threadgate mentionRule vs. empty allow).
+ * An empty `canReply` would mean anyone, so the author is always named.
  */
 export function buildApInteractionPolicy(
   policy: CanonicalInteractionPolicy | null | undefined,
   actorId: string,
+  mentioned: readonly string[] = [],
 ): Record<string, unknown> {
-  const canReply = buildApReplyApproval(policy?.canReply ?? "everyone", actorId);
-  const canQuote = buildApQuoteApproval(policy?.canQuote ?? "everyone");
+  const canReply = buildApReplyApproval(policy?.canReply ?? "everyone", actorId, mentioned);
+  const canQuote = buildApQuoteApproval(policy?.canQuote ?? "everyone", actorId);
   return { canReply, canQuote };
 }
 
 function buildApReplyApproval(
   canReply: CanonicalReplyPolicy,
   actorId: string,
+  mentioned: readonly string[],
 ): Record<string, unknown> {
+  const others = mentioned.filter((iri) => iri !== actorId);
   switch (canReply) {
     case "everyone":
       return { automaticApproval: PUBLIC_AUDIENCE };
     case "followers":
-      return { automaticApproval: `${actorId}/followers` };
+    case "following":
+      return { automaticApproval: [actorId, `${actorId}/${canReply}`, ...others] };
     case "mentioned":
+      return { automaticApproval: [actorId, ...others] };
     case "nobody":
-      // AP has no mentionRule equivalent; both restricted policies map to
-      // an empty object (nobody gets automatic or manual approval).
-      return {};
+      return { automaticApproval: [actorId] };
   }
 }
 
-function buildApQuoteApproval(canQuote: CanonicalQuotePolicy): Record<string, unknown> {
-  switch (canQuote) {
-    case "everyone":
-      return { automaticApproval: PUBLIC_AUDIENCE };
-    case "nobody":
-      return {};
-  }
+function buildApQuoteApproval(canQuote: CanonicalQuotePolicy, actorId: string): Record<string, unknown> {
+  return { automaticApproval: canQuote === "everyone" ? PUBLIC_AUDIENCE : [actorId] };
 }
 
 function normalizeHttpUrl(value: string | null | undefined): string | null {
