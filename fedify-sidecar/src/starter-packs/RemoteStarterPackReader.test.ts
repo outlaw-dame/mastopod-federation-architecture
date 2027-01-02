@@ -87,6 +87,35 @@ describe('reading a Bluesky starter pack from its creator\'s PDS', () => {
     expect(deps.fetchProvenRecord).toHaveBeenCalledTimes(2);
   });
 
+  it('reads the list, its people and who Bluesky shows at the same time', async () => {
+    const started = new Set<string>();
+    let all = () => {};
+    const together = new Promise<void>((resolve) => { all = resolve; });
+    // Each waits until the others have begun: read one after another, this would never end.
+    const begin = async (what: string) => {
+      if (started.add(what).size === 3) all();
+      await together;
+    };
+    const deps = atDeps();
+    const { fetchProvenRecord, listOriginRecords } = deps;
+    const result = await new RemoteStarterPackReader({
+      ...deps,
+      fetchProvenRecord: async (did: string, collection: string, rkey: string) => {
+        if (collection === 'app.bsky.graph.list') await begin('list');
+        return fetchProvenRecord(did, collection, rkey);
+      },
+      listOriginRecords: async (did: string, collection: string, options: { cursor?: string }) => {
+        await begin('people');
+        return listOriginRecords(did, collection, options);
+      },
+      appView: async () => {
+        await begin('shown');
+        return { list: { uri: LIST_URI }, items: [{ subject: { did: MEMBER_B } }] };
+      },
+    } as never).read(PACK_URI);
+    expect(result.state === 'found' && result.pack.members.map((member) => member.id)).toEqual([MEMBER_B]);
+  });
+
   it('answers absent when the pack is gone, or names a list in another repo', async () => {
     expect(await new RemoteStarterPackReader(atDeps() as never).read(`at://${CREATOR}/app.bsky.graph.starterpack/gone`)).toEqual({ state: 'absent' });
     const deps = atDeps({
