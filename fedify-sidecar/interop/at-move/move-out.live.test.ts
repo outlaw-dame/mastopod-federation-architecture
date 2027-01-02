@@ -182,18 +182,18 @@ afterAll(async () => {
 /** One XRPC call; anything but 200 fails the test with the server's own words. */
 const client = (base: string) => {
   let bearer = '';
-  const call = async (nsid: string, { query, json, body, type, auth }: {
-    query?: Record<string, string>; json?: object; body?: Uint8Array; type?: string; auth?: string;
+  const call = async (nsid: string, { query, json, body, type, auth, post = json !== undefined || body !== undefined }: {
+    query?: Record<string, string>; json?: object; body?: Uint8Array; type?: string; auth?: string; post?: boolean;
   } = {}) => {
-    const post = json !== undefined || body !== undefined;
+    const sent = body ?? (json && JSON.stringify(json));
     const token = auth ?? bearer;
     const response = await fetch(`${base}/xrpc/${nsid}${query ? `?${new URLSearchParams(query)}` : ''}`, {
       method: post ? 'POST' : 'GET',
       headers: {
         ...(token ? { authorization: `Bearer ${token}` } : {}),
-        ...(post ? { 'content-type': type ?? 'application/json' } : {}),
+        ...(sent ? { 'content-type': type ?? 'application/json' } : {}),
       },
-      ...(post ? { body: body ?? JSON.stringify(json) } : {}),
+      ...(sent ? { body: sent } : {}),
     });
     const bytes = Buffer.from(await response.arrayBuffer());
     if (response.status !== 200) throw new Error(`${nsid}: ${response.status} ${bytes.toString()}`);
@@ -267,14 +267,14 @@ test('an account leaves for Bluesky’s own server with the calls of Bluesky’s
   // 3. Change the identity, with the code mailed by the old server.
   const recommended = (await after.call('com.atproto.identity.getRecommendedDidCredentials')).body;
   expect(recommended.rotationKeys).toHaveLength(2);
-  await before.call('com.atproto.identity.requestPlcOperationSignature', { json: {} });
+  await before.call('com.atproto.identity.requestPlcOperationSignature', { post: true });
   const { operation } = (await before.call('com.atproto.identity.signPlcOperation', {
     json: { token: CODE, ...recommended },
   })).body;
   await after.call('com.atproto.identity.submitPlcOperation', { json: { operation } });
 
   // 4. On there, off here.
-  await after.call('com.atproto.server.activateAccount', { json: {} });
+  await after.call('com.atproto.server.activateAccount', { post: true });
   await before.call('com.atproto.server.deactivateAccount', { json: {} });
 
   const data = await plcClient.getDocumentData(did);
