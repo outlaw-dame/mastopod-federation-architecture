@@ -9,7 +9,6 @@
  * that no sidecar runs any more.
  */
 import { Kafka, logLevel, type Admin, type Consumer } from "kafkajs";
-import { MANUAL_RESOLVE_COMMIT_POLICY } from "./kafka-commit-policy.js";
 
 /** A reader that hasn't read what arrived before the allowed delay. */
 export interface StuckReader {
@@ -57,7 +56,7 @@ interface FollowedGroup {
   topics: Set<string>;
   /** What each of this process's consumers in the group holds: topic to partitions. */
   held: Map<Consumer, Record<string, number[]>>;
-  /** The next offset to read, by "topic:partition", from the last batch this process finished. */
+  /** The next offset to read, by "topic:partition", from what this process finished with. */
   next: Map<string, bigint>;
 }
 
@@ -70,7 +69,10 @@ export function followReader(groupId: string, consumer: Consumer): Consumer {
   const group: FollowedGroup = followed.get(groupId) ?? { connecting: false, topics: new Set(), held: new Map(), next: new Map() };
   followed.set(groupId, group);
 
-  const { connect, subscribe } = consumer;
+  const { connect, subscribe, run } = consumer;
+  const readUpTo = (topic: string, partition: number, offset: string) => group.next.set(placeOf(topic, partition), BigInt(offset) + 1n);
+  /** The reader says itself what it finished with, and can give a batch back with messages left in it. */
+  let resolvesByHand = false;
   consumer.connect = async () => {
     group.connecting = true;
     await connect.call(consumer);
@@ -80,13 +82,27 @@ export function followReader(groupId: string, consumer: Consumer): Consumer {
     for (const topic of topics) if (typeof topic === "string") group.topics.add(topic);
     await subscribe.call(consumer, subscription);
   };
+  consumer.run = async (config) => {
+    const eachBatch = config?.eachBatch;
+    resolvesByHand = eachBatch !== undefined && config?.eachBatchAutoResolve === false;
+    await run.call(consumer, !resolvesByHand || !eachBatch ? config : {
+      ...config,
+      eachBatch: (payload) => eachBatch({
+        ...payload,
+        resolveOffset: (offset) => {
+          payload.resolveOffset(offset);
+          readUpTo(payload.batch.topic, payload.batch.partition, offset);
+        },
+      }),
+    });
+  };
   // Consumers that stand in for KafkaJS's in tests have no events.
   if (!consumer.events) return consumer;
   consumer.on(consumer.events.GROUP_JOIN, ({ payload }) => {
     group.held.set(consumer, payload.memberAssignment);
   });
   consumer.on(consumer.events.END_BATCH_PROCESS, ({ payload }) => {
-    group.next.set(placeOf(payload.topic, payload.partition), BigInt(payload.lastOffset) + 1n);
+    if (!resolvesByHand) readUpTo(payload.topic, payload.partition, payload.lastOffset);
   });
   // KafkaJS disconnects a consumer that crashed too, and joins again if it restarts it.
   consumer.on(consumer.events.DISCONNECT, () => {
@@ -227,13 +243,11 @@ export class StreamReaderWatch {
             if (!this.firstEnds.has(place)) this.firstEnds.set(place, last);
             saved = this.firstEnds.get(place)!;
           }
+          // The last few messages of a quiet topic can be read and not saved yet.
           const position = next !== undefined && next > saved ? next : saved;
           const waiting = Number(last > position ? last - position : 0n);
           this.options.onLag?.({ group: groupId, topic, partition: String(partition) }, waiting);
-          // The last few messages of a quiet topic can be read and not saved yet. More than that unsaved means
-          // that a batch was left unfinished, whatever this process last saw go by.
-          const unread = position < wanted || wanted - saved > BigInt(MANUAL_RESOLVE_COMMIT_POLICY.autoCommitThreshold);
-          if (unread) behind.set(place, { group: groupId, topic, waiting: Math.max(waiting, Number(wanted - saved)) });
+          if (position < wanted) behind.set(place, { group: groupId, topic, waiting });
           else fine.add(place);
         }
       }

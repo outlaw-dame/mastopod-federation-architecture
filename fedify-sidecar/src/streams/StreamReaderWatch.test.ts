@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Consumer } from "kafkajs";
+import type { Consumer, ConsumerRunConfig, EachBatchPayload } from "kafkajs";
 import { followReader, forgetReaders, operatorAlertToPod, StreamReaderWatch, type OperatorAlert } from "./StreamReaderWatch.js";
 
 const GROUP = "search-v1";
@@ -8,16 +8,23 @@ const TOPIC = "ap.firehose.v1";
 /** A KafkaJS consumer whose events a test fires itself. */
 function fakeConsumer() {
   const listeners = new Map<string, (event: { payload: unknown }) => void>();
+  let running: ConsumerRunConfig | undefined;
   const consumer = {
     events: { GROUP_JOIN: "join", END_BATCH_PROCESS: "end", DISCONNECT: "disconnect" },
     connect: vi.fn(async () => undefined),
     subscribe: vi.fn(async () => undefined),
+    run: vi.fn(async (config: ConsumerRunConfig) => { running = config; }),
     on: (name: string, listener: (event: { payload: unknown }) => void) => { listeners.set(name, listener); return () => undefined; },
   } as unknown as Consumer;
   return {
     consumer,
     join: (partitions: number[]) => listeners.get("join")!({ payload: { memberAssignment: { [TOPIC]: partitions } } }),
     finished: (lastOffset: number, partition = 0) => listeners.get("end")!({ payload: { topic: TOPIC, partition, lastOffset: String(lastOffset) } }),
+    /** Hands the reader's own code a batch, as KafkaJS does, and then says that it came back. */
+    batch: async (first: number, last: number) => {
+      await running!.eachBatch!({ batch: { topic: TOPIC, partition: 0, messages: [{ offset: String(first) }, { offset: String(last) }] }, resolveOffset: () => undefined } as unknown as EachBatchPayload);
+      listeners.get("end")!({ payload: { topic: TOPIC, partition: 0, lastOffset: String(last) } });
+    },
     disconnected: () => listeners.get("disconnect")!({ payload: null }),
   };
 }
@@ -98,13 +105,21 @@ describe("StreamReaderWatch", () => {
     expect(alerts).toEqual([]);
   });
 
-  it("counts a batch that was left unfinished, though it went by", async () => {
+  it("goes by what a reader finished with, not by the batches it was handed", async () => {
     const fake = await reading();
-    fake.finished(4_999);
-    const { watch, alerts } = setup({ end: 5_000, due: 5_000, saved: 1_000 });
+    let finished = 1;
+    await fake.consumer.run({ eachBatchAutoResolve: false, eachBatch: async ({ batch, resolveOffset }) => {
+      for (const message of batch.messages.slice(0, finished)) resolveOffset(message.offset);
+    } });
+    const { watch, alerts } = setup({ end: 1_010, due: 1_010, saved: 1_000 });
+    await fake.batch(1_000, 1_009);
     await watch.check();
     await watch.check();
     expect(alerts).toHaveLength(1);
+    finished = 2;
+    await fake.batch(1_001, 1_009);
+    await watch.check();
+    expect(alerts.at(-1)!.lines).toEqual([`${GROUP} is reading again.`]);
   });
 
   it("leaves a partition to the other sidecar that holds it, and looks at it once nobody does", async () => {
