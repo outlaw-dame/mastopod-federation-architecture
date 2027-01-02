@@ -15,6 +15,7 @@
  */
 
 import { Kafka, logLevel, type Consumer } from "kafkajs";
+import { followReader } from "../streams/StreamReaderWatch.js";
 import { logger } from "../utils/logger.js";
 import type { DurableStreamSubscriptionService } from "./DurableStreamSubscriptionService.js";
 import { StreamEnvelopeSchema, type DurableStreamName, type StreamEnvelope } from "./DurableStreamContracts.js";
@@ -113,11 +114,11 @@ export class FeedStreamKafkaConsumer {
       },
     });
 
-    this.consumer = kafka.consumer({
+    this.consumer = followReader(options.groupId, kafka.consumer({
       groupId: options.groupId,
       sessionTimeout: 30_000,
       heartbeatInterval: 3_000,
-    });
+    }));
 
     const enabled: ReadonlyArray<DurableStreamName> =
       options.enabledStreams ?? ["stream1", "stream2", "canonical"];

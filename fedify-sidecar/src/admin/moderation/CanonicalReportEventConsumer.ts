@@ -1,5 +1,6 @@
 import { MANUAL_RESOLVE_COMMIT_POLICY } from "../../streams/kafka-commit-policy.js";
 import { Kafka, logLevel, type Consumer, type EachBatchPayload } from "kafkajs";
+import { followReader } from "../../streams/StreamReaderWatch.js";
 import type { CanonicalV1Event } from "../../streams/v6-topology.js";
 import { ensureRedpandaCompressionCodec } from "../../streams/kafka-compression.js";
 
@@ -53,10 +54,10 @@ export class CanonicalReportEventConsumer {
       retry: { initialRetryTime: 100, retries: 8 },
     });
 
-    this.consumer = kafka.consumer({
+    this.consumer = followReader(this.config.consumerGroupId, kafka.consumer({
       groupId: this.config.consumerGroupId,
       allowAutoTopicCreation: false,
-    });
+    }));
 
     await this.consumer.connect();
     await this.consumer.subscribe({ topic: this.config.canonicalTopic });

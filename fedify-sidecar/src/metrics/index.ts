@@ -136,8 +136,8 @@ export const streamMessagesConsumed = new Counter({
 
 export const streamLag = new Gauge({
   name: "federation_stream_consumer_lag",
-  help: "Consumer lag for stream topics",
-  labelNames: ["stream", "partition"] as const,
+  help: "Messages a Redpanda reader has yet to read, checked every five minutes",
+  labelNames: ["group", "topic", "partition"] as const,
   registers: [registry],
 });
 
