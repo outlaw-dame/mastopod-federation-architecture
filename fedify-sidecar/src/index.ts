@@ -434,6 +434,7 @@ import { StaticEntrywayProviderRouter } from "./entryway/ProviderRouter.js";
 import { ProviderJwksOwnerSessionProofVerifier } from "./entryway/OwnerSessionProofVerifier.js";
 import { MediaAssetSyncConsumer } from "./media/MediaAssetSyncConsumer.js";
 import { evaluateMediaSignalPolicy } from "./media/MediaSignalPolicy.js";
+import { withVisualReviewMark } from "./media/visualReviewMark.js";
 import type { MRFAdminStore } from "./admin/mrf/store.js";
 import { applyLocaleHeaders, resolveLocale, t as translateLocale } from "./http/locale.js";
 import { assertNoRetiredInternalTokens } from "./config/retired-internal-tokens.js";
@@ -2362,13 +2363,14 @@ async function main() {
         async (event) => {
           const bindingUrl = event.bindings?.activitypub?.url;
           const activityId = bindingUrl || event.asset.canonicalUrl;
-          return evaluateMediaSignalPolicy(mrfAdminStore, {
+          const decision = await evaluateMediaSignalPolicy(mrfAdminStore, {
             activityId,
             originHost: bindingUrl ? new URL(bindingUrl).host : undefined,
             actorId: event.asset.ownerId,
             visibility: "public",
             signals: event.signals ?? null,
           });
+          return withVisualReviewMark(decision, event.signals);
         },
       );
       startupTasks.push({

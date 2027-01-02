@@ -5,7 +5,7 @@ import type { MediaAssetIndexRequest } from '../indexing/openSearchMediaIndexer'
 import { indexOrDefer, redisIndexRetryStore, startDeferredIndexing } from '../indexing/deferredIndexing';
 import { initRedis, redis } from '../queue/redisClient';
 import { config } from '../config/config';
-import { parseSafetySignals } from '../adapters/safetySignals';
+import { parseSafetySignals, visualReviewScores } from '../adapters/safetySignals';
 import { runSecureWorker } from '../queue/secureWorker';
 import { publishMediaEvent } from '../events/redpandaProducer';
 import { loadAsset, saveAsset } from '../storage/assetStore';
@@ -107,6 +107,7 @@ function publicOnly<T extends { asset: CanonicalAsset }>(items: T[]): T[] {
 function buildAssets(messages: Array<Record<string, string>>): Array<{ asset: CanonicalAsset; signals: ReturnType<typeof parseSafetySignals> }> {
   return messages.map((message) => {
     const createdAt = new Date().toISOString();
+    const signals = parseSafetySignals(message.signals);
     const asset: CanonicalAsset = {
       assetId: message.sha256,
       ownerId: message.ownerId,
@@ -137,6 +138,7 @@ function buildAssets(messages: Array<Record<string, string>>): Array<{ asset: Ca
       blurhash: message.blurhash || undefined,
       contentWarning: message.contentWarning || undefined,
       isSensitive: message.isSensitive === 'true',
+      visualReview: visualReviewScores(signals),
       createdAt,
       firstSeenAt: createdAt,
       lastSeenAt: createdAt,
@@ -145,7 +147,7 @@ function buildAssets(messages: Array<Record<string, string>>): Array<{ asset: Ca
 
     return {
       asset,
-      signals: parseSafetySignals(message.signals)
+      signals
     };
   });
 }

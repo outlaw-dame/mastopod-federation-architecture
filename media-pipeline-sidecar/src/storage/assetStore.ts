@@ -104,6 +104,7 @@ export function mergeCanonicalAsset(existing: CanonicalAsset, incoming: Canonica
     blurhash: mergeOptionalString(existing.blurhash, incoming.blurhash),
     contentWarning: mergeOptionalString(existing.contentWarning, incoming.contentWarning),
     isSensitive: Boolean(existing.isSensitive || incoming.isSensitive),
+    visualReview: incoming.visualReview ?? existing.visualReview,
     firstSeenAt,
     lastSeenAt: incoming.lastSeenAt || incoming.createdAt,
     ingestCount: (existing.ingestCount ?? 1) + 1

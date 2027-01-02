@@ -224,6 +224,8 @@ export const HydratedMediaSchema = z.object({
   mimeType: nonControlTrimmedString(128, "mimeType").optional(),
   width: z.number().int().min(1).max(20_000).optional(),
   height: z.number().int().min(1).max(20_000).optional(),
+  /** The visual review finds that it may show this: to be shown as sensitive. */
+  sensitive: z.enum(["nudity", "graphic"]).optional(),
 });
 
 export const HydratedArticleBodySchema = z.object({
