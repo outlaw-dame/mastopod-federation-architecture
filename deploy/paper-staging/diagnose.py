@@ -54,7 +54,6 @@ def diagnose(root):
         try:
             result = subprocess.run(
                 ["docker", "compose", "-f", str(root / "compose.json"),
-                 "--profile", "provider", "--profile", "storage-proof",
                  "--profile", "acceptance", *args],
                 capture_output=True, text=True, timeout=20, check=False)
             print(redact(result.stdout + result.stderr, secrets))
