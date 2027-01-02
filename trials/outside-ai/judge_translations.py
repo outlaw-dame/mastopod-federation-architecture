@@ -1,5 +1,5 @@
 """Scores every translation with COMET (wmt22-comet-da, Apache 2.0: a model trained on people's ratings of meaning) and chrF (shared letters). The prompt is chosen on the 'choose' posts, shown on the test posts."""
-import collections, glob, json, re
+import collections, glob, json, os, re
 import torch
 from comet import download_model, load_from_checkpoint
 
@@ -15,6 +15,7 @@ def chrf(hyp, ref, n=6, beta=2):
 
 
 rows = list({(r["way"], r["variant"], r["pair"], r["i"]): r for f in sorted(glob.glob("out/**/*.json", recursive=True), key=lambda f: "/g-" in f) for r in [json.load(open(f))] if isinstance(r, list) for r in r if "way" in r}.values())
+rows = [r for r in rows if re.search(os.environ.get("WAYS", "."), r["way"])]
 done = [r for r in rows if r["answer"]]
 print(len(rows), "translations,", len(rows) - len(done), "not answered", flush=True)
 model = load_from_checkpoint(download_model("Unbabel/wmt22-comet-da"))
