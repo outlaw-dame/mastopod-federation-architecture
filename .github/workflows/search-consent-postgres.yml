@@ -15,6 +15,10 @@ on:
       - 'fedify-sidecar/src/search/tests/AtProfilePurgeClaims.integration.test.ts'
       - 'fedify-sidecar/src/search/service/PostgresAtProjectionWriteReservations.ts'
       - 'fedify-sidecar/src/search/service/FencedAtContentWriter.ts'
+      - 'fedify-sidecar/src/search/service/ApOriginConsent.ts'
+      - 'fedify-sidecar/src/search/tests/ApOriginConsent.test.ts'
+      - 'fedify-sidecar/sql/search-consent-ap-origin-v1.sql'
+      - 'fedify-sidecar/src/search/tests/ApOriginConsent.integration.test.ts'
       - 'fedify-sidecar/src/search/service/FencedAtAuthorWriter.ts'
       - 'fedify-sidecar/src/search/service/AtProjectionReservationLifecycle.ts'
       - 'fedify-sidecar/src/search/service/ClaimedAtProfileWithdrawal.ts'
@@ -111,6 +115,14 @@ jobs:
           docker exec -i "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 < fedify-sidecar/sql/search-consent-at-profile-purge-claims-v1.sql
           cd fedify-sidecar
           npx vitest run src/search/tests/AtProfilePurgeClaims.integration.test.ts
+      - name: Qualify isolated AP origin observations
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          PAPEL_AP_ORIGIN_PROOF: confirmed
+        run: |
+          docker exec -i "$PG_CONTAINER" psql -U consent_fixture_admin -d consent_fixture -v ON_ERROR_STOP=1 < fedify-sidecar/sql/search-consent-ap-origin-v1.sql
+          cd fedify-sidecar
+          npx vitest run src/search/tests/ApOriginConsent.test.ts src/search/tests/ApOriginConsent.integration.test.ts
       - name: Restart PostgreSQL with unresolved purge claim
         env:
           PG_CONTAINER: ${{ job.services.postgres.id }}
@@ -127,6 +139,12 @@ jobs:
           PAPEL_CONSENT_PURGE_CLAIMS_PROOF: confirmed
           PAPEL_CONSENT_PG_RESTART: confirmed
         run: npx vitest run src/search/tests/AtProfilePurgeClaims.integration.test.ts
+      - name: Verify AP denial persists after restart
+        working-directory: fedify-sidecar
+        env:
+          PAPEL_AP_ORIGIN_PROOF: confirmed
+          PAPEL_CONSENT_PG_RESTART: confirmed
+        run: npx vitest run src/search/tests/ApOriginConsent.integration.test.ts
       - name: Projection diagnostics
         if: failure()
         run: docker logs --tail 100 papel-consent-projection-ci || true
