@@ -1,0 +1,32 @@
+name: Same event trial (all facts)
+
+# A one-off run on its own branch, not for merging. Sends public headlines and descriptions to Gemini, and names in them to Wikidata; keeps nothing.
+on:
+  push:
+    branches: [claude/same-event-facts]
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: |
+          (npm ci --silent && node prefetch.mjs "$RUNNER_TEMP/models") & pip install -q numpy scikit-learn & python -u ../scripts/same-event-facts/collect.py "$RUNNER_TEMP" & wait
+          test -s "$RUNNER_TEMP/news.json"
+        working-directory: fedify-sidecar/topic-model
+      - run: |
+          cp ../scripts/same-event-facts/embed.mjs .
+          python -u ../scripts/same-event-facts/link.py "$RUNNER_TEMP" &
+          for k in "news v" "text x"; do set -- $k; seq 0 3 | xargs -P 4 -I{} node embed.mjs "$RUNNER_TEMP/models" "$RUNNER_TEMP/$1.json" "$RUNNER_TEMP/$2{}.json" {} 4 | grep CPU; done
+          wait; test -s "$RUNNER_TEMP/links.json"
+        working-directory: fedify-sidecar/topic-model
+      - env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python -u fedify-sidecar/scripts/same-event-facts/judge.py "$RUNNER_TEMP"
