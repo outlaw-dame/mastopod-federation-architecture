@@ -1,0 +1,41 @@
+name: How often the harm check's flags are right
+
+# Logs numbers, never a collected post. Nothing is kept after the run.
+on:
+  push:
+    branches: [claude/project-thread-iarz8d]
+    paths: ['fedify-sidecar/scripts/flag-test/**', '.github/workflows/flag-test.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  flags:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: bluesky-night, source: bluesky, from: '2027-01-01T04:00:00Z', live: 12000, marks: 'yes' }
+          - { label: bluesky-day, source: bluesky, from: '2027-01-01T15:00:00Z', live: 12000, marks: 'no' }
+          - { label: bluesky-evening, source: bluesky, from: '2027-01-01T22:00:00Z', live: 12000, marks: 'no' }
+          - { label: fediverse, source: fediverse, from: '', live: 12000, marks: 'no' }
+    name: ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: |
+          npm ci --ignore-scripts --no-audit --no-fund >/dev/null & A=$!
+          (cd topic-model && npm ci --no-audit --no-fund >/dev/null && node prefetch.mjs "$RUNNER_TEMP/model") & B=$!
+          wait $A; wait $B
+        working-directory: fedify-sidecar
+      - run: node --import tsx scripts/flag-test/posts.ts "$RUNNER_TEMP/posts.json"
+        working-directory: fedify-sidecar
+        env: { LIVE: '${{ matrix.live }}', FROM: '${{ matrix.from }}', SOURCE: '${{ matrix.source }}', MARKS: '${{ matrix.marks }}' }
+      - run: printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node scripts/flag-test/read.mjs "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/suspect-{}.json" "$RUNNER_TEMP/model" {} 4
+        working-directory: fedify-sidecar
+      - run: node scripts/flag-test/ask.mjs "$RUNNER_TEMP/posts.json" '${{ matrix.label }}' "$RUNNER_TEMP"/suspect-*.json
+        working-directory: fedify-sidecar
+        env: { OPENAI_API_KEY: '${{ secrets.OPENAI_API_KEY }}' }
