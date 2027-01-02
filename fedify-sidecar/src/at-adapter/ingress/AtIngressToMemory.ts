@@ -28,6 +28,8 @@ import { AtIngressWebhookForwarder } from "./AtIngressWebhookForwarder.js";
 
 const CHUNK = 50;
 const POSTS = "app.bsky.feed.post";
+/** What our own accounts write for others to read: posts, and comments in ATProto communities (Coves). */
+const OWN_WORDS: ReadonlySet<string> = new Set([POSTS, "social.coves.community.comment"]);
 /** Memory can't take the events themselves: sending them again won't help. */
 const PERMANENT = new Set([400, 413, 422]);
 const AP_PATH = "/ap/webhook/ingress";
@@ -60,7 +62,7 @@ export function forMemory(raw: Buffer | null): AtIngressEvent | null {
 }
 
 /**
- * The posts of a commit of at.commit.v1 that an account wrote, edited or deleted in an ATProto app or through Memory.
+ * The posts and community comments of a commit of at.commit.v1 that an account wrote, edited or deleted in an ATProto app or through Memory.
  * A record made for a post of the Pod's is left out: Memory has that post, and would show it twice.
  */
 export function ownPostsForMemory(raw: Buffer | null): AtIngressEvent[] {
@@ -73,7 +75,7 @@ export function ownPostsForMemory(raw: Buffer | null): AtIngressEvent[] {
   }
   if (typeof commit?.did !== "string" || !Array.isArray(commit.ops)) return [];
   return commit.ops
-    .filter((op) => op.collection === POSTS && !op.bridge && (op.action === "delete" || (op.record && typeof op.record === "object")))
+    .filter((op) => OWN_WORDS.has(op.collection) && !op.bridge && (op.action === "delete" || (op.record && typeof op.record === "object")))
     .map((op) => ({
       // The account's own repository, so there is no relay's sequence number.
       seq: 0,

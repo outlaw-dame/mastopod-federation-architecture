@@ -39,10 +39,13 @@ describe("ATProto posts for Memory", () => {
       { ...op, collection: "app.bsky.feed.like" },
       { ...op, rkey: "3k3", action: "delete", record: undefined },
       { ...op, rkey: "3k4", record: null },
+      { ...op, collection: "social.coves.community.comment", rkey: "3k5", record: { content: "same" } },
+      { ...op, collection: "social.coves.feed.vote", rkey: "3k6" },
     ] };
     const events = ownPostsForMemory(Buffer.from(JSON.stringify(own)));
     expect(events.map(({ did, commit }) => [did, commit!.operation, commit!.rkey, commit!.record])).toEqual([
       ["did:plc:ada", "create", "3k1", { text: "hi" }], ["did:plc:ada", "delete", "3k3", null],
+      ["did:plc:ada", "create", "3k5", { content: "same" }],
     ]);
     expect(events[0]).toMatchObject({ eventType: "#commit", verifiedAt: own.emittedAt, commit: { rev: "2", cid: "c" } });
     for (const bad of [null, Buffer.from("no"), Buffer.from("null"), Buffer.from("{}")]) expect(ownPostsForMemory(bad)).toEqual([]);
