@@ -167,11 +167,16 @@ export class AtPlcIdentityXrpc {
   public constructor(
     private readonly deps: {
       pod: AtPodPlcIdentityClient;
+      /** The account's status here. A takedown is known here alone, so it is checked before ActivityPods is asked. */
+      accountStatus?: (did: string) => Promise<string | null>;
       logger?: { warn(message: string, meta?: Record<string, unknown>): void };
     },
   ) {}
 
   async handle(path: string, input: unknown, session: AtSessionContext): Promise<AtPlcIdentityResult> {
+    if ((await this.deps.accountStatus?.(session.did)) === 'suspended') {
+      return xrpcError(400, 'AccountTakedown', 'This account was taken down by its server');
+    }
     const caller = { canonicalAccountId: session.canonicalAccountId, did: session.did };
     switch (path) {
       case '/xrpc/com.atproto.identity.requestPlcOperationSignature': {

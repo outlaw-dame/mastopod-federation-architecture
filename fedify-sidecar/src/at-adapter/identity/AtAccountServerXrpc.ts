@@ -81,21 +81,21 @@ export class AtAccountServerXrpc {
     const caller = { canonicalAccountId: session.canonicalAccountId, did: session.did };
     switch (path) {
       case `${PREFIX}getServiceAuth`:
+        if (binding.status !== 'active') {
+          return xrpcError(400, 'AccountDeactivated', 'This account is turned off here; activate it first');
+        }
         return this.serviceAuth(input, session);
       case `${PREFIX}getSession`:
-        return callPodIdentity(this.deps, 'account-status', caller, (answer) => ({
+        return {
           status: 200,
           body: {
             did: session.did,
             handle: binding.atprotoHandle ?? session.handle,
-            // The address is the account's own business: an app password or a narrower token does not read it.
-            ...(this.mayReadEmail(session) && typeof answer['email'] === 'string'
-              ? { email: answer['email'], emailConfirmed: answer['emailConfirmed'] === true }
-              : {}),
+            ...(await this.emailOf(session, caller)),
             active: binding.status === 'active',
             ...(binding.status === 'active' ? {} : { status: binding.status }),
           },
-        }));
+        };
       case `${PREFIX}checkAccountStatus`:
         return callPodIdentity(this.deps, 'account-status', caller, async (answer) => {
           const expectedBlobs = count(answer['expectedBlobs']);
@@ -191,6 +191,22 @@ export class AtAccountServerXrpc {
       session.oauthScopes.includes('atproto') &&
       new ScopePermissions(session.oauthScopes).allowsAccount({ attr: 'status', action: 'manage' });
     return allowed ? null : xrpcError(403, 'ScopeMissingError', 'Missing required scope "account:status?action=manage"');
+  }
+
+  /**
+   * The address is the account's own business: an app password or a narrower token does not read it. Apps ask for the
+   * session often, and work without the address, so this is all they ask ActivityPods for.
+   */
+  private async emailOf(session: AtSessionContext, caller: { canonicalAccountId: string; did: string }) {
+    if (!this.mayReadEmail(session)) return {};
+    try {
+      const { status, body } = await this.deps.pod.call('account-status', { ...caller, emailOnly: true });
+      return status === 200 && typeof body['email'] === 'string'
+        ? { email: body['email'], emailConfirmed: body['emailConfirmed'] === true }
+        : {};
+    } catch {
+      return {};
+    }
   }
 
   private mayReadEmail(session: AtSessionContext): boolean {

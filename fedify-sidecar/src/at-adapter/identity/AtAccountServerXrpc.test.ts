@@ -13,7 +13,8 @@ import {
   type PodRepoHarness,
 } from '../tests/support/podRepoHarness.js';
 import { AtAccountServerXrpc } from './AtAccountServerXrpc.js';
-import type { AtPodPlcAnswer } from './AtPlcIdentityXrpc.js';
+import { AtPlcIdentityXrpc, type AtPodPlcAnswer } from './AtPlcIdentityXrpc.js';
+import { applyIdentityProjectionLocally } from './IdentityBindingSyncService.js';
 
 const NEW_SERVER = 'did:web:pds.new.example';
 const CREATE_ACCOUNT = 'com.atproto.server.createAccount';
@@ -182,7 +183,11 @@ describe('deactivateAccount and activateAccount', () => {
       const refused = await get(method, query, {});
       expect([refused.statusCode, refused.json().error], method).toEqual([400, 'RepoDeactivated']);
       expect((await get(method, query)).statusCode, `${method}, as the owner`).toBe(200);
+      // A second name beside the one the route reads opens nothing.
+      const both = await get(method, { did: 'x', repo: 'x', ...query }, {});
+      expect(both.statusCode, `${method}, naming two`).toBe(400);
     }
+    expect((await get('server.getServiceAuth', { aud: NEW_SERVER, lxm: CREATE_ACCOUNT })).json().error).toBe('AccountDeactivated');
     expect((await get('sync.getRepoStatus', { did: TEST_DID }, {})).json()).toMatchObject({
       active: false, status: 'deactivated',
     });
@@ -213,7 +218,7 @@ describe('deactivateAccount and activateAccount', () => {
   });
 
   it('cannot undo a takedown, and say why ActivityPods refused', async () => {
-    const { post, calls } = await start({
+    const { get, post, calls } = await start({
       activate: { status: 400, body: { type: 'InvalidRequest', message: 'The account is active there' } },
     });
     const refused = await post('server.activateAccount');
@@ -225,5 +230,31 @@ describe('deactivateAccount and activateAccount', () => {
       expect((await post(method)).json().error).toBe('AccountTakedown');
     }
     expect(calls).toHaveLength(before);
+    expect((await get('repo.listRecords', { repo: TEST_DID, collection: 'a.b.c' })).json().error).toBe('RepoSuspended');
+    const identity = new AtPlcIdentityXrpc({
+      pod: { call: async () => { throw new Error('not asked'); } },
+      accountStatus: async () => 'suspended',
+    });
+    const signed = await identity.handle('/xrpc/com.atproto.identity.signPlcOperation', {}, session());
+    expect(signed.body).toMatchObject({ error: 'AccountTakedown' });
+  });
+
+  it('a takedown outlives what ActivityPods says of the account', async () => {
+    await start();
+    const { identityRepo } = harness;
+    const binding = (await identityRepo.getByAtprotoDid(TEST_DID))!;
+    const sync = (status: 'active' | 'deactivated') =>
+      applyIdentityProjectionLocally(
+        {
+          canonicalAccountId: TEST_CANONICAL_ID, webId: binding.webId!, atprotoDid: TEST_DID, atprotoHandle: TEST_HANDLE,
+          atSigningKeyRef: 'signing', atRotationKeyRef: 'rotation', status,
+        } as never,
+        { identityBindingRepository: identityRepo },
+      );
+    await identityRepo.update({ ...binding, status: 'suspended', statusBeforeTakedown: 'active' });
+    for (const status of ['deactivated', 'active', 'deactivated'] as const) {
+      await sync(status);
+      expect(await identityRepo.getByAtprotoDid(TEST_DID)).toMatchObject({ status: 'suspended', statusBeforeTakedown: status });
+    }
   });
 });

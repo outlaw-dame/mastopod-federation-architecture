@@ -4827,7 +4827,13 @@ async function main() {
               activityPodsBaseUrl: process.env["ACTIVITYPODS_URL"],
               bearerToken: process.env["ACTIVITYPODS_TOKEN"],
             });
-            atPlcIdentityXrpc = new AtPlcIdentityXrpc({ pod: podIdentity, logger: atBlockLogger });
+            atPlcIdentityXrpc = new AtPlcIdentityXrpc({
+              pod: podIdentity,
+              ...(identityRepo
+                ? { accountStatus: async (did: string) => (await identityRepo.getByAtprotoDid(did))?.status ?? null }
+                : {}),
+              logger: atBlockLogger,
+            });
             const bindingSync = identityBindingSyncService;
             if (identityRepo && bindingSync) {
               atAccountServerXrpc = new AtAccountServerXrpc({

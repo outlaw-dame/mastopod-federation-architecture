@@ -355,10 +355,14 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
 
       // What an account that is turned off keeps here is its owner's alone: they may still fetch it, for example
       // pictures their new server did not get. getRepoStatus stays open: it says that the account is off.
-      const named = (did ?? repo)?.trim();
+      // Only the parameter the route reads counts, whatever else the request names.
+      const named = (path.startsWith('/xrpc/com.atproto.repo.') ? repo : did)?.trim();
       const owner = named !== undefined && named === options.viewerDid;
-      if (method === 'GET' && !owner && named?.startsWith('did:') && ACCOUNT_CONTENT_ROUTES.has(path)) {
-        if ((await this.deps.accountStatus?.(named)) === 'deactivated') throw XrpcErrors.repoDeactivated(named);
+      // An account this server took down shows its content to no one, its owner included.
+      if (method === 'GET' && named?.startsWith('did:') && ACCOUNT_CONTENT_ROUTES.has(path)) {
+        const status = await this.deps.accountStatus?.(named);
+        if (status === 'suspended') throw XrpcErrors.repoSuspended(named);
+        if (status === 'deactivated' && !owner) throw XrpcErrors.repoDeactivated(named);
       }
 
       if (method === 'GET' && path === '/xrpc/com.atproto.sync.getRepo') {
