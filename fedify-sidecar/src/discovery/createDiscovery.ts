@@ -63,6 +63,7 @@ import { Trending } from "./Trending.js";
 import { LinkPosts } from "./LinkPosts.js";
 import type { RelayLinkCounts } from "./RelayLinkCounts.js";
 import { TrendingLinks } from "./TrendingLinks.js";
+import { xrpcErrorName } from "../utils/xrpcErrorName.js";
 
 /** Read when the environment names none: both show their podcast channels to everyone. */
 const FUNKWHALE_SERVERS = "music.humanoids.be,funkwhale.juniorjpdj.pl";
@@ -81,7 +82,11 @@ export async function getJson(url: string, userAgent: string, fetchImpl: typeof 
     redirect: "error",
     signal: AbortSignal.timeout(limits.timeoutMs ?? TIMEOUT_MS),
   });
-  if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).host}`);
+  if (!response.ok) {
+    const length = Number(response.headers.get("content-length") ?? "0");
+    const why = length <= 10_000 ? xrpcErrorName(await response.text().catch(() => "")) : "";
+    throw new Error(`HTTP ${response.status} from ${new URL(url).host}${why}`);
+  }
   const declared = Number(response.headers.get("content-length") ?? "0");
   if (declared > maxBytes) throw new Error("answer too large");
   const text = await response.text();

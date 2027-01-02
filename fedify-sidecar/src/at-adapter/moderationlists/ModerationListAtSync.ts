@@ -15,6 +15,9 @@
  * per-list lock, a content hash so an unchanged list costs no commit, and ≤ 200 writes per commit (list first, then
  * items; removal the other way round). Its own Redis keys (`at:modlist:v1:`). The list record's key is derived from
  * the Pod list's URI (moderationListRkeyFor), so a lost state finds its records again instead of making a second list.
+ *
+ * A public list of people to read (purpose `app.bsky.graph.defs#curatelist`), which is not about moderation, comes the
+ * same way with `purpose: "curatelist"`; it has its own profile, so keys and state are never shared.
  */
 
 import { createHash } from 'node:crypto';
@@ -33,6 +36,7 @@ import {
 } from '../starterpacks/StarterPackAtSync.js';
 
 export const MODLIST_PURPOSE = 'app.bsky.graph.defs#modlist';
+export const CURATELIST_PURPOSE = 'app.bsky.graph.defs#curatelist';
 /**
  * Members per list. Bluesky sets no limit; this one keeps a publish (one commit per 200 writes, remote members looked
  * up ten at a time) within what one request of the Pod can wait for.
@@ -58,11 +62,27 @@ export const MODERATION_LIST_PROFILE: AtListSyncProfile = {
   listRkeyFor: moderationListRkeyFor,
 };
 
+/** A list of people to read, public in the Pod of whoever made it. */
+export const CURATION_LIST_PROFILE: AtListSyncProfile = {
+  kind: 'curatelist',
+  label: 'list',
+  ownerLabel: 'owner',
+  purpose: CURATELIST_PURPOSE,
+  statePrefix: 'at:curatelist:v1:',
+  lockPrefix: 'at:curatelist:v1:lock:',
+  starterPackRecord: false,
+  listRkeyFor: (listUri) => tidFromHash(createHash('sha256').update(`curatelist:${listUri}`).digest('hex')),
+};
+
 // ---------------------------------------------------------------------------
 // Request
 // ---------------------------------------------------------------------------
 
+/** What a list is for: whom to mute or block (left out), or whom to read. */
+export type ListPurpose = 'modlist' | 'curatelist';
+
 export interface ModerationListPublishRequest {
+  purpose?: ListPurpose;
   ownerWebId: string;
   /** The list's URI in the owner's Pod. */
   listUri: string;
@@ -75,6 +95,7 @@ export interface ModerationListPublishRequest {
 }
 
 export interface ModerationListRemoveRequest {
+  purpose?: ListPurpose;
   ownerWebId: string;
   listUri: string;
   deleted: true;
@@ -92,7 +113,9 @@ export interface ModerationListSyncResult {
 }
 
 const httpsUrl = z.string().max(MAX_URI_CHARS).refine(isHttpsUrl, 'must be an https URL');
+const purpose = z.enum(['modlist', 'curatelist']).optional();
 const publishSchema = z.object({
+  purpose,
   ownerWebId: httpsUrl,
   listUri: httpsUrl,
   deleted: z.literal(false),
@@ -102,6 +125,7 @@ const publishSchema = z.object({
   createdAt: z.string().max(64),
 }).strict();
 const removeSchema = z.object({
+  purpose,
   ownerWebId: httpsUrl,
   listUri: httpsUrl,
   deleted: z.literal(true),
@@ -115,7 +139,8 @@ export function parseModerationListSyncRequest(body: unknown): ModerationListSyn
     const parsed = removeSchema.safeParse(body);
     if (!parsed.success) throw new StarterPackInputError(describeZodError(parsed.error));
     checkSameOrigin(parsed.data.ownerWebId, parsed.data.listUri);
-    return { ownerWebId: parsed.data.ownerWebId, listUri: parsed.data.listUri, deleted: true };
+    const { ownerWebId, listUri, purpose: of } = parsed.data;
+    return { ownerWebId, listUri, deleted: true, ...(of ? { purpose: of } : {}) };
   }
   if (deleted !== false) throw new StarterPackInputError('deleted must be true or false');
   const parsed = publishSchema.safeParse(body);
@@ -132,6 +157,7 @@ export function parseModerationListSyncRequest(body: unknown): ModerationListSyn
   }
 
   return {
+    ...(data.purpose ? { purpose: data.purpose } : {}),
     ownerWebId: data.ownerWebId,
     listUri: data.listUri,
     deleted: false,
@@ -156,10 +182,13 @@ function checkSameOrigin(ownerWebId: string, listUri: string): void {
 export type ModerationListAtSyncDeps = Omit<StarterPackAtSyncDeps, 'avatars' | 'profile'>;
 
 export class ModerationListAtSync {
-  private readonly lists: StarterPackAtSync;
+  private readonly lists: Record<ListPurpose, StarterPackAtSync>;
 
   public constructor(deps: ModerationListAtSyncDeps) {
-    this.lists = new StarterPackAtSync({ ...deps, profile: MODERATION_LIST_PROFILE });
+    this.lists = {
+      modlist: new StarterPackAtSync({ ...deps, profile: MODERATION_LIST_PROFILE }),
+      curatelist: new StarterPackAtSync({ ...deps, profile: CURATION_LIST_PROFILE }),
+    };
   }
 
   /**
@@ -168,7 +197,7 @@ export class ModerationListAtSync {
    * write that did not land.
    */
   public async sync(request: ModerationListSyncRequest): Promise<ModerationListSyncResult> {
-    const result = await this.lists.sync(toListSyncRequest(request));
+    const result = await this.lists[request.purpose ?? 'modlist'].sync(toListSyncRequest(request));
     const { starterPackUri: _none, ...rest } = result;
     return rest;
   }

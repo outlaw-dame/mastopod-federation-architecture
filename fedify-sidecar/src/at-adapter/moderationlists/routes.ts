@@ -4,6 +4,7 @@
  *
  * Request: { ownerWebId, listUri, deleted: false, name, description?, members: string[], createdAt }
  *       or { ownerWebId, listUri, deleted: true }
+ *       either with purpose: "curatelist" for a public list of people to read; left out, a moderation list
  * 200 {state: "published" | "removed" | "skipped", reason?, listUri? (at://), included?, leftOut?}
  * 400 {error: "invalid_request", message}   malformed request; not retried
  * 401 {error: "unauthorized"}

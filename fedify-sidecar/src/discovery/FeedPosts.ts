@@ -12,6 +12,8 @@
  *
  * Such a reader can also tell a feed that takes it "more like this" or "less like this" about a post (feedback).
  *
+ * A public list of accounts opens the same way: its posts are what the people on it wrote (getListFeed).
+ *
  * Bounded: POSTS_PER_HOUR taken in for all feeds together. The first page is kept for a moment, so many readers of one
  * feed ask its server once.
  */
@@ -29,13 +31,14 @@ const KEPT_SECONDS = 45;
 const POSTS_PER_HOUR = 6000;
 const CONCURRENCY = 6;
 export const POST_URI = /^at:\/\/(did:(?:plc|web):[a-zA-Z0-9._:%-]{1,2000})\/app\.bsky\.feed\.post\/[a-zA-Z0-9._:~-]{1,512}$/u;
+export const LIST_URI = /^at:\/\/(did:(?:plc|web):[a-zA-Z0-9._:%-]{1,2000})\/app\.bsky\.graph\.list\/[a-zA-Z0-9._:~-]{1,512}$/u;
 const PIN = "app.bsky.feed.defs#reasonPin";
 
 export interface PostCounts { likes: number; reposts: number; replies: number }
 
 export interface FeedPostsAnswer {
-  /** sign-in: it has nothing to show without knowing who reads, or doesn't take the reader's account. gone: there is no such feed. unavailable: its server didn't answer. */
-  status: "ok" | "sign-in" | "gone" | "unavailable";
+  /** sign-in: it has nothing to show without knowing who reads, or doesn't take the reader's account. gone: there is no such feed. members: only members of its community can read it, in that community's own app. unavailable: its server didn't answer. */
+  status: "ok" | "sign-in" | "gone" | "members" | "unavailable";
   /** Post addresses in the feed's order. They reach the app one by one over the next seconds. */
   uris: string[];
   /** How often each post was liked, reposted and answered on its whole network, by address: the app's own counts know only what reached it. */
@@ -82,12 +85,14 @@ export class FeedPosts {
   }) {}
 
   async open(uri: string, options: { limit?: number; cursor?: string | null; viewer?: string | null } = {}): Promise<FeedPostsAnswer> {
-    const maker = FEED_URI.exec(uri)?.[1];
+    const listMaker = LIST_URI.exec(uri)?.[1];
+    const maker = listMaker ?? FEED_URI.exec(uri)?.[1];
     if (!maker || (await screenRefuses(this.deps.screen, maker, this.deps.logger))) return nothing("gone");
     const limit = Math.min(MAX_FEED_PAGE, Math.max(1, Math.floor(options.limit ?? 20)));
     const { cursor = null, viewer = null } = options;
-    const params = { feed: uri, limit: String(limit), ...(cursor ? { cursor } : {}) };
-    if (viewer) return this.list(params, viewer);
+    const params: Record<string, string> = { [listMaker ? "list" : "feed"]: uri, limit: String(limit), ...(cursor ? { cursor } : {}) };
+    // A list is the same for everyone.
+    if (viewer && !listMaker) return this.list(params, viewer);
     const key = `discovery:feed-posts:v2:${createHash("sha256").update(JSON.stringify([uri, limit, cursor])).digest("hex")}`;
     const known = this.running.get(key);
     if (known) return known;
@@ -143,14 +148,16 @@ export class FeedPosts {
         if (!read) return nothing("sign-in");
         body = record(read);
       } else {
-        body = record(await this.deps.appView("app.bsky.feed.getFeed", params));
+        body = record(await this.deps.appView(params["list"] ? "app.bsky.feed.getListFeed" : "app.bsky.feed.getFeed", params));
       }
       if (!Array.isArray(body?.["feed"])) throw new Error("the AppView did not answer with posts");
     } catch (error) {
       const status = statusOf(error);
-      if (status === 401 || (!viewer && PERSONAL_FEEDS.has(params["feed"]!))) return nothing("sign-in");
+      if (status === 401 || (!viewer && PERSONAL_FEEDS.has(params["feed"] ?? ""))) return nothing("sign-in");
+      // A members-only community on Blacksky is a feed too, but what is in it is never handed to another app.
+      if (status === 400 && error instanceof Error && error.message.endsWith(" (SpaceBackedFeed)")) return nothing("members");
       if (status === 400 && !params["cursor"]) return nothing("gone");
-      this.deps.logger?.warn("discovery: a feed could not be read", { feed: params["feed"], error: error instanceof Error ? error.message : String(error) });
+      this.deps.logger?.warn("discovery: a feed could not be read", { feed: params["feed"] ?? params["list"], error: error instanceof Error ? error.message : String(error) });
       return nothing("unavailable");
     }
     const entries = asArray(body["feed"]).map(record);

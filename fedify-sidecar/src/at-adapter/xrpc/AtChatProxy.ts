@@ -33,6 +33,7 @@
 import { ScopePermissions } from '@atproto/oauth-scopes';
 import { fetch as undiciFetch } from 'undici';
 import { parsePublicHttpUrl, publicDispatcher } from '../../utils/safeHttp.js';
+import { xrpcErrorName } from '../../utils/xrpcErrorName.js';
 import type { AtSessionContext } from '../auth/AtSessionTypes.js';
 
 export const DEFAULT_CHAT_SERVICE_DID = 'did:web:api.bsky.chat';
@@ -454,7 +455,9 @@ export async function readAppViewAs(
     headers: {},
     session: sessionOf(binding, binding.atprotoDid),
   });
-  if (answer.status !== 200 || !Buffer.isBuffer(answer.body)) throw new Error(`HTTP ${answer.status} from the AppView`);
+  if (answer.status !== 200 || !Buffer.isBuffer(answer.body)) {
+    throw new Error(`HTTP ${answer.status} from the AppView${Buffer.isBuffer(answer.body) ? xrpcErrorName(answer.body.toString('utf8')) : ''}`);
+  }
   return JSON.parse(answer.body.toString('utf8'));
 }
 

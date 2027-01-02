@@ -164,6 +164,19 @@ describe('moderation list ATProto sync (real repository)', () => {
     expect(redis.keys(/^at:starterpack:/)).toEqual([]);
   });
 
+  it('publishes a list of people to read with its own purpose and key, apart from a moderation list of the same address', async () => {
+    const moderation = await sync.sync(publish());
+    const result = await sync.sync({ ...publish(), purpose: 'curatelist' });
+    expect(result.state).toBe('published');
+    expect(result.listUri).not.toBe(moderation.listUri);
+    expect(commits.at(-1)!.idempotencyKey).toMatch(/^curatelist:/);
+    const lists = await records(LIST_COLLECTION);
+    expect(lists.find(({ uri }) => uri === result.listUri)!.value['purpose']).toBe('app.bsky.graph.defs#curatelist');
+
+    await sync.sync({ ownerWebId: publish().ownerWebId, listUri: LIST_URI, deleted: true, purpose: 'curatelist' });
+    expect((await records(LIST_COLLECTION)).map(({ uri }) => uri)).toEqual([moderation.listUri]);
+  });
+
   it('does not commit again when nothing changed, and writes only the items that changed', async () => {
     const first = await sync.sync(publish());
     const commitsBefore = harness.shard.commitCount;

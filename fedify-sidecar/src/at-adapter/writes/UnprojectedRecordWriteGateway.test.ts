@@ -72,7 +72,7 @@ const declaration = {
 };
 
 describe("UnprojectedRecordWriteGateway", () => {
-  it("refuses a story with a word the server doesn't allow, and screens nothing else", async () => {
+  it("refuses a story or community comment with a word the server doesn't allow, and screens nothing else", async () => {
     const screenLocalAtproto = vi.fn(async (record: Record<string, unknown>) => ({
       appliedAction: JSON.stringify(record).includes("badword") ? "reject" : "accept",
     }));
@@ -87,6 +87,17 @@ describe("UnprojectedRecordWriteGateway", () => {
     await expect(gateway.putRecord(story("a badword here"), AUTH)).rejects.toThrow(/doesn't allow/);
     await expect(gateway.createRecord(story("a beach"), AUTH)).resolves.toMatchObject({
       uri: `at://${DID}/so.sprk.story.post/3mabcdefghi2a`,
+    });
+    const comment = (content: string) => ({
+      repo: DID,
+      collection: "social.coves.community.comment",
+      rkey: "3mabcdefghi2b",
+      record: { $type: "social.coves.community.comment", content, createdAt: "2027-01-02T00:00:00Z" },
+    });
+    await expect(gateway.createRecord(comment("a badword here"), AUTH)).rejects.toThrow(/This comment .* doesn't allow/);
+    await expect(gateway.putRecord(comment("a badword here"), AUTH)).rejects.toThrow(/doesn't allow/);
+    await expect(gateway.createRecord(comment("a beach"), AUTH)).resolves.toMatchObject({
+      uri: `at://${DID}/social.coves.community.comment/3mabcdefghi2b`,
     });
     screenLocalAtproto.mockClear();
     await gateway.createRecord(
