@@ -1,0 +1,45 @@
+name: Ready-made classifiers beside the harm check
+
+# Logs numbers, never a collected post. Nothing is kept after the run.
+on:
+  push:
+    branches: [claude/project-thread-iarz8d]
+    paths: ['fedify-sidecar/scripts/ready-test/**', '.github/workflows/ready-test.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: bluesky, source: bluesky, from: '2027-01-02T03:00:00Z', live: 9000, marks: 'yes', judged: 380 }
+          - { label: fediverse, source: fediverse, from: '', live: 9000, marks: 'no', judged: 160 }
+    name: ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: |
+          npm ci --ignore-scripts --no-audit --no-fund >/dev/null & A=$!
+          (cd topic-model && npm ci --no-audit --no-fund >/dev/null && node prefetch.mjs "$RUNNER_TEMP/model") & B=$!
+          (pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q "transformers>=4.56,<6" safetensors huggingface_hub) & C=$!
+          wait $A; wait $B; wait $C
+        working-directory: fedify-sidecar
+      - run: node --import tsx scripts/flag-test/posts.ts "$RUNNER_TEMP/posts.json"
+        working-directory: fedify-sidecar
+        env: { LIVE: '${{ matrix.live }}', FROM: '${{ matrix.from }}', SOURCE: '${{ matrix.source }}', MARKS: '${{ matrix.marks }}' }
+      - run: printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node scripts/ready-test/eg.mjs "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/eg-{}.json" "$RUNNER_TEMP/model" {} 4
+        working-directory: fedify-sidecar
+      - run: python scripts/ready-test/ready.py "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/ready.json"
+        working-directory: fedify-sidecar
+        env: { HF_HUB_DISABLE_TELEMETRY: '1', HF_HUB_DISABLE_PROGRESS_BARS: '1' }
+      - run: node scripts/ready-test/compare.mjs "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/ready.json" '${{ matrix.label }}' "$RUNNER_TEMP"/eg-*.json
+        working-directory: fedify-sidecar
+        env: { OPENAI_API_KEY: '${{ secrets.OPENAI_API_KEY }}', MOST_JUDGED: '${{ matrix.judged }}' }
