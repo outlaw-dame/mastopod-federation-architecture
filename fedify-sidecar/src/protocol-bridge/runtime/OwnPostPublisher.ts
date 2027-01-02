@@ -9,6 +9,7 @@
  * delivers to the people concerned on this server itself, as for any post.
  */
 import { createHash } from "node:crypto";
+import type { CanonicalIntent } from "../canonical/CanonicalIntent.js";
 import type { AtCommitV1 } from "../../at-adapter/events/AtRepoEvents.js";
 import { ProtocolBridgeAdapterError } from "../adapters/ProtocolBridgeAdapterError.js";
 import { AtprotoToCanonicalTranslator } from "../atproto/AtprotoToCanonicalTranslator.js";
@@ -26,6 +27,9 @@ import { AtToApProjectionWorker } from "../workers/AtToApProjectionWorker.js";
 import type { ActivityPubBridgeIngressEvent } from "../events/ActivityPubBridgeEvents.js";
 import type { ActivityPubBridgeReceipt } from "./ActivityPubBridgeIngressClient.js";
 import type { PostLinkStore } from "./PostLinkStore.js";
+import type { AtRecordReader } from "../../at-adapter/repo/AtRecordReader.js";
+import { replyPolicyOfThreadgate } from "../atproto/translators/BskyThreadgateTranslator.js";
+import { quotePolicyOfPostgate } from "../atproto/translators/BskyPostgateTranslator.js";
 
 const POST = "app.bsky.feed.post";
 /** A post the Pod keeps failing on is given up after this long, so that it can't hold up everyone else's. */
@@ -50,6 +54,8 @@ export interface OwnPostPublisherDeps {
   translationContext: TranslationContext;
   projectionContext: ProjectionContext;
   failures: FailureClock;
+  /** Reads who may reply to a post and quote it, so that its fediverse version says the same. */
+  gates?: Pick<AtRecordReader, "getRecord">;
   logger?: Logger;
   now?: () => number;
 }
@@ -59,7 +65,7 @@ export class OwnPostPublisher {
 
   constructor(private readonly deps: OwnPostPublisherDeps) {
     this.worker = new AtToApProjectionWorker(
-      new OwnRecordTranslator(),
+      new OwnRecordTranslator(deps.gates),
       new OwnPostToActivityPubProjector(deps.projectors),
       { evaluate: async () => ({ allowed: true }) },
       deps.ledger,
@@ -107,13 +113,40 @@ export class OwnPostPublisher {
 export class OwnRecordTranslator extends TranslatorRegistry<unknown> {
   private readonly general = new AtprotoToCanonicalTranslator();
 
+  constructor(private readonly gates?: Pick<AtRecordReader, "getRecord">) {
+    super();
+  }
+
   override async translate(event: unknown, ctx: TranslationContext) {
-    const intent = await this.general.translate(event, ctx);
+    const translated = await this.general.translate(event, ctx);
+    const intent = translated ? await this.withLimits(translated, event as { repoDid?: unknown; rkey?: unknown }) : null;
     const rev = (event as { rev?: unknown }).rev;
     if (!intent || typeof rev !== "string") return intent;
     return {
       ...intent,
       canonicalIntentId: createHash("sha256").update(`${intent.canonicalIntentId}:${rev}`).digest("hex"),
+    };
+  }
+
+  /**
+   * The post with the limits its author put on it, kept in two records under the post's own key. One that can't be
+   * read stops the post here, to be tried again: it must not go out open to everyone.
+   */
+  private async withLimits(intent: CanonicalIntent, event: { repoDid?: unknown; rkey?: unknown }): Promise<CanonicalIntent> {
+    const { repoDid, rkey } = event;
+    if (!this.gates || (intent.kind !== "PostCreate" && intent.kind !== "PostEdit")) return intent;
+    if (typeof repoDid !== "string" || typeof rkey !== "string") return intent;
+    const [threadgate, postgate] = await Promise.all([
+      this.gates.getRecord(repoDid, "app.bsky.feed.threadgate", rkey),
+      this.gates.getRecord(repoDid, "app.bsky.feed.postgate", rkey),
+    ]);
+    if (!threadgate && !postgate) return intent;
+    return {
+      ...intent,
+      interactionPolicy: {
+        canReply: replyPolicyOfThreadgate(threadgate?.value),
+        canQuote: quotePolicyOfPostgate(postgate?.value),
+      },
     };
   }
 }

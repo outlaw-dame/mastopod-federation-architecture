@@ -431,8 +431,9 @@ export function parseAtUri(
  *
  * Lexicon:
  *   allow: []                                          → nobody
- *   allow: [{$type: "app.bsky.feed.threadgate#followingRule"}] → followers
- *   allow: [{$type: "app.bsky.feed.threadgate#mentionRule"}]   → mentioned
+ *   allow: [followerRule, mentionRule]                 → followers
+ *   allow: [followingRule, mentionRule]                → following
+ *   allow: [mentionRule]                               → mentioned
  */
 export function buildThreadgateRecord(
   policy: CanonicalInteractionPolicy | null | undefined,
@@ -447,7 +448,16 @@ export function buildThreadgateRecord(
   let allow: Array<Record<string, unknown>>;
   switch (canReply) {
     case "followers":
-      allow = [{ $type: "app.bsky.feed.threadgate#followingRule" }];
+      allow = [
+        { $type: "app.bsky.feed.threadgate#followerRule" },
+        { $type: "app.bsky.feed.threadgate#mentionRule" },
+      ];
+      break;
+    case "following":
+      allow = [
+        { $type: "app.bsky.feed.threadgate#followingRule" },
+        { $type: "app.bsky.feed.threadgate#mentionRule" },
+      ];
       break;
     case "mentioned":
       allow = [{ $type: "app.bsky.feed.threadgate#mentionRule" }];

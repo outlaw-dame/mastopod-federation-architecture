@@ -16,11 +16,14 @@ import { canonicalObjectIdentityKey } from "./CanonicalObjectRef.js";
  * `interactionPolicy.canReply` ActivityPub vocabulary.
  *
  * - "everyone"   → no threadgate; AP `automaticApproval: PUBLIC`
- * - "followers"  → threadgate `followingRule`; AP `automaticApproval: ${actor}/followers`
- * - "mentioned"  → threadgate `mentionRule`; AP has no direct equivalent (emitted as empty)
- * - "nobody"     → threadgate `allow: []`; AP `canReply: {}` (empty = no one permitted)
+ * - "followers"  → the author's followers: threadgate `followerRule`; AP `${actor}/followers`
+ * - "following"  → the accounts the author follows: threadgate `followingRule`; AP `${actor}/following`
+ * - "mentioned"  → threadgate `mentionRule`; AP the author and the mentioned accounts
+ * - "nobody"     → threadgate `allow: []`; AP the author alone. Never an empty `canReply`, which means anyone.
+ *
+ * Whoever a post mentions may answer it under "followers" and "following" too, as on GoToSocial.
  */
-export type CanonicalReplyPolicy = "everyone" | "followers" | "mentioned" | "nobody";
+export type CanonicalReplyPolicy = "everyone" | "followers" | "following" | "mentioned" | "nobody";
 
 /**
  * Who may quote a post.
@@ -29,7 +32,9 @@ export type CanonicalReplyPolicy = "everyone" | "followers" | "mentioned" | "nob
  * FEP-044f / GoToSocial `interactionPolicy.canQuote` ActivityPub vocabulary.
  *
  * - "everyone" → no postgate; AP `automaticApproval: PUBLIC`
- * - "nobody"   → postgate `disableRule`; AP `canQuote: {}` (empty)
+ * - "nobody"   → postgate `disableRule`; AP `automaticApproval: ${actor}` (the author alone)
+ *
+ * A postgate has no rule for followers, so a post its followers may quote is "nobody" here: never wider than asked.
  */
 export type CanonicalQuotePolicy = "everyone" | "nobody";
 

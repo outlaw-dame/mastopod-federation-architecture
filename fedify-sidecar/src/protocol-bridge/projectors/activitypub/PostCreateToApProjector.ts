@@ -191,7 +191,7 @@ export class PostCreateToApProjector implements CanonicalProjector<ActivityPubPr
       object["_misskey_quote"] = quoteId;
     }
     // GoToSocial / FEP-044f interaction policy: advertise reply + quote policy on all published objects.
-    object["interactionPolicy"] = buildApInteractionPolicy(intent.interactionPolicy, actorId);
+    object["interactionPolicy"] = buildApInteractionPolicy(intent.interactionPolicy, actorId, mentionRecipients);
     // Misskey FEP-e232 compatibility: include quote ref as a Link tag so tag-array consumers also find the quote ref
     const quoteLinkTags: Array<Record<string, unknown>> = quoteId
       ? [buildApObjectLinkTag(quoteId, { rel: "https://misskey-hub.net/ns#_misskey_quote" })]
