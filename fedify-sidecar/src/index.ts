@@ -4829,9 +4829,7 @@ async function main() {
             });
             atPlcIdentityXrpc = new AtPlcIdentityXrpc({
               pod: podIdentity,
-              ...(identityRepo
-                ? { accountStatus: async (did: string) => (await identityRepo.getByAtprotoDid(did))?.status ?? null }
-                : {}),
+              accountStatus: async (did) => (await identityRepo?.getByAtprotoDid(did))?.status ?? null,
               logger: atBlockLogger,
             });
             const bindingSync = identityBindingSyncService;
