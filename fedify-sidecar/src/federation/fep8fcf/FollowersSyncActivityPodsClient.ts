@@ -16,6 +16,10 @@
  *          ?remoteActorUri={encoded}
  *        → { localActors: Array<{ actorUri: string; identifier: string }> }
  *
+ *   GET  /api/internal/followers-sync/followed-actors
+ *          ?after={encoded}
+ *        → { origin: string, actors: string[], next: string|null }
+ *
  *   POST /api/internal/followers-sync/unfollow
  *        Body: { localActorIdentifier: string; remoteActorUri: string }
  *        → 200 OK
@@ -43,6 +47,14 @@ export interface FollowersSyncApClientConfig {
 export interface LocalActorFollowerRecord {
   actorUri: string;
   identifier: string;
+}
+
+/** Remote actors that anyone on the Pod provider follows. `next` is the `after` of the page that follows. */
+export interface FollowedActorsPage {
+  /** The provider whose accounts these are followed by. */
+  origin: string;
+  actors: string[];
+  next: string | null;
 }
 
 type BoundedResponseBody = AsyncIterable<Uint8Array> & {
@@ -169,6 +181,32 @@ export class FollowersSyncActivityPodsClient {
       const normalized = normalizeAuthorityError(err, "getLocalFollowersOfRemote");
       logger.warn("[fep8fcf] getLocalFollowersOfRemote: authority read failed", {
         remoteActorUri,
+        code: normalized.code,
+        status: normalized.statusCode,
+        error: normalized.message,
+      });
+      throw normalized;
+    }
+  }
+
+  async getFollowedActors(after?: string): Promise<FollowedActorsPage> {
+    const url = `${this.baseUrl}/api/internal/followers-sync/followed-actors` +
+      (after === undefined ? "" : `?after=${encodeURIComponent(after)}`);
+    try {
+      const body = await this.getAuthorityJson(url, "getFollowedActors");
+      const { origin, actors, next } = body;
+      // The addresses are handed on as the Pod has them: they are compared with others letter by letter.
+      const isUri = (value: unknown): value is string => normalizeHttpUri(value, this.maxUriBytes) !== null;
+      if (!isUri(origin) || !Array.isArray(actors) || !actors.every(isUri) || (next !== null && !isUri(next))) {
+        throw authorityError("ActivityPods followed actors response is not a page of actors", "invalid_response");
+      }
+      if (actors.length > this.maxCollectionItems) {
+        throw authorityError("ActivityPods followed actors response exceeds item limit", "collection_too_large");
+      }
+      return { origin, actors, next };
+    } catch (err) {
+      const normalized = normalizeAuthorityError(err, "getFollowedActors");
+      logger.warn("[fep8fcf] getFollowedActors: authority read failed", {
         code: normalized.code,
         status: normalized.statusCode,
         error: normalized.message,

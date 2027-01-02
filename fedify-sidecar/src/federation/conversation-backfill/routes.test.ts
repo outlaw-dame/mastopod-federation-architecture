@@ -1,6 +1,6 @@
 import Fastify from "fastify";
 import { describe, expect, it, vi } from "vitest";
-import { registerConversationRefreshRoute, registerCountsRefreshRoute } from "./routes.js";
+import { registerConversationRefreshRoute, registerCountsRefreshRoute, registerFollowedActorsRoute } from "./routes.js";
 
 const TOKEN = "t".repeat(40);
 
@@ -55,5 +55,31 @@ describe("POST /internal/ap/counts/refresh", () => {
     expect((await ask({ uris: [POST] }, { auth: "Bearer wrong" })).statusCode).toBe(401);
     for (const uris of [undefined, [], [7], POST, ["x".repeat(4000)], Array(51).fill(POST)]) expect((await ask({ uris })).statusCode).toBe(400);
     expect((await ask({ uris: [POST] }, { taking: null })).statusCode).toBe(503);
+  });
+});
+
+describe("GET /internal/ap/followed-actors", () => {
+  const page = { origin: "https://pods.example", actors: ["https://remote.example/users/bob"], next: null };
+  const ask = async (query = "", { auth = `Bearer ${TOKEN}`, read = vi.fn(async (_after?: string) => page) as any } = {}) => {
+    const server = Fastify();
+    registerFollowedActorsRoute(server, { token: TOKEN, read });
+    const res = await server.inject({ method: "GET", url: `/internal/ap/followed-actors${query}`, headers: { authorization: auth } });
+    return { status: res.statusCode, body: res.json(), read };
+  };
+
+  it("hands on the Pod's page", async () => {
+    const { status, body, read } = await ask(`?after=${encodeURIComponent("https://a.example/1")}`);
+    expect([status, body]).toEqual([200, page]);
+    expect(read).toHaveBeenCalledWith("https://a.example/1");
+  });
+
+  it("refuses anyone without the token, and what isn't an address", async () => {
+    expect((await ask("", { auth: "Bearer wrong" })).status).toBe(401);
+    expect((await ask("?after=urn:x")).status).toBe(400);
+  });
+
+  it("says so when the Pod can't answer, never an empty list", async () => {
+    expect(await ask("", { read: vi.fn(async () => { throw new Error("down"); }) })).toMatchObject({ status: 503, body: { error: "unavailable" } });
+    expect((await ask("", { read: null })).status).toBe(503);
   });
 });

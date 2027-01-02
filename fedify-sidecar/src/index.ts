@@ -87,7 +87,7 @@ import type { ProfileScreen } from "./discovery/AccountProfiles.js";
 import { createDiscovery, discoveryAppView, outsideList } from "./discovery/createDiscovery.js";
 import { PackIndex } from "./discovery/PackIndex.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
-import { registerConversationRefreshRoute, registerCountsRefreshRoute } from "./federation/conversation-backfill/routes.js";
+import { registerConversationRefreshRoute, registerCountsRefreshRoute, registerFollowedActorsRoute } from "./federation/conversation-backfill/routes.js";
 import { registerInboundScreenRoute } from "./delivery/inbound-screen-route.js";
 import { ListsInForce, registerListsInForceRoute } from "./admin/moderation/lists-in-force.js";
 import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
@@ -333,6 +333,7 @@ import { registerAtIdentityObservabilityFastifyRoutes } from "./admin/at-observa
 import { FedifyKvAdapter } from "./federation/FedifyKvAdapter.js";
 import { createFedifyAdapter, type FedifyFederationAdapter } from "./federation/FedifyFederationAdapter.js";
 import { registerFedifyRoutes, registerFedifyActorAlias } from "./federation/FedifyFastifyBridge.js";
+import { FollowersSyncActivityPodsClient } from "./federation/fep8fcf/FollowersSyncActivityPodsClient.js";
 import { FollowersSyncService } from "./federation/fep8fcf/FollowersSyncService.js";
 import { registerFollowersSyncRoutes } from "./federation/fep8fcf/FollowersSyncFastifyBridge.js";
 import { registerBlockedCollectionRoutes } from "./federation/fep-c648/BlockedCollectionFastifyBridge.js";
@@ -3143,6 +3144,14 @@ async function main() {
 
     // Posts an app shows whose counts it read a while ago.
     registerCountsRefreshRoute(app, { token: config.sidecarToken, ask: countsRefresh && ((uris) => countsRefresh!.ask(uris)) });
+
+    // Whom the people here follow, for an app that keeps those people's posts longer.
+    const followsPodUrl = process.env["ACTIVITYPODS_URL"];
+    const followsPodToken = process.env["ACTIVITYPODS_TOKEN"];
+    const followsClient = followsPodUrl && followsPodToken
+      ? new FollowersSyncActivityPodsClient({ activityPodsUrl: followsPodUrl, activityPodsToken: followsPodToken })
+      : null;
+    registerFollowedActorsRoute(app, { token: config.sidecarToken, read: followsClient && ((after) => followsClient.getFollowedActors(after)) });
 
     const enableFep3ab2Streaming = (process.env["ENABLE_FEP_3AB2_STREAMING"] ?? "true") !== "false";
     if (enableFep3ab2Streaming) {
