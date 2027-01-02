@@ -174,6 +174,7 @@ runSecureWorker({
         sourceResolver: message.sourceResolver || '',
         mimeType: validatedMedia.mimeType,
         presentation: gifAsVideo ? 'gif' : '',
+        onlyIfWanted: message.onlyIfWanted || '',
         sourceObjectKey: transientObjectKey || '',
         signals: serializedSignals
       });

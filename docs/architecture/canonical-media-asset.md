@@ -219,6 +219,8 @@ what was viewed longest ago goes sooner. Every network goes through the same pat
 3. Not cached: the fetch worker gets it (SSRF guard on every redirect, size and type caps, sniffed type),
    the image/video workers re-encode it with metadata removed and make thumbnails, and finalize records
    the source. The first view waits up to `REMOTE_MEDIA_WAIT_MS`, then gets 503 with Retry-After.
+   A video that nobody waits for any more when its turn comes is not prepared, so those swiped past don't hold up the
+   one on screen; the next view starts it again.
 4. Takedowns (`/internal/remote-media/block`, by source URL or content hash) are checked before every
    serve and drop the cached copy at once, so a cached copy is never served after a takedown.
 5. Eviction deletes the bytes only when no local account holds the same SHA-256.

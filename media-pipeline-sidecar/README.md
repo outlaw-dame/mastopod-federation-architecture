@@ -198,7 +198,8 @@ pipeline's processed copy. See `docs/architecture/canonical-media-asset.md` sect
 
 - `GET /media/proxy/<sig>/<base64url(url)>[?variant=thumbnail|preview]`: 302 to the processed copy;
   fetches it through the pipeline on a miss (first view waits up to `REMOTE_MEDIA_WAIT_MS`, default 8000);
-  410 after a takedown; 404 for a link this service did not sign.
+  410 after a takedown; 404 for a link this service did not sign. A video whose reader has gone (closed the request,
+  or didn't ask again within 30 seconds of a 503) by the time its turn comes is left out; the next view starts it again.
 - `POST /internal/remote-media/links` `{"urls": [...]}` returns signed proxy links.
 - `POST /internal/remote-media/block` and `/unblock` `{"sourceUrl"?, "sha256"?, "reason"?}`.
 - `POST /internal/remote-media/refresh` `{"items": [{"url", "account"?}]}` (up to 8): a remote profile's

@@ -280,6 +280,31 @@ export class RemoteMediaCache {
     return (await this.store.get(this.key('fetching', remoteSourceId(sourceUrl)))) !== null;
   }
 
+  /** Somebody waits for it: it counts as wanted for at least `seconds` from now. */
+  async keepWanted(sourceUrl: string, seconds: number): Promise<void> {
+    const key = this.key('wanted', remoteSourceId(sourceUrl));
+    if (await this.store.expire(key, seconds, 'GT')) return;
+    if ((await this.store.set(key, '1', { NX: true, EX: seconds })) !== null) return;
+    // It has a longer time already, or somebody else just made it, perhaps with a shorter one.
+    await this.store.expire(key, seconds, 'GT');
+  }
+
+  /**
+   * Gives up a fetch that nobody waits for any more, so that the next view starts a new one. False when somebody does
+   * wait: then the caller goes on with it.
+   */
+  async giveUpUnwanted(sourceUrl: string): Promise<boolean> {
+    if (await this.isWanted(sourceUrl)) return false;
+    await this.store.del(this.key('fetching', remoteSourceId(sourceUrl)));
+    // Somebody may have come just before the claim went, and so started no fetch of their own.
+    return !(await this.isWanted(sourceUrl)) || !(await this.claimFetch(sourceUrl));
+  }
+
+  /** What a post of ours holds on to is wanted whether or not anybody is looking. */
+  private async isWanted(sourceUrl: string): Promise<boolean> {
+    return (await this.store.get(this.key('wanted', remoteSourceId(sourceUrl)))) !== null || (await this.isPinned(sourceUrl));
+  }
+
   /** Keep a remote-source fetch claim through a durable retry cooldown.
    * Existing claims may only be lengthened (Redis/Valkey EXPIRE GT); a
    * concurrently acquired claim is never overwritten. */
