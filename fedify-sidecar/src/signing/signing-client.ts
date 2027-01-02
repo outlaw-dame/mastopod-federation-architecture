@@ -289,6 +289,8 @@ export class SigningClient {
     did: string;
     aud: string;
     lxm: string;
+    /** Only for com.atproto.server.createAccount: when the token ends (Unix seconds), at most an hour from now. */
+    exp?: number;
   }): Promise<{ token: string; exp: number }> {
     return this._callAtprotoEndpoint<{ token: string; exp: number }>(
       "POST",

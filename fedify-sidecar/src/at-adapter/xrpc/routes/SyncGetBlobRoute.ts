@@ -76,7 +76,7 @@ export class SyncGetBlobRoute {
   public async handle(
     did: string | undefined,
     cid: string | undefined,
-    options: { head?: boolean } = {},
+    options: { head?: boolean; owner?: boolean } = {},
   ): Promise<SyncGetBlobResult> {
     if (!did || !did.trim()) {
       throw XrpcErrors.invalidRequest("did parameter is required");
@@ -102,7 +102,7 @@ export class SyncGetBlobRoute {
     const status = this.deps.accountStatus ? await this.deps.accountStatus(resolved.did) : null;
     if (status === 'takendown') throw XrpcErrors.repoTakendown(resolved.did);
     if (status === 'suspended') throw XrpcErrors.repoSuspended(resolved.did);
-    if (status === 'deactivated') throw XrpcErrors.repoDeactivated(resolved.did);
+    if (status === 'deactivated' && !options.owner) throw XrpcErrors.repoDeactivated(resolved.did);
 
     if (this.deps.blobLifecycle && (await this.deps.blobLifecycle.access(resolved.did, trimmedCid)) !== 'ok') {
       // Temporary (not yet referenced by a record) and taken-down blobs are not served.

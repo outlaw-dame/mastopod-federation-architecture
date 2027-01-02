@@ -125,6 +125,16 @@ export interface AtXrpcServer {
 // Security headers applied to every HTTP response
 // ---------------------------------------------------------------------------
 
+/** Reads of an account's own content, which stop being public when it is turned off (getBlob and listBlobs: in their routes). */
+export const ACCOUNT_CONTENT_ROUTES: ReadonlySet<string> = new Set([
+  '/xrpc/com.atproto.sync.getRepo',
+  '/xrpc/com.atproto.sync.getLatestCommit',
+  '/xrpc/com.atproto.sync.getRecord',
+  '/xrpc/com.atproto.repo.getRecord',
+  '/xrpc/com.atproto.repo.listRecords',
+  '/xrpc/com.atproto.repo.describeRepo',
+]);
+
 /** Routes answered from the Pod repository service. */
 const REPO_READ_ROUTES = new Set([
   '/xrpc/com.atproto.sync.getRepo',
@@ -319,7 +329,7 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
     path: string,
     query: Record<string, string | undefined>,
     clientIp?: string,
-    options: { head?: boolean } = {}
+    options: { head?: boolean; viewerDid?: string } = {}
   ): Promise<{ status: number; headers: Record<string, string>; body: any }> {
     try {
       // TODO (Phase 5): Implement rate limiting middleware here.
@@ -341,6 +351,14 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
       if (method === 'GET' && REPO_READ_ROUTES.has(path)) {
         // Fail closed while the repository service is not ready.
         await this.deps.repoReadiness?.assertReady();
+      }
+
+      // What an account that is turned off keeps here is its owner's alone: they may still fetch it, for example
+      // pictures their new server did not get. getRepoStatus stays open: it says that the account is off.
+      const named = (did ?? repo)?.trim();
+      const owner = named !== undefined && named === options.viewerDid;
+      if (method === 'GET' && !owner && named?.startsWith('did:') && ACCOUNT_CONTENT_ROUTES.has(path)) {
+        if ((await this.deps.accountStatus?.(named)) === 'deactivated') throw XrpcErrors.repoDeactivated(named);
       }
 
       if (method === 'GET' && path === '/xrpc/com.atproto.sync.getRepo') {
@@ -366,13 +384,13 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
             body: { error: 'MethodNotImplemented', message: 'Blob reads are not configured' }
           };
         }
-        result = await this.getBlobRoute.handle(did as string, cid as string, { head: options.head === true });
+        result = await this.getBlobRoute.handle(did as string, cid as string, { head: options.head === true, owner });
 
       } else if (method === 'GET' && path === '/xrpc/com.atproto.sync.listBlobs') {
         if (!this.listBlobsRoute) {
           return { status: 501, headers: { ...SECURITY_HEADERS }, body: { error: 'MethodNotImplemented', message: 'Blob listing not configured' } };
         }
-        result = await this.listBlobsRoute.handle(did, cursor, limitValue);
+        result = await this.listBlobsRoute.handle(did, cursor, limitValue, { owner });
 
       } else if (method === 'GET' && path === '/xrpc/com.atproto.repo.getRecord') {
         result = await this.getRecordRoute.handle(

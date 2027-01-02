@@ -67,7 +67,16 @@ export interface AtPodPlcAnswer {
 }
 
 /** The last part of the internal route's path. */
-export type AtPodPlcMethod = 'request-signature' | 'sign' | 'submit' | 'recommended' | 'update-handle';
+export type AtPodPlcMethod =
+  | 'request-signature'
+  | 'sign'
+  | 'submit'
+  | 'recommended'
+  | 'update-handle'
+  // The account's own state (AtAccountServerXrpc).
+  | 'account-status'
+  | 'activate'
+  | 'deactivate';
 
 export interface AtPodPlcIdentityClient {
   call(
@@ -148,7 +157,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function xrpcError(status: number, error: string, message: string): AtPlcIdentityResult {
+export function xrpcError(status: number, error: string, message: string): AtPlcIdentityResult {
   return { status, body: { error, message } };
 }
 
@@ -251,45 +260,59 @@ export class AtPlcIdentityXrpc {
     return { value };
   }
 
-  private async forward(
+  private forward(
     method: AtPodPlcMethod,
     payload: Record<string, unknown>,
     onSuccess: (answer: Record<string, unknown>) => AtPlcIdentityResult,
   ): Promise<AtPlcIdentityResult> {
-    let answer: AtPodPlcAnswer;
-    try {
-      answer = await this.deps.pod.call(method, payload);
-    } catch (error) {
-      this.deps.logger?.warn('[at-plc-identity] ActivityPods could not be reached', {
-        method,
-        error: error instanceof Error ? error.name : 'Error',
-      });
-      return xrpcError(502, 'UpstreamFailure', 'The identity service could not be reached');
-    }
-    if (answer.status >= 200 && answer.status < 300) return onSuccess(answer.body);
-    return this.mapError(method, answer);
+    return callPodIdentity(this.deps, method, payload, onSuccess);
   }
+}
 
-  /** ActivityPods answers Moleculer errors: { name, message, code, type }. */
-  private mapError(method: string, answer: AtPodPlcAnswer): AtPlcIdentityResult {
-    const type = typeof answer.body['type'] === 'string' ? answer.body['type'] : '';
-    const message =
-      typeof answer.body['message'] === 'string' && answer.body['message'].length <= 500
-        ? answer.body['message']
-        : 'The request was refused';
-    if (PASSED_THROUGH_ERRORS.has(type)) return xrpcError(400, type, message);
-    if (answer.status === 429) return xrpcError(429, 'RateLimitExceeded', message);
-    if (answer.status === 401) {
-      // Our internal token was refused: an operator problem, not the user's.
-      this.deps.logger?.warn('[at-plc-identity] ActivityPods refused the internal token', { method });
-      return xrpcError(502, 'UpstreamFailure', 'The identity service refused this host');
-    }
-    if (answer.status >= 400 && answer.status < 500) return xrpcError(400, 'InvalidRequest', message);
-    this.deps.logger?.warn('[at-plc-identity] ActivityPods failed', { method, status: answer.status, type });
-    return xrpcError(
-      502,
-      'UpstreamFailure',
-      USER_FACING_SERVER_ERRORS.has(type) ? message : 'The identity service failed; try again later',
-    );
+/** One call to ActivityPods' identity routes, its refusal answered as an XRPC error. */
+export async function callPodIdentity(
+  deps: { pod: AtPodPlcIdentityClient; logger?: { warn(message: string, meta?: Record<string, unknown>): void } },
+  method: AtPodPlcMethod,
+  payload: Record<string, unknown>,
+  onSuccess: (answer: Record<string, unknown>) => AtPlcIdentityResult | Promise<AtPlcIdentityResult>,
+): Promise<AtPlcIdentityResult> {
+  let answer: AtPodPlcAnswer;
+  try {
+    answer = await deps.pod.call(method, payload);
+  } catch (error) {
+    deps.logger?.warn('[at-plc-identity] ActivityPods could not be reached', {
+      method,
+      error: error instanceof Error ? error.name : 'Error',
+    });
+    return xrpcError(502, 'UpstreamFailure', 'The identity service could not be reached');
   }
+  if (answer.status >= 200 && answer.status < 300) return onSuccess(answer.body);
+  return mapPodError(deps.logger, method, answer);
+}
+
+/** ActivityPods answers Moleculer errors: { name, message, code, type }. */
+function mapPodError(
+  logger: { warn(message: string, meta?: Record<string, unknown>): void } | undefined,
+  method: string,
+  answer: AtPodPlcAnswer,
+): AtPlcIdentityResult {
+  const type = typeof answer.body['type'] === 'string' ? answer.body['type'] : '';
+  const message =
+    typeof answer.body['message'] === 'string' && answer.body['message'].length <= 500
+      ? answer.body['message']
+      : 'The request was refused';
+  if (PASSED_THROUGH_ERRORS.has(type)) return xrpcError(400, type, message);
+  if (answer.status === 429) return xrpcError(429, 'RateLimitExceeded', message);
+  if (answer.status === 401) {
+    // Our internal token was refused: an operator problem, not the user's.
+    logger?.warn('[at-plc-identity] ActivityPods refused the internal token', { method });
+    return xrpcError(502, 'UpstreamFailure', 'The identity service refused this host');
+  }
+  if (answer.status >= 400 && answer.status < 500) return xrpcError(400, 'InvalidRequest', message);
+  logger?.warn('[at-plc-identity] ActivityPods failed', { method, status: answer.status, type });
+  return xrpcError(
+    502,
+    'UpstreamFailure',
+    USER_FACING_SERVER_ERRORS.has(type) ? message : 'The identity service failed; try again later',
+  );
 }

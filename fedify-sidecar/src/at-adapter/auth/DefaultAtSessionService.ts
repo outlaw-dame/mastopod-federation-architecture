@@ -35,6 +35,11 @@ type MintedLocalSession = {
   sessionFamilyId: string;
 };
 
+/** As the lexicon says it: `active: false` with the reason for an account that is turned off. */
+function activityOf(account: { status: string }): { active: boolean; status?: string } {
+  return account.status === 'deactivated' ? { active: false, status: 'deactivated' } : { active: true };
+}
+
 export class DefaultAtSessionService implements AtSessionService {
   constructor(
     private readonly accountResolver: AtAccountResolver,
@@ -50,7 +55,7 @@ export class DefaultAtSessionService implements AtSessionService {
     identifier: string,
     password: string
   ): Promise<AtSessionCreateResult> {
-    const account = await this.accountResolver.resolveByIdentifier(identifier);
+    const account = await this.accountResolver.resolveByIdentifier(identifier, { includeDeactivated: true });
     if (!account) {
       // Same message for unknown identifier and wrong password — no enumeration
       throw XrpcErrors.authRequired('Invalid identifier or password');
@@ -90,7 +95,7 @@ export class DefaultAtSessionService implements AtSessionService {
       handle: local.handle,
       accessJwt: local.accessJwt,
       refreshJwt: local.refreshJwt,
-      active: local.active,
+      ...activityOf(account),
     };
   }
 
@@ -100,7 +105,7 @@ export class DefaultAtSessionService implements AtSessionService {
       throw XrpcErrors.authRequired('Invalid or expired refresh token');
     }
 
-    const account = await this.accountResolver.resolveByIdentifier(existing.did);
+    const account = await this.accountResolver.resolveByIdentifier(existing.did, { includeDeactivated: true });
     if (!account) {
       await this.safeRevokeRefreshToken(existing.tokenId);
       throw XrpcErrors.authRequired('Invalid or expired refresh token');
@@ -119,7 +124,7 @@ export class DefaultAtSessionService implements AtSessionService {
       handle: account.handle,
       accessJwt: local.accessJwt,
       refreshJwt: local.refreshJwt,
-      active: true,
+      ...activityOf(account),
     };
   }
 

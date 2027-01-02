@@ -26,7 +26,7 @@ export interface BackendIdentityProjection {
   atprotoPdsUrl?: string | null;
   atSigningKeyRef?: string | null;
   atRotationKeyRef?: string | null;
-  status: 'pending' | 'active' | 'disabled';
+  status: 'pending' | 'active' | 'disabled' | 'deactivated';
   repo?: BackendRepoProjection;
   createdAt?: string;
   updatedAt?: string;
@@ -277,7 +277,8 @@ function toIdentityBinding(payload: BackendIdentityProjection): IdentityBinding 
 
 function toLocalStatus(status: BackendIdentityProjection['status']): IdentityBinding['status'] {
   if (status === 'active') return 'active';
-  if (status === 'disabled') return 'suspended';
+  // Turned off by its owner, as an account that moved to another server is.
+  if (status === 'deactivated') return 'deactivated';
   return 'suspended';
 }
 

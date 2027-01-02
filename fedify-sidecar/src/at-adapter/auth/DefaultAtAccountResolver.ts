@@ -26,7 +26,8 @@ export class DefaultAtAccountResolver implements AtAccountResolver {
   ) {}
 
   async resolveByIdentifier(
-    identifier: string
+    identifier: string,
+    options: { includeDeactivated?: boolean } = {}
   ): Promise<ResolvedAtAccount | null> {
     if (!identifier?.trim()) return null;
 
@@ -38,7 +39,7 @@ export class DefaultAtAccountResolver implements AtAccountResolver {
     let binding = await this.resolveLocally(id);
 
     if (binding) {
-      const resolved = this.toResolved(binding);
+      const resolved = this.toResolved(binding, options);
       if (resolved) {
         traceIdentitySync(this.logger, 'info', 'resolver:local-hit', {
           identifier: id,
@@ -68,7 +69,7 @@ export class DefaultAtAccountResolver implements AtAccountResolver {
         binding = await this.resolveLocally(id);
 
         if (binding) {
-          const resolved = this.toResolved(binding);
+          const resolved = this.toResolved(binding, options);
           if (resolved) {
             traceIdentitySync(this.logger, 'info', 'resolver:retry-hit', {
               identifier: id,
@@ -184,10 +185,11 @@ export class DefaultAtAccountResolver implements AtAccountResolver {
       atprotoManaged?: boolean;
       atprotoSource?: 'local' | 'external';
       status: 'active' | 'suspended' | 'deactivated' | 'pending';
-    } | null
+    } | null,
+    options: { includeDeactivated?: boolean } = {}
   ): ResolvedAtAccount | null {
     if (!binding) return null;
-    if (binding.status !== 'active') return null;
+    if (binding.status !== 'active' && !(options.includeDeactivated && binding.status === 'deactivated')) return null;
     if (!binding.atprotoDid || !binding.atprotoHandle) return null;
 
     const atprotoSource = binding.atprotoSource ?? 'local';
