@@ -725,6 +725,14 @@ describe("Inbound worker — public posts and search consent", () => {
     expect(second.redpanda.publishToStream2.mock.calls[0]![0].meta.searchConsent.unresolved).toBeUndefined();
   });
 
+  it("keeps a followers-only post inside an activity addressed to everyone out of the public stream, and still gives it to the Pods", async () => {
+    const { worker, redpanda, bridge } = setup();
+    const note = post("Create", [`${AUTHOR}/followers`]) as any;
+    await worker.run(envelope({ ...note, to: [PUBLIC] }, "/inbox"));
+    expect(bridge.forwardInboundActivity).toHaveBeenCalledTimes(1);
+    expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+  });
+
   it("withdraws a post its author made private without publishing its text", async () => {
     const { worker, redpanda } = setup();
     await worker.run(envelope(post("Update", [`${AUTHOR}/followers`]), "/inbox"));

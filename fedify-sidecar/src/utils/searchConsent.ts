@@ -234,6 +234,24 @@ export function audienceIncludesPublic(value: unknown): boolean {
   return toArray(value).some((entry) => extractUriFromNode(entry) === AS_PUBLIC);
 }
 
+const CARRIES_A_POST = new Set(["Create", "Update", "Announce", "Add", "Delete"]);
+
+/**
+ * Whether an activity brings a post whose own audience leaves Public out, whatever the activity itself says. The post
+ * decides: a followers-only or direct post in an activity addressed to everyone is still private. An activity passed on
+ * (a community's Announce of a Create) is looked into as well. A post that states no audience says nothing.
+ */
+export function carriesPrivatePost(activity: unknown, depth = 0): boolean {
+  const record = asRecord(activity);
+  if (!record || depth > 2 || !toArray(record["type"]).some((type) => CARRIES_A_POST.has(String(type)))) return false;
+  return toArray(record["object"]).some((entry) => {
+    const post = asRecord(entry);
+    if (!post) return false;
+    const statesAudience = [...toArray(post["to"]), ...toArray(post["cc"])].length > 0;
+    return (statesAudience && !isPublicAddressed(post)) || carriesPrivatePost(post, depth + 1);
+  });
+}
+
 const POST_TYPES = new Set(["Note", "Article", "Page"]);
 
 /**
@@ -250,7 +268,8 @@ export function postMadePrivate(activity: unknown, actorUri: string): string | n
   // No stated author is fine: removal is still bound to the indexed author.
   if (typeof id !== "string" || authors.length > 1 || (authors.length === 1 && authors[0] !== actorUri)) return null;
   if (post["to"] == null && post["cc"] == null) return null;
-  if (isPublicAddressed(update) || isPublicAddressed(post)) return null;
+  // The post's own audience decides, also in an Update addressed to everyone.
+  if (isPublicAddressed(post)) return null;
   try {
     return new URL(id).host === new URL(actorUri).host ? id : null;
   } catch {

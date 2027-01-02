@@ -6,6 +6,7 @@ import {
   hasPublicSearchOptOut,
   isPublicSearchIndexable,
   normalizePublicSearchConsent,
+  carriesPrivatePost,
   postMadePrivate,
   resolvePublicSearchConsent,
 } from "../searchConsent.js";
@@ -154,6 +155,29 @@ describe("searchConsent", () => {
     }
   });
 
+  it("takes a post's own audience over that of the activity that brings it", () => {
+    const followers = "https://a.example/users/alice/followers";
+    const note = (audience: object) => ({ type: "Note", id: "https://a.example/notes/1", ...audience });
+    const create = (object: unknown, type: unknown = "Create") => ({ type, to: [AS_PUBLIC], object });
+    for (const hidden of [
+      create(note({ to: followers })),
+      create(note({ to: [followers], cc: ["https://b.example/users/bob"] }), "Update"),
+      create(note({ to: ["https://b.example/users/bob"] }), ["Delete"]),
+      create([note({ to: [AS_PUBLIC] }), note({ to: followers })]),
+      create(create(note({ to: followers })), "Announce"),
+    ]) expect(carriesPrivatePost(hidden), JSON.stringify(hidden)).toBe(true);
+    for (const shown of [
+      create(note({ to: [AS_PUBLIC] })),
+      create(note({ to: followers, cc: "as:Public" })),
+      create(note({})),
+      create(note({ to: [], cc: [] })),
+      create("https://a.example/notes/1", "Announce"),
+      create({ type: "Create", object: note({ to: [AS_PUBLIC] }) }, "Announce"),
+      create({ type: "Like", to: "https://b.example/users/bob" }, "Undo"),
+      null,
+    ]) expect(carriesPrivatePost(shown), JSON.stringify(shown)).toBe(false);
+  });
+
   it("reports a post as made private only on its own author's clear word", () => {
     const alice = "https://a.example/users/alice";
     const followers = [`${alice}/followers`];
@@ -161,9 +185,10 @@ describe("searchConsent", () => {
     const update = { type: "Update", actor: alice, to: followers, object: post };
     expect(postMadePrivate(update, alice)).toBe(post.id);
     expect(postMadePrivate({ ...update, object: { ...post, attributedTo: undefined } }, alice)).toBe(post.id);
+    // The post's own audience decides, not the Update's.
+    expect(postMadePrivate({ ...update, cc: "as:Public" }, alice)).toBe(post.id);
     for (const other of [
       { ...update, type: "Create" },
-      { ...update, cc: "as:Public" },
       { ...update, object: { ...post, cc: ["Public"] } }, // unlisted is handled by the search projector
       { ...update, object: { ...post, to: undefined } },
       { ...update, object: { ...post, type: "Person" } },
