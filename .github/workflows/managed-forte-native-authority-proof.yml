@@ -1,0 +1,48 @@
+name: Native Forte portable authority proof (inactive)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/managed-forte-native-authority-proof.yml'
+      - 'fedify-sidecar/interop/ap/forte-authority/**'
+      - 'fedify-sidecar/package-lock.json'
+
+permissions:
+  contents: read
+
+jobs:
+  native-forte-authority:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: fedify-sidecar/package-lock.json
+      - name: Install incumbent locked sidecar dependencies
+        run: npm ci --prefix fedify-sidecar
+      - name: Retrieve pinned official Forte release source
+        env:
+          FORTE_SOURCE_DIR: ${{ runner.temp }}/managed-forte-source
+        run: |
+          set -euo pipefail
+          git init -q "$FORTE_SOURCE_DIR"
+          git -C "$FORTE_SOURCE_DIR" fetch --depth=1 https://codeberg.org/fortified/forte.git fed0024e5e81ccdc183b2e9d2e5d5a688bc3fb98
+          git -C "$FORTE_SOURCE_DIR" checkout --detach FETCH_HEAD
+          test "$(git -C "$FORTE_SOURCE_DIR" rev-parse HEAD)" = fed0024e5e81ccdc183b2e9d2e5d5a688bc3fb98
+      - name: Actual native app/account/post + HTTPS actor/Create + native withdrawal and app restart
+        env:
+          FORTE_MANAGED_FIXTURE: disposable-confirmed
+          FORTE_SOURCE_DIR: ${{ runner.temp }}/managed-forte-source
+          FORTE_FIXTURE_DIR: ${{ github.workspace }}/fedify-sidecar/interop/ap/forte-authority
+          SIDECAR_DIR: ${{ github.workspace }}/fedify-sidecar
+          PHP_IMAGE: php:8.4-apache-bookworm@sha256:98d1970c5c3496f512afbc95e9aca9f7f6aaf901a54429e5dca31c07ab139c24
+          COMPOSER_IMAGE: composer:2@sha256:e9b7acaf51666397cca0df2e570b7e1bf01a3bb8154737244025b6e215baaa0e
+          POSTGRES_IMAGE: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+          COREDNS_IMAGE: coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+          NODE_IMAGE: node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+        run: bash "$FORTE_FIXTURE_DIR/RunNativeAuthority.sh"
