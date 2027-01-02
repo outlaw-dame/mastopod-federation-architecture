@@ -33,6 +33,8 @@ class Redis {
     for (let i = 0; i < pairs.length; i += 2) if (!fresh || !set.has(String(pairs[i + 1]))) set.set(String(pairs[i + 1]), Number(pairs[i]));
     this.sets.set(key, set);
   }
+  /** What `EX` does, by the test's own clock. */
+  lapse(key: string) { this.values.delete(key); }
   private ordered(key: string) { return [...this.sets.get(key) ?? []].sort((a, b) => a[1] - b[1]); }
   async zrevrange(key: string, start: number, stop: number) { return this.ordered(key).reverse().slice(start, stop + 1).map(([uri]) => uri); }
   async zremrangebyrank(key: string, start: number, stop: number) {
@@ -138,10 +140,17 @@ describe("what is kept of likes", () => {
   it("compares soon after a start, whenever it was started", async () => {
     vi.useFakeTimers();
     const info = vi.fn();
-    const one = new LikedTogether(new Redis(), { now: () => NOW, logger: { info, warn: vi.fn() } });
+    const redis = new Redis();
+    const one = new LikedTogether(redis, { now: () => NOW, logger: { info, warn: vi.fn() } });
     await one.start();
     await vi.advanceTimersByTimeAsync(3 * 60_000);
     expect(info).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(8 * 60_000);
+    expect(info).toHaveBeenCalledTimes(1);
+    // Once the last one is long enough ago, the next follows within two minutes.
+    redis.lapse("discovery:liked-together:v1:compared");
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(info).toHaveBeenCalledTimes(2);
     one.stop();
     vi.useRealTimers();
   });

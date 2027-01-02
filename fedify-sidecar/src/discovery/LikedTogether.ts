@@ -24,6 +24,8 @@ const TTL_SECONDS = 24 * 60 * 60;
 const MAX_AGE_MS = 4 * 24 * 60 * 60_000;
 const FLUSH_MS = 60_000;
 const NEAR_MS = 10 * 60_000;
+/** Whether a comparison is due is looked at this often, so that one comes soon after a start, however often that is. */
+const CHECK_MS = 2 * 60_000;
 export const KEEP = 256;
 const MIN_LIKES = 15;
 /** likedTogether counts on less than 2048. */
@@ -128,9 +130,7 @@ export class LikedTogether {
   /** Call once before observe does anything. Never throws. */
   async start(): Promise<void> {
     if (this.timers.length) return;
-    this.timers = [setInterval(() => void this.flush(), FLUSH_MS), setInterval(() => void this.compare(), NEAR_MS)];
-    // Also soon after a start: a server started again more often than every NEAR_MS would never get to it.
-    this.timers.push(setTimeout(() => void this.compare(), 2 * FLUSH_MS));
+    this.timers = [setInterval(() => void this.flush(), FLUSH_MS), setInterval(() => void this.compare(), CHECK_MS)];
     for (const timer of this.timers) timer.unref?.();
     await this.flush();
   }
