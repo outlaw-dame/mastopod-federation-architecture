@@ -3,7 +3,7 @@ import concurrent.futures, json, os, re, sys, threading, time, urllib.error, url
 import pictures
 
 MOST, lock, used, spent = 3500, threading.Lock(), {}, [0.0]
-PRICE = {"@cf/google/gemma-4-26b-a4b-it": (9091, 27273), "@cf/deepseek-ai/deepseek-v4.1-flash-1214": (27273, 109091), "@cf/thinkingmachines/inkling-2-small": (27273, 90909)}
+PRICE = {"@cf/google/gemma-4-26b-a4b-it": (9091, 27273), "@cf/qwen/qwen3.8-27b": (40909, 290909)}
 NAMES_ONLY = ("Name what this picture shows. Answer with one JSON object.\n"
               '"clues": up to five short phrases on what would tell an expert exactly what this is: words, logos, shapes, markings, materials, setting.\n'
               '"names": up to two candidates for the most specific name of the main thing (a landmark, artwork, film, game, show, character, product model, brand, vehicle, species, dish, sport or team), best first, '
@@ -44,7 +44,7 @@ def many(f, xs, n):
 
 items = [i for i in pictures.worldvqa(sys.argv[1]) if 3 <= i["n"] <= 7]
 look = lambda it, text: [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + it["picture"]}}, {"type": "text", "text": text}]}]
-got = {m: many(lambda it, m=m: ask(m, look(it, NAMES_ONLY), 400, None), items, 5) for m in list(PRICE)[1:]}
+got = {m: many(lambda it, m=m: ask(m, look(it, NAMES_ONLY), 400, {"enable_thinking": False}), items, 5) for m in list(PRICE)[1:]}
 
 
 def best(text):
