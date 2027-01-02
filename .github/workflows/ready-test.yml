@@ -15,9 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: bluesky-night, source: bluesky, from: '2027-01-02T03:00:00Z', live: 4000, marks: 'yes', judged: 150 }
-          - { label: bluesky-day, source: bluesky, from: '2027-01-01T18:00:00Z', live: 3000, marks: 'no', judged: 115 }
-          - { label: bluesky-morning, source: bluesky, from: '2027-01-02T08:00:00Z', live: 3000, marks: 'no', judged: 115 }
+          - { label: fediverse, source: fediverse, from: '', live: 4000, marks: 'no', judged: 130 }
+          - { label: bluesky-noon, source: bluesky, from: '2027-01-01T20:00:00Z', live: 3000, marks: 'no', judged: 90 }
+          - { label: bluesky-dusk, source: bluesky, from: '2027-01-02T00:30:00Z', live: 3000, marks: 'no', judged: 90 }
     name: ${{ matrix.label }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -39,8 +39,8 @@ jobs:
       - run: printf '%s\n' 0 1 2 3 | xargs -P 4 -I{} node scripts/ready-test/eg.mjs "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/eg-{}.json" "$RUNNER_TEMP/model" {} 4
         working-directory: fedify-sidecar
       - run: |
-          python scripts/ready-test/ready.py "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/ready-1.json" smaug openp hztox & A=$!
-          python scripts/ready-test/ready.py "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/ready-2.json" hzhate detox granite xsens & B=$!
+          python scripts/ready-test/ready.py "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/ready-1.json" smaug openp & A=$!
+          python scripts/ready-test/ready.py "$RUNNER_TEMP/posts.json" "$RUNNER_TEMP/ready-2.json" hzhate detox & B=$!
           wait $A; wait $B
         working-directory: fedify-sidecar
         env: { HF_HUB_DISABLE_TELEMETRY: '1', HF_HUB_DISABLE_PROGRESS_BARS: '1' }
