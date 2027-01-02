@@ -5,7 +5,8 @@
  * is a sample: the KEEP smallest of its likers' ids, each scrambled with a secret key into 32 bits. Two samples say how
  * many people two videos share, and hold no list of what someone liked, no account's id, and nothing of who reads Clips.
  * From them, every NEAR_MS, one process works out which videos are liked together; that is all anyone is given. Two videos
- * count only with MIN_SHARED of the same people in both samples. All of it is gone after TTL_SECONDS.
+ * count only with MIN_SHARED of the same people in both samples. All of it is gone TTL_SECONDS after a
+ * video's last like.
  *
  * Bounded: at most MAX_VIDEOS videos that MIN_LIKES people liked while they were held in memory. The newest and most liked
  * stay: twice the likes make up for HEAT_MS of age.
@@ -18,7 +19,9 @@ import { hasLikeCreateOp } from "./RelayFeedCounts.js";
 const PREFIX = "discovery:liked-together:v1";
 const SALT_KEY = `${PREFIX}:salt`;
 const VIDEOS_KEY = `${PREFIX}:videos`;
-const TTL_SECONDS = 4 * 24 * 60 * 60;
+/** Counted from a video's last like. */
+const TTL_SECONDS = 24 * 60 * 60;
+const MAX_AGE_MS = 4 * 24 * 60 * 60_000;
 const FLUSH_MS = 60_000;
 const NEAR_MS = 10 * 60_000;
 export const KEEP = 256;
@@ -208,7 +211,7 @@ export class LikedTogether {
           }));
           await this.redis.zadd(VIDEOS_KEY, ...scores);
         }
-        await this.redis.zremrangebyscore(VIDEOS_KEY, "-inf", this.now() - TTL_SECONDS * 1000);
+        await this.redis.zremrangebyscore(VIDEOS_KEY, "-inf", this.now() - MAX_AGE_MS);
         await this.redis.zremrangebyrank(VIDEOS_KEY, 0, -MAX_VIDEOS - 1);
         await this.redis.expire(VIDEOS_KEY, TTL_SECONDS);
         // Those of other processes, and of this one before it was started again, go on being counted too.
