@@ -154,6 +154,20 @@ describe("StreamReaderWatch", () => {
     expect(alerts[1]!.lines).toEqual([`${GROUP} is reading again.`]);
   });
 
+  it("says it at the next check when the recovery could not be passed on", async () => {
+    await reading();
+    const answer = vi.fn<() => Promise<boolean>>().mockResolvedValueOnce(true).mockRejectedValueOnce(new Error("Pod down")).mockResolvedValue(true);
+    const { watch, alerts, broker } = setup({ end: 5_000, due: 4_000, saved: 1_000 }, answer);
+    await watch.check();
+    await watch.check();
+    broker.saved = 5_000;
+    await watch.check();
+    expect(alerts).toHaveLength(1);
+    await watch.check();
+    await watch.check();
+    expect(alerts.map((alert) => alert.title)).toEqual(["A service stopped reading from Redpanda", "Redpanda's readers are working again"]);
+  });
+
   it("tries again at the next check when the alert could not be passed on", async () => {
     await reading();
     const answer = vi.fn<() => Promise<boolean>>().mockRejectedValueOnce(new Error("Pod down")).mockResolvedValue(true);

@@ -105,6 +105,7 @@ const KEY = "stream-reader-alert:v1:";
 const REPEAT_SECONDS = 86_400;
 /** One that recovers and gets stuck again is not told about within this long. */
 const RECOVERED_SECONDS = 3_600;
+const TOLD = "told";
 const RECOVERED = "recovered";
 /** Checks in a row that must fail before Redpanda itself counts as out of reach. */
 const FAILURES_BEFORE_ALERT = 3;
@@ -271,13 +272,15 @@ export class StreamReaderWatch {
     if (recovered.length === 0) return;
     this.options.logger.info({ readers: recovered }, "Redpanda readers are reading again");
     const names = [...new Set(recovered.map((place) => place === UNREACHABLE ? "Redpanda answers again." : `${place.replace(/:[^:]*(:\d+)?$/, "")} is reading again.`))];
-    await this.send({ title: "Redpanda's readers are working again", lines: names });
+    if (await this.send({ title: "Redpanda's readers are working again", lines: names })) return;
+    // Not passed on: the next check says it again.
+    for (const place of recovered) await this.options.store.setex(KEY + place, REPEAT_SECONDS, TOLD).catch(() => undefined);
   }
 
   /** True for the one sidecar that is to tell the operator, once a day for each place. */
   private async claim(place: string): Promise<boolean> {
     try {
-      return await this.options.store.set(KEY + place, "told", "EX", REPEAT_SECONDS, "NX") === "OK";
+      return await this.options.store.set(KEY + place, TOLD, "EX", REPEAT_SECONDS, "NX") === "OK";
     } catch (error) {
       this.options.logger.warn({ error: messageOf(error) }, "Could not note that a reader was reported");
       return false;
