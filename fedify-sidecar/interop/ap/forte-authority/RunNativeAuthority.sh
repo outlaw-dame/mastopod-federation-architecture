@@ -91,6 +91,12 @@ cat > "$work/apache.conf" <<'APACHE'
  <FilesMatch "^\.">
    Require all denied
  </FilesMatch>
+ # A fixture-only traversal directory may be materialized after exact authz
+ # diagnostics. Never permit direct directory access or indexing.
+ <Directory /var/www/html/.well-known>
+   Options -Indexes
+ </Directory>
+ RedirectMatch 404 "^/[.]well-known/?$"
 </VirtualHost>
 APACHE
 printf '*\n!Dockerfile\n!PrepareNativeAuthority.php\n!src/\n!src/**\n' > "$work/.dockerignore"
@@ -349,6 +355,53 @@ after_counts=$(native_route_counts)
 read -r after_wellknown after_descendant after_dotfile after_uri after_other <<< "$after_counts"
 printf 'native actor denial delta wellknown_file=%d descendant=%d dotfile=%d uri=%d other=%d\n' "$((after_wellknown-before_wellknown))" "$((after_descendant-before_descendant))" "$((after_dotfile-before_dotfile))" "$((after_uri-before_uri))" "$((after_other-before_other))"
 apache_denial_counts
+wellknown_layout(){
+  docker exec "$app" sh -ec '
+    p=/var/www/html/.well-known
+    test -d "$p" && test ! -L "$p"
+    test "$(stat -c %a:%u:%g "$p")" = 711:0:0
+    test -z "$(ls -A "$p")"
+    cmp -s /var/www/html/htaccess.dist /var/www/html/.htaccess
+  '
+  docker exec --user www-data "$app" sh -ec '
+    p=/var/www/html/.well-known
+    test -x "$p" && test ! -w "$p" && test ! -r "$p"
+  '
+}
+wellknown_denials(){
+  # Static fixture-only URLs; never read or print HTTP response content.
+  observe -e 'const paths=["/.well-known","/.well-known/","/.htaccess","/.well-known/.fixture-denial-probe"]; (async()=>{for(const [i,p] of paths.entries()){const r=await fetch("https://forte-managed.test"+p,{redirect:"error",signal:AbortSignal.timeout(3000)});await r.body?.cancel();console.log("native protected control="+i+" status="+r.status);if(![403,404].includes(r.status))throw Error("protected control unexpectedly allowed")}})().catch(()=>process.exit(1))'
+}
+wellknown_corrected=false
+if [[ "$actor_ok" == false &&
+      $((after_wellknown-before_wellknown)) == 1 &&
+      $((after_descendant-before_descendant)) == 0 &&
+      $((after_dotfile-before_dotfile)) == 0 &&
+      $((after_uri-before_uri)) == 0 &&
+      $((after_other-before_other)) == 0 ]] &&
+   docker exec "$app" sh -ec 'p=/var/www/html/.well-known; test ! -e "$p" && test ! -L "$p"; cmp -s /var/www/html/htaccess.dist /var/www/html/.htaccess'; then
+  step native-fixture-wellknown-traversal
+  # Apache stopped its directory walk on the missing dot segment BEFORE
+  # per-directory rewrite. Let it traverse a real empty directory to the
+  # nonexistent application path, while preserving all native rewrite and
+  # file-deny rules. Root-owned non-writable/non-listable fixture only.
+  docker exec "$app" sh -ec 'umask 077; mkdir -m 0711 /var/www/html/.well-known; chown root:root /var/www/html/.well-known'
+  wellknown_layout
+  # Harmless temporary zero-byte regular dotfile proves nested protection
+  # even when the path exists; remove before exercising native routes.
+  docker exec "$app" sh -ec 'install -m 0444 /dev/null /var/www/html/.well-known/.fixture-denial-probe'
+  controls_ok=false
+  if wellknown_denials; then controls_ok=true; fi
+  docker exec "$app" rm -f /var/www/html/.well-known/.fixture-denial-probe
+  [[ "$controls_ok" == true ]]
+  wellknown_layout
+  echo 'native fixture traversal directory: root-owned mode0711 empty, worker traverse-only; controls denied; native rewrite unchanged'
+  wellknown_corrected=true
+  step native-http-authority-and-crypto-after-traversal
+  actor_ok=false
+  if observe /proof/VerifyNativeAuthority.mjs /proof/evidence/manifest.json /proof/evidence/old-authority.json; then actor_ok=true; fi
+  apache_denial_counts
+fi
 [[ "$actor_ok" == true ]]
 # Genuine native actor withdrawal; this is not a mutation of a copied public map.
 # Exact named local alpha only, both DID identities explicitly fenced in helper.
@@ -360,6 +413,10 @@ step native-app-restart
 docker restart "$app" >/dev/null
 step native-apache-trusted-https-transport-only
 ready_https
+if [[ "$wellknown_corrected" == true ]]; then
+  wellknown_layout
+  wellknown_denials
+fi
 step native-fresh-authority-after-withdrawal
 observe /proof/VerifyNativeAuthority.mjs /proof/evidence/manifest.json /proof/evidence/old-authority.json withdrawn
 # Phase 1 only: actual actor/GET wire. Native inbox, follow, remote managed reply and
