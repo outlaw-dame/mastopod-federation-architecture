@@ -35,6 +35,11 @@ import { isOwnMediaUrl, ownMediaOrigins } from './ownMediaOrigins';
  */
 export const REMOTE_OWNER_PREFIX = 'remote:';
 const MAX_WAITING_REQUESTS = 64;
+/** How long a video stays wanted after its reader was last seen waiting, and after they were told to ask again. */
+const WANTED_WHILE_WAITING_SECONDS = 10;
+const WANTED_UNTIL_ASKED_AGAIN_SECONDS = 30;
+/** As long as a fetch claim lasts. */
+const WANTED_ANYWAY_SECONDS = 600;
 let waitingRequests = 0;
 
 let cache: RemoteMediaCache | null = null;
@@ -171,8 +176,11 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
       send(response, 503, { 'retry-after': '30' });
       return true;
     }
+    // Before the claim: whoever gives up an unwanted fetch looks at this again after letting go of it.
+    await remote.keepWanted(sourceUrl, WANTED_WHILE_WAITING_SECONDS);
     if (await remote.claimFetch(sourceUrl)) {
       await enqueue(MediaStreams.FETCH, {
+        onlyIfWanted: 'true',
         sourceUrl,
         ownerId: `${REMOTE_OWNER_PREFIX}${new URL(sourceUrl).host}`,
         visibility: 'public',
@@ -185,8 +193,15 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
     waitingRequests += 1;
     try {
       const deadline = Date.now() + config.remoteMediaWaitMs;
+      let wantedUntil = Date.now() + (WANTED_WHILE_WAITING_SECONDS * 1000) / 2;
       while (!asset && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 250));
+        // The reader went on to something else: nobody is there to answer, or to keep it wanted.
+        if (response.destroyed) return true;
+        if (Date.now() > wantedUntil) {
+          await remote.keepWanted(sourceUrl, WANTED_WHILE_WAITING_SECONDS);
+          wantedUntil = Date.now() + (WANTED_WHILE_WAITING_SECONDS * 1000) / 2;
+        }
         entry = await remote.lookup(sourceUrl);
         asset = entry ? await loadAsset(entry.sha256) : null;
         // The fetch failed for good (gone, refused, wrong type): answer now
@@ -201,6 +216,7 @@ export async function handleRemoteMediaProxy(request: IncomingMessage, response:
       return true;
     }
     if (!asset) {
+      await remote.keepWanted(sourceUrl, WANTED_UNTIL_ASKED_AGAIN_SECONDS);
       send(response, 503, { 'retry-after': '5' });
       return true;
     }
@@ -260,6 +276,8 @@ async function startRemoteFetch(remote: RemoteMediaCache, sourceUrl: string, { r
     perMinute: config.remoteMediaFetchesPerMinute
   });
   if (admission !== 'ok') return false;
+  // Also when a view started it already, whose reader may not stay.
+  await remote.keepWanted(sourceUrl, WANTED_ANYWAY_SECONDS);
   if (!(await remote.claimFetch(sourceUrl))) return true;
   await enqueue(MediaStreams.FETCH, {
     sourceUrl,
@@ -271,6 +289,20 @@ async function startRemoteFetch(remote: RemoteMediaCache, sourceUrl: string, { r
     isSensitive: 'false'
   });
   return true;
+}
+
+/**
+ * Whether to leave out a remote video that a view asked for, because its reader is gone: they swiped past it, and
+ * preparing it would only keep those behind it in the queue waiting. The next view starts it again.
+ */
+export async function leaveOutUnwanted(message: Record<string, string>): Promise<boolean> {
+  if (message.onlyIfWanted !== 'true' || !message.sourceUrl || !isRemoteOwner(message.ownerId)) return false;
+  try {
+    return await (await remoteMediaCache()).giveUpUnwanted(message.sourceUrl);
+  } catch (error) {
+    logger.warn({ error: error instanceof Error ? error.message : String(error) }, 'remote-media-wanted-check-failed');
+    return false;
+  }
 }
 
 /** Remote fetches stop being admitted at half the stream's trim threshold. */
@@ -565,7 +597,10 @@ async function remoteFile(sourceUrl: string, isVideo: boolean, fetchNow: boolean
     }
     if ((await remote.recentlyFailed(sourceUrl)) || (await remote.isBlocked(sourceUrl, entry?.sha256))) return { state: 'failed' };
     // Asked again and again while it is on its way: only the first counts against the remote host's limit.
-    if (fetchNow && !(await remote.isFetching(sourceUrl))) await startRemoteFetch(remote, sourceUrl, { refetch: false });
+    if (fetchNow) {
+      if (await remote.isFetching(sourceUrl)) await remote.keepWanted(sourceUrl, WANTED_ANYWAY_SECONDS);
+      else await startRemoteFetch(remote, sourceUrl, { refetch: false });
+    }
     return {};
   } catch {
     return {}; // the link matters more

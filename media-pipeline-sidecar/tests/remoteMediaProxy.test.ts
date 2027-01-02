@@ -557,3 +557,40 @@ test('says what the visual review found in a file that is here, and fetches the 
   assert.equal(await queued(), before + 1, 'one fetch, however often it is asked for');
   assert.equal(await remote.admitFetch('https://review.example/other.jpg', { perHostPerMinute: 2, perMinute: 1_000_000 }), 'ok');
 });
+
+test('a video whose reader went on is left out when its turn comes, and one still waited for is not', async (t) => {
+  if (!redisUp) return t.skip('no local Redis');
+  const { leaveOutUnwanted, remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const { remoteSourceId } = await import('../src/remote/remoteMediaCache.ts');
+  const { redis } = await import('../src/queue/redisClient.ts');
+  const remote = await remoteMediaCache();
+  const source = `https://loops.example/videos/${Date.now()}.mp4`;
+  const wanted = `media:remote:wanted:${remoteSourceId(source)}`;
+  const job = { sourceUrl: source, ownerId: 'remote:loops.example', onlyIfWanted: 'true' };
+  const link = new URL(await proxyLink(source)).pathname;
+  const readers = async () => (await redis.ttl(wanted));
+
+  // Told to ask again: wanted until they have had the time to.
+  assert.equal((await fetch(`${baseUrl}${link}`, { redirect: 'manual' })).status, 503);
+  assert.ok((await readers()) > 20);
+  assert.equal(await leaveOutUnwanted(job), false);
+  const queued = await redis.xRevRange('media:fetch', '+', '-', { COUNT: 1 });
+  assert.equal(queued[0]?.message.sourceUrl, source);
+  assert.equal(queued[0]?.message.onlyIfWanted, 'true');
+
+  // Gone while waiting: wanted no longer than that.
+  await redis.del(wanted);
+  const leaving = new AbortController();
+  const left = fetch(`${baseUrl}${link}`, { signal: leaving.signal }).catch(() => undefined);
+  setTimeout(() => leaving.abort(), 100);
+  await left;
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.ok((await readers()) <= 10);
+  await redis.del(wanted);
+  // Only what a view asked for is left out.
+  assert.equal(await leaveOutUnwanted({ ...job, onlyIfWanted: '' }), false);
+  assert.equal(await leaveOutUnwanted({ ...job, ownerId: 'https://pod.example/alice' }), false);
+  assert.equal(await leaveOutUnwanted(job), true);
+  assert.equal(await remote.isFetching(source), false);
+  await redis.xDel('media:fetch', queued[0]!.id);
+});

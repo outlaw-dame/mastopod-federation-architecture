@@ -214,6 +214,38 @@ test('one view starts one fetch', async () => {
   assert.equal(await cache.claimFetch(URL_A), true);
 });
 
+test('a fetch is given up only when nobody waits for it, and the next view starts a new one', async () => {
+  const { cache, store } = setup();
+  const wanted = `media:remote:wanted:${remoteSourceId(URL_A)}`;
+  store.expire = async (key: string) => store.values.has(key);
+
+  await cache.keepWanted(URL_A, 10);
+  assert.equal(await cache.claimFetch(URL_A), true);
+  assert.equal(await cache.giveUpUnwanted(URL_A), false);
+  assert.equal(await cache.isFetching(URL_A), true);
+
+  store.values.delete(wanted); // its time ran out
+  assert.equal(await cache.giveUpUnwanted(URL_A), true);
+  assert.equal(await cache.claimFetch(URL_A), true);
+});
+
+test('whoever comes just as a fetch is given up still gets it, once', async () => {
+  const { cache, store } = setup();
+  store.expire = async (key: string) => store.values.has(key);
+  const del = store.del.bind(store);
+  await cache.claimFetch(URL_A);
+  // A reader who found it being fetched, so started none.
+  store.del = async (keys) => { await cache.keepWanted(URL_A, 10); return del(keys); };
+  assert.equal(await cache.giveUpUnwanted(URL_A), false);
+  assert.equal(await cache.isFetching(URL_A), true);
+
+  store.values.delete(`media:remote:wanted:${remoteSourceId(URL_A)}`);
+  // A reader who came after the claim went, and started one.
+  store.del = async (keys) => { const removed = await del(keys); await cache.keepWanted(URL_A, 10); await cache.claimFetch(URL_A); return removed; };
+  assert.equal(await cache.giveUpUnwanted(URL_A), true);
+  assert.equal(await cache.isFetching(URL_A), true);
+});
+
 test('URLs are keyed without their fragment and must be http(s) without credentials', () => {
   assert.equal(remoteSourceId(`${URL_A}#x`), remoteSourceId(URL_A));
   assert.throws(() => remoteSourceId('file:///etc/passwd'));

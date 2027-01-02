@@ -16,7 +16,7 @@ import { NonRetryableMediaPipelineError } from '../utils/errorHandling';
 import { deleteFromFilebase, downloadFromFilebaseToPath, uploadFileToFilebase } from '../storage/filebaseClient';
 import { pinAssetForWriteBestEffort, type AssetGcStore } from '../storage/assetGc';
 import { redis } from '../queue/redisClient';
-import { isRemoteOwner } from '../remote/remoteMediaProxy';
+import { isRemoteOwner, leaveOutUnwanted } from '../remote/remoteMediaProxy';
 import { refuseTakenDownContent } from '../remote/contentTakedown';
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
 import { encodeOpusAlternate, probeMediaStreams, processAudioFile } from '../processing/audio';
@@ -38,6 +38,13 @@ runSecureWorker({
     let deleteTransientOnExit = false;
 
     try {
+      // Checked when its turn comes, as it may have waited behind others.
+      if (await leaveOutUnwanted(message)) {
+        deleteTransientOnExit = true;
+        logger.info({ traceId: message.traceId || null }, 'process-video-worker-left-out-unwanted');
+        return;
+      }
+
       const visibility = normalizeVisibility(message.visibility);
       scratchDir = await createWorkerScratchDir('process-video');
       const inputPath = path.join(scratchDir, 'source-video.bin');
