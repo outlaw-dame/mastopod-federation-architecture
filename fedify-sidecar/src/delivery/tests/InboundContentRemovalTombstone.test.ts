@@ -130,6 +130,19 @@ describe("inbound tombstones", () => {
     expect(redpanda.publishTombstone).toHaveBeenCalledTimes(1);
     expect(redpanda.publishTombstone.mock.calls[0]![0]).toMatchObject({ objectId: NOTE, actorUri: ACTOR });
   });
+
+  it("has the Pod provider drop the shared copy, on the word of the post's own server only", async () => {
+    const deleteSharedPost = vi.fn(async () => { throw new Error("down"); });
+    const { worker } = setup({ deleteSharedPost });
+    const send = (object: string, type = "Delete") => worker.run(envelope({
+      id: `${object}#${type}`, type, actor: ACTOR, to: [PUBLIC], object,
+    }, "/users/relay/inbox"));
+    await send(NOTE);
+    await send("https://other.example/notes/9");
+    await send(ACTOR);
+    await send(NOTE, "Announce");
+    expect(deleteSharedPost.mock.calls).toEqual([[ACTOR, NOTE]]);
+  });
 });
 
 describe("onReceived", () => {

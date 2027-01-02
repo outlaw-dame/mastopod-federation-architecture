@@ -20,6 +20,10 @@
  *          ?after={encoded}
  *        → { origin: string, actors: string[], next: string|null }
  *
+ *   POST /api/internal/followers-sync/deleted-post
+ *        Body: { actor: string; object: string }
+ *        → 200 OK
+ *
  *   POST /api/internal/followers-sync/unfollow
  *        Body: { localActorIdentifier: string; remoteActorUri: string }
  *        → 200 OK
@@ -212,6 +216,22 @@ export class FollowersSyncActivityPodsClient {
         error: normalized.message,
       });
       throw normalized;
+    }
+  }
+
+  /** Removes the shared copy of a post its own server deleted. Throws when the Pod provider didn't do so. */
+  async deleteSharedPost(actor: string, object: string): Promise<void> {
+    const resp = await request(`${this.baseUrl}/api/internal/followers-sync/deleted-post`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ actor, object }),
+      bodyTimeout: this.timeoutMs,
+      headersTimeout: this.timeoutMs,
+      maxRedirections: 0,
+    });
+    releaseUndiciBody(resp.body);
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw authorityError(`ActivityPods deleteSharedPost returned HTTP ${resp.statusCode}`, "authority_http_error", resp.statusCode);
     }
   }
 

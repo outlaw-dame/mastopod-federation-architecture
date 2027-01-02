@@ -63,20 +63,26 @@ function isRemoteAccount(value: string): boolean {
   }
 }
 
-/** Deletes a remote asset's objects and record unless a local account also holds the bytes. */
-export async function removeRemoteAssetIfUnowned(sha256: string): Promise<void> {
+/**
+ * Deletes a remote asset's objects and record unless a local account also holds the bytes. False when an upload holds
+ * them now or storage didn't delete them all: the cache then tries again on its next pass.
+ */
+export async function removeRemoteAssetIfUnowned(sha256: string): Promise<boolean> {
   await initRedis();
   // Under the GC lock and only while no local upload of the same bytes is in
   // flight (see assetGc.ts); the owners are re-read under the lock.
-  await withAssetGcLock(redis as unknown as AssetGcStore, sha256, () => removeUnownedLocked(sha256));
+  let gone = false;
+  const ran = await withAssetGcLock(redis as unknown as AssetGcStore, sha256, async () => { gone = await removeUnownedLocked(sha256); });
+  return ran && gone;
 }
 
-async function removeUnownedLocked(sha256: string): Promise<void> {
+async function removeUnownedLocked(sha256: string): Promise<boolean> {
   const asset = await loadAsset(sha256);
-  if (!asset) return;
+  if (!asset) return true;
   const owners = asset.ownerIds?.length ? asset.ownerIds : [asset.ownerId];
-  if (owners.some((owner) => !isRemoteOwner(owner))) return;
+  if (owners.some((owner) => !isRemoteOwner(owner))) return true;
   const removed: string[] = [];
+  let complete = true;
   for (const key of await remoteObjectKeys(asset)) {
     // The same key may hold a local account's ATProto blob of identical bytes.
     if (await redis.sIsMember(LOCAL_BLOB_KEYS, key)) continue;
@@ -84,12 +90,15 @@ async function removeUnownedLocked(sha256: string): Promise<void> {
       await deleteFromFilebase(key);
       removed.push(buildMediaObjectUrl(key));
     } catch (error) {
+      complete = false;
       logger.warn({ sha256, key, error: error instanceof Error ? error.message : String(error) }, 'remote-media-object-delete-failed');
     }
   }
-  await deleteAsset(sha256);
+  // The record names what is left to delete, so it goes last.
+  if (complete) await deleteAsset(sha256);
   // Takedowns, suspensions and evictions all end here: clear the edge copies too.
   await purgeCdnUrls(removed);
+  return complete;
 }
 
 /** Every public object of a remote asset, with the streaming segments that videos cached before Dec 2026 have. */
@@ -282,6 +291,8 @@ export function startRemoteMediaEviction(intervalMs = 15 * 60 * 1000): () => voi
         const remote = await remoteMediaCache();
         const dropped = await remote.evictUnviewed(removeRemoteAssetIfUnowned);
         if (dropped > 0) logger.info({ dropped }, 'remote-media-evicted');
+        const retried = await remote.retryRemovals(removeRemoteAssetIfUnowned);
+        if (retried > 0) logger.info({ retried }, 'remote-media-removals-finished');
         await remote.countExisting(async (sha256) => (await loadAsset(sha256))?.size ?? 0);
         const overLimit = await remote.evictOverLimit(config.remoteMediaMaxBytes, removeRemoteAssetIfUnowned);
         if (overLimit > 0) logger.info({ dropped: overLimit, bytes: await remote.totalBytes() }, 'remote-media-evicted-over-limit');

@@ -226,7 +226,7 @@ jobs:
           NODE_ENV=development PORT=18080 HOST=127.0.0.1 DOMAIN=sidecar.test \
           ACTIVITYPODS_URL=http://127.0.0.1:8793 ACTIVITYPODS_TOKEN="$AUTHORITY_TOKEN" \
           APDM_COMPLETION_MARKER_V2_CUTOVER=fresh REDPANDA_ENFORCE_TOPIC_GOVERNANCE=false \
-          STREAM1_TOPIC=ap.stream1.local-public.v1 STREAM2_TOPIC=ap.stream2.remote-public.v1 \
+          STREAM1_TOPIC=ap.stream1.local-public.v1 STREAM2_TOPIC=ap.stream2.remote-public.v1 AP_STREAM2_ENABLED=true \
           FIREHOSE_TOPIC=ap.firehose.v1 TOMBSTONE_TOPIC=ap.tombstones.v1 \
           REDPANDA_FIREHOSE_TOPIC=ap.firehose.v1 REDPANDA_TOMBSTONE_TOPIC=ap.tombstones.v1 \
           SEARCH_INDEXER_DLQ_TOPIC=ap.firehose.dlq.v1 SEARCH_BACKEND=opensearch OPENSEARCH_SSL_VERIFY=false \

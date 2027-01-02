@@ -2285,7 +2285,14 @@ async function main() {
         });
       }
 
+      const deletedPostsPodUrl = process.env["ACTIVITYPODS_URL"];
+      const deletedPostsPodToken = process.env["ACTIVITYPODS_TOKEN"];
+      const deletedPostsClient = deletedPostsPodUrl && deletedPostsPodToken
+        ? new FollowersSyncActivityPodsClient({ activityPodsUrl: deletedPostsPodUrl, activityPodsToken: deletedPostsPodToken })
+        : null;
+
       inboundWorker = createInboundWorker(queue, redpanda, {
+        ...(deletedPostsClient ? { deleteSharedPost: (actor: string, object: string) => deletedPostsClient.deleteSharedPost(actor, object) } : {}),
         stories: { receive: async (activity, actorUri) => (await stories?.receive(activity, actorUri)) ?? null },
         unaddressedPacks: { observe: async (activity, actor) => unaddressedPacks?.observe(activity, actor) },
         capabilityGate,
