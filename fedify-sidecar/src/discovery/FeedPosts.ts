@@ -37,8 +37,8 @@ const PIN = "app.bsky.feed.defs#reasonPin";
 export interface PostCounts { likes: number; reposts: number; replies: number }
 
 export interface FeedPostsAnswer {
-  /** sign-in: it has nothing to show without knowing who reads, or doesn't take the reader's account. gone: there is no such feed. unavailable: its server didn't answer. */
-  status: "ok" | "sign-in" | "gone" | "unavailable";
+  /** sign-in: it has nothing to show without knowing who reads, or doesn't take the reader's account. gone: there is no such feed. members: only members of its community can read it, in that community's own app. unavailable: its server didn't answer. */
+  status: "ok" | "sign-in" | "gone" | "members" | "unavailable";
   /** Post addresses in the feed's order. They reach the app one by one over the next seconds. */
   uris: string[];
   /** How often each post was liked, reposted and answered on its whole network, by address: the app's own counts know only what reached it. */
@@ -154,6 +154,8 @@ export class FeedPosts {
     } catch (error) {
       const status = statusOf(error);
       if (status === 401 || (!viewer && PERSONAL_FEEDS.has(params["feed"] ?? ""))) return nothing("sign-in");
+      // A members-only community on Blacksky is a feed too, but what is in it is never handed to another app.
+      if (status === 400 && error instanceof Error && error.message.endsWith(" (SpaceBackedFeed)")) return nothing("members");
       if (status === 400 && !params["cursor"]) return nothing("gone");
       this.deps.logger?.warn("discovery: a feed could not be read", { feed: params["feed"] ?? params["list"], error: error instanceof Error ? error.message : String(error) });
       return nothing("unavailable");

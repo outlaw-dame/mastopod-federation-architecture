@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import Fastify from "fastify";
 import type { DiscoveryCache } from "./AccountConsent.js";
 import { FeedDirectory, feedCategory, feedFromView, healthOf } from "./FeedDirectory.js";
+import { readAppViewAs } from "../at-adapter/xrpc/AtChatProxy.js";
+import { appViewGetter } from "./createDiscovery.js";
 import { FeedPosts } from "./FeedPosts.js";
 import { OwnFeeds } from "./OwnFeeds.js";
 import { feedsInBlocks, RelayFeedCounts } from "./RelayFeedCounts.js";
@@ -224,6 +226,17 @@ describe("the posts of a feed", () => {
     expect((await setup(400).posts.open(feedUri("f"))).status).toBe("gone");
     expect((await setup(502).posts.open(feedUri("f"))).status).toBe("unavailable");
     expect((await setup([]).posts.open("at://nonsense")).status).toBe("gone");
+  });
+
+  it("says when only members of a community can read it, whoever asks", async () => {
+    const refusal = { error: "SpaceBackedFeed", message: "This feed is backed by a permissioned space" };
+    const reads = appViewGetter("https://appview.example", "test", async () => Response.json(refusal, { status: 400 }));
+    const readAsViewer = async (_: string, method: string, params: Record<string, string>) => readAppViewAs(
+      { handle: async () => ({ status: 400, headers: {}, body: Buffer.from(JSON.stringify(refusal)) }) } as never,
+      { atprotoDid: "did:plc:ada", atprotoSource: "local" } as never, method, params);
+    const { posts } = setup([], { appView: reads, readAsViewer });
+    expect((await posts.open(feedUri("f"))).status).toBe("members");
+    expect((await posts.open(feedUri("f"), { viewer: "https://pod.example/ada" })).status).toBe("members");
   });
 
   it("names the reader only when told to, and never shares that answer", async () => {
