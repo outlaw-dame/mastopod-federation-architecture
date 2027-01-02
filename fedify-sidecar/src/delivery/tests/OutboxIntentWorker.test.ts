@@ -597,6 +597,44 @@ describe("OutboxIntentWorker relay publishing", () => {
     expect(inboxesOf(queue)).toContain("https://relay.test/inbox");
   });
 
+  it.each([
+    ["a Delete", { type: "Delete", object: "https://example.com/objects/1" }],
+    ["the Undo of a boost", { type: "Undo", object: { type: "Announce", id: "https://example.com/a/9", object: "https://remote.example/n/1" } }],
+  ])("relays %s also when the author has turned discovery off since", async (_label, activity) => {
+    const queue = makeQueue();
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), makeConfig({ relayTargetProvider: provider() }));
+    await worker.runIntent("msg-r14", makeIntent({
+      activity: JSON.stringify({ id: "https://example.com/a/10", actor: "https://example.com/users/alice", ...activity }),
+      meta: { isPublicActivity: true, isPublicIndexable: false, visibility: "public", searchConsent: { actorDiscoverable: false } } as any,
+    }));
+    expect(inboxesOf(queue)).toContain("https://relay.test/inbox");
+  });
+
+  it("does not relay a private Delete", async () => {
+    const queue = makeQueue();
+    const worker = new TestOutboxIntentWorker(queue, makeRedpanda(), makeConfig({ relayTargetProvider: provider() }));
+    await worker.runIntent("msg-r15", makeIntent({
+      activity: JSON.stringify({ id: "https://example.com/a/11", type: "Delete", actor: "https://example.com/users/alice", object: "https://example.com/objects/1" }),
+      meta: { isPublicActivity: false, isPublicIndexable: false, visibility: "followers" } as any,
+    }));
+    expect(inboxesOf(queue)).toEqual(["https://remote.example/inbox"]);
+  });
+
+  it("keeps a followers-only post inside a public Create off relays and the public stream, and delivers it", async () => {
+    const queue = makeQueue();
+    const redpanda = makeRedpanda();
+    const worker = new TestOutboxIntentWorker(queue, redpanda, makeConfig({ relayTargetProvider: provider() }));
+    await worker.runIntent("msg-r16", makeIntent({
+      activity: JSON.stringify({
+        id: "https://example.com/a/12", type: "Create", actor: "https://example.com/users/alice",
+        to: ["https://www.w3.org/ns/activitystreams#Public"],
+        object: { id: "https://example.com/objects/2", type: "Note", to: ["https://example.com/users/alice/followers"] },
+      }),
+    }));
+    expect(inboxesOf(queue)).toEqual(["https://remote.example/inbox"]);
+    expect(redpanda.publishToStream1).not.toHaveBeenCalled();
+  });
+
   const jobsOf = (queue: any) =>
     queue.enqueueOutboundBatchForIntent.mock.calls[0][1] as Array<{ targetInbox: string; activity: string }>;
 

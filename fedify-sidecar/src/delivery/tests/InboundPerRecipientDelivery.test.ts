@@ -187,11 +187,9 @@ describe("InboundWorker: same activity delivered to several local inboxes", () =
 
   it("publishes a public activity to Stream2 once, however many local inboxes receive it", async () => {
     const { worker, bridge, redpanda } = makeWorker();
-    const activity = {
-      ...followersPost("https://remote.example/activities/5"),
-      to: [PUBLIC],
-      cc: [`${REMOTE_ACTOR}/followers`],
-    };
+    const post = followersPost("https://remote.example/activities/5");
+    const audience = { to: [PUBLIC], cc: [`${REMOTE_ACTOR}/followers`] };
+    const activity = { ...post, ...audience, object: { ...post.object, ...audience } };
 
     await worker.runEnvelope("m1", makeEnvelope(activity, "/users/alice/inbox"));
     await worker.runEnvelope("m2", makeEnvelope(activity, "/users/bob/inbox"));

@@ -70,6 +70,7 @@ import {
 import { isRedisStreamCapacityError } from "../queue/redis-stream-retention.js";
 import {
   audienceIncludesPublic,
+  carriesPrivatePost,
   postMadePrivate,
   resolvePublicSearchConsent,
   isPublicSearchIndexable,
@@ -2268,10 +2269,11 @@ export class InboundWorker {
 
 
   /**
-   * Check if an activity is public
+   * Check if an activity is public. One that brings a private post is not, whatever it says of itself:
+   * it goes to the Pods it is for, and to no public stream, search or relay.
    */
   private isPublicActivity(activity: any): boolean {
-    return audienceIncludesPublic(activity?.to) || audienceIncludesPublic(activity?.cc);
+    return (audienceIncludesPublic(activity?.to) || audienceIncludesPublic(activity?.cc)) && !carriesPrivatePost(activity);
   }
 
   private determineVisibility(activity: any): "public" | "unlisted" | "followers" | "direct" {

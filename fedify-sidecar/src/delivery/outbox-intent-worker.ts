@@ -20,7 +20,7 @@ import type { RemoteSharedInboxCache } from "./RemoteSharedInboxCache.js";
 import { metrics } from "../metrics/index.js";
 import type { ActivityEventMeta, RedPandaProducer } from "../streams/redpanda-producer.js";
 import { logger } from "../utils/logger.js";
-import { postMadePrivate } from "../utils/searchConsent.js";
+import { carriesPrivatePost, postMadePrivate } from "../utils/searchConsent.js";
 import {
   APDM_OUTBOX_INTENT_MAX_AGE_MS,
   outboxIntentAgeMs,
@@ -81,7 +81,15 @@ export interface RelayActivitySigner {
 }
 
 /** Activity types a relay re-shares (or needs, to retract what it shared). */
-const RELAYABLE_ACTIVITY_TYPES = new Set(["Create", "Announce", "Update", "Delete"]);
+const RELAYABLE_ACTIVITY_TYPES = new Set(["Create", "Announce", "Update"]);
+
+/** A Delete, or the Undo of a boost: takes back what relays passed on. */
+function withdrawsContent(activity: Record<string, unknown>, activityType: string): boolean {
+  if (activityType === "Delete") return true;
+  const object = activity["object"];
+  return activityType === "Undo" && object !== null && typeof object === "object" && !Array.isArray(object) &&
+    (object as Record<string, unknown>)["type"] === "Announce";
+}
 
 class OutboxIntentProcessingError extends Error {
   constructor(
@@ -482,9 +490,10 @@ export class OutboxIntentWorker {
     // and discovery eligibility remain separately constrained by searchConsent
     // and isPublicIndexable metadata.
     const isPublicActivity =
-      intent.meta?.isPublicActivity === true ||
-      intent.meta?.visibility === "public" ||
-      intent.meta?.visibility === "unlisted";
+      (intent.meta?.isPublicActivity === true ||
+        intent.meta?.visibility === "public" ||
+        intent.meta?.visibility === "unlisted") &&
+      !carriesPrivatePost(activity);
 
     if (isLifecycleRemoval) {
       if (!this.redpanda) {
@@ -569,16 +578,19 @@ export class OutboxIntentWorker {
     const provider = this.config.relayTargetProvider;
     if (!provider) return none;
     const activityType = typeof activity["type"] === "string" ? activity["type"] : "";
-    if (!RELAYABLE_ACTIVITY_TYPES.has(activityType)) return none;
+    const withdraws = withdrawsContent(activity, activityType);
+    if (!withdraws && !RELAYABLE_ACTIVITY_TYPES.has(activityType)) return none;
     const isPublic =
       intent.meta?.visibility === "public" ||
       (intent.meta?.visibility === undefined && intent.meta?.isPublicActivity === true);
-    if (!isPublic) return none;
+    if (!isPublic || carriesPrivatePost(activity)) return none;
     // Relays put a post in front of servers its author never addressed, so it
     // takes the author's explicit public discovery consent: indexable (or a
     // public searchableBy) and not discoverable: false. Unknown consent stays off.
-    if (intent.meta?.isPublicIndexable !== true) return none;
-    if (intent.meta?.searchConsent?.actorDiscoverable === false) return none;
+    // A removal needs none: servers that got the post through a relay hear of it no other way, also when the
+    // author has turned discovery off since.
+    if (!withdraws && intent.meta?.isPublicIndexable !== true) return none;
+    if (!withdraws && intent.meta?.searchConsent?.actorDiscoverable === false) return none;
     if (provider.isLocalRelayActor?.(intent.actorUri)) return none;
 
     let relayTargets: Awaited<ReturnType<RelayTargetProvider["getAcceptedRelayTargets"]>>;
