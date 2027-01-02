@@ -5,10 +5,13 @@ declare(strict_types=1);
 namespace App\Commands;
 
 use App\Entities\Podcast;
+use App\Entities\Post as CastopodPost;
 use App\Models\PodcastModel;
+use App\Models\PostModel;
 use CodeIgniter\CLI\BaseCommand;
 use CodeIgniter\CLI\CLI;
 use CodeIgniter\Files\File;
+use CodeIgniter\I18n\Time;
 use RuntimeException;
 
 final class InteropCreatePodcast extends BaseCommand
@@ -29,6 +32,15 @@ final class InteropCreatePodcast extends BaseCommand
         }
 
         $podcastModel = new PodcastModel();
+
+        // With AP_INTEROP_CASTOPOD_POST set, publish that text as a new post of
+        // the existing podcast (as the admin's post form does) and print its URI.
+        $message = getenv('AP_INTEROP_CASTOPOD_POST');
+        if (is_string($message) && $message !== '') {
+            $this->publishPost($podcastModel, $handle, $message);
+            return;
+        }
+
         if ($podcastModel->where('handle', $handle)->countAllResults() > 0) {
             CLI::write('Castopod federation target already exists.');
             return;
@@ -78,5 +90,31 @@ final class InteropCreatePodcast extends BaseCommand
         }
 
         CLI::write('Created real Castopod podcast actor.');
+    }
+
+    private function publishPost(PodcastModel $podcastModel, string $handle, string $message): void
+    {
+        if (preg_match('/^[A-Za-z0-9 _.,!?-]{1,400}$/D', $message) !== 1) {
+            throw new RuntimeException('Invalid interop post text.');
+        }
+        $podcast = $podcastModel->where('handle', $handle)->first();
+        $user = model('UserModel')->where('username', 'interopadmin')->first();
+        if ($podcast === null || $user === null) {
+            throw new RuntimeException('Interop podcast or superadmin is missing.');
+        }
+
+        $post = new CastopodPost([
+            'actor_id'     => $podcast->actor_id,
+            'published_at' => Time::now(),
+            'created_by'   => (int) $user->id,
+        ]);
+        $post->message = $message;
+
+        $postModel = new PostModel();
+        if (! $postModel->addPost($post, false, true)) {
+            throw new RuntimeException('Castopod post creation failed: ' . json_encode($postModel->errors()));
+        }
+
+        CLI::write('AP_POST_URI=' . $post->uri);
     }
 }
