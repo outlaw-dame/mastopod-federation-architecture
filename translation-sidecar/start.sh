@@ -13,4 +13,4 @@ exec /app/llama-server --model /models/hy-mt3-1.8b.gguf --alias hy-mt3-1.8b --ji
   --threads "${THREADS:-4}" --threads-batch "${THREADS:-4}" \
   --ctx-size 8192 --parallel 2 --cache-ram 0 \
   --sleep-idle-seconds "${SLEEP_AFTER_SECONDS:-600}" \
-  --no-webui --no-slots
+  --load-mode none --offline --no-ui --no-slots
