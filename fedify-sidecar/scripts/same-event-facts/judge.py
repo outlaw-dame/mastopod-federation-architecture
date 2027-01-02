@@ -37,12 +37,13 @@ tags = [set(r["tags"]) for r in rows]
 F["sections, agency, reporter"] = [np.array([len(B[i] & B[j]) for i, j in zip(I, J)], float) for B in (tags, agency, names)]
 tagged = [{accounts["whose"].get(posts["handles"].get(a, ""), a) for a in p["tagged"]} for p in pages]
 crowd = [set(p["shared"]) for p in pages]; talk = [set(p["shared"]) | set(p["answered"]) for p in pages]
-def few(B, most=40):
+def few(B, most=max(40, len(rows) // 8)):
     """Whoever shares everything says nothing about a pair."""
     c = Counter(a for b in B for a in b); B = [{a for a in b if c[a] <= most} for b in B]; n = sum(map(bool, B)); return B, lambda a, _: log(1 + n / c[a])
 F["tagged accounts"] = both(*few(tagged)); F["tagged accounts"].append(np.array([len(set(tagged[i]) & set(links[j])) + len(set(tagged[j]) & set(links[i])) for i, j in zip(I, J)], float))
+alike_ = lambda B: np.array([len(B[i] & B[j]) / max(1, len(B[i]) * len(B[j])) ** .5 for i, j in zip(I, J)])
 tie = Counter((min(a, b), max(a, b)) for t_ in posts["threads"] if len(t_) < 30 for a in t_ for b in t_ if a < b)
-F["same people share both"] = both(*few(crowd)); F["same people share or discuss both"] = both(*few(talk)) + [np.array([tie[(min(i, j), max(i, j))] for i, j in zip(I, J)], float)]
+F["same people share both"] = both(*few(crowd)) + [alike_(crowd)]; F["same people share or discuss both"] = both(*few(talk)) + [alike_(talk), np.array([tie[(min(i, j), max(i, j))] for i, j in zip(I, J)], float)]
 own = {tuple(p) for p in accounts["together"]}; kin = np.array([(min(pub[i], pub[j]), max(pub[i], pub[j])) in own for i, j in zip(I, J)])
 ACC = ["tagged accounts", "same people share both", "same people share or discuss both"]
 if CROSS: live = ((F["names (Wikidata)"][0] >= 2) & (F["names (Wikidata)"][0] > F["names (Wikidata)"][3]) & (t >= .88)) | ((F["names (Wikidata)"][0] >= 1) & (t >= .92))
@@ -102,6 +103,9 @@ def finds(s, goal):
     o = np.argsort(-s); r, f = np.cumsum((weight * y)[o]), np.cumsum((weight * ~y)[o]); good = np.where((r / (r + f) >= goal) & (np.arange(len(o)) >= 20))[0]
     return (r[good[-1]] / total, s[o[good[-1]]]) if len(good) else (0, 1)
 line = lambda n, s: say(f"  {n:58}" + "  ".join(f"at {g:.0%} right finds {finds(s, g)[0]:.0%}" for g in (.98, .95, .9)))
+for q in ACC[1:]:
+    v = F[q][3][asked]; edges = np.quantile(v[v > 0], [.5, .8, .95]) if (v > 0).sum() > 40 else []
+    for lo, hi in zip([1e-9, *edges], [*edges, 9]): z = (v >= lo) & (v < hi); say(f"    {q}, overlap {lo:.3f} to {hi:.3f}: {int(z.sum())} pairs, {(weight*(z&y)).sum()/max(1e-9,(weight*z).sum()):.0%} one event")
 for q in ACC: z = F[q][0][asked] > 0; say(f"  {q}: in {int(z.sum())} asked pairs, {(weight*(z&y)).sum()/max(1,(weight*z).sum()):.0%} of them one event (of all asked {(weight*y).sum()/weight.sum():.0%}); in {(weight*(z&y)).sum()/total:.0%} of the pairs that are one event")
 z = kin[asked]; say(f"  publishers that belong together: {int((z&y).sum())} of {int(y.sum())} pairs that are one event")
 every = list(F); base = [q for q in every if q not in ACC]
