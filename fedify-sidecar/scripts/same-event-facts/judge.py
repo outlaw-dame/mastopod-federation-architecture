@@ -3,7 +3,7 @@ import json, os, re, sys, time, urllib.error, urllib.request
 from collections import Counter
 from math import log
 import numpy as np
-folder = sys.argv[1]; load = lambda n: json.load(open(f"{folder}/{n}.json")); rows, links = load("news"), load("links")
+folder = sys.argv[1]; load = lambda n: json.load(open(f"{folder}/{n}.json")); rows, links = load("news"), load("links"); posts, accounts = load("posts"), load("accounts")
 def vec(k):
     p = sorted((v for i in range(4) for v in load(f"{k}{i}")), key=lambda v: v["index"]); V = np.array([x["vectors"]["clustering"] for x in p], dtype=np.float32); return V / np.linalg.norm(V, axis=1, keepdims=True)
 T, X = vec("v"), vec("x"); say = lambda *a: print("RESULT", *a, flush=True)
@@ -17,7 +17,11 @@ rare = lambda w, l: log(size[l] / freq[l][w]) if freq[l][w] else 0
 AG = {"reuters": r"\breuters\b", "ap": r"\bassociated press\b|\bAP\b", "afp": r"\bafp\b", "dpa": r"\bdpa\b", "efe": r"\befe\b", "lusa": r"\blusa\b"}
 agency = [{a for a, p in AG.items() if re.search(p, r["by"] + " " + r["text"], re.I if a != "ap" else 0)} for r in rows]
 names = [{n for n in re.split(r",| and | und | et | y | e |&|/", r["by"].lower()) if len(n.strip().split()) > 1} for r in rows]
-I, J = np.triu_indices(len(rows), 1); k = (lang[I] == lang[J]) & (pub[I] != pub[J]); I, J = I[k], J[k]
+pages = posts["pages"]; heard = np.array([bool(p["shared"]) for p in pages]); CROSS = os.environ.get("CROSS") == "1"
+# Paper only has articles somebody shared, so only those are tried, as long as there are enough.
+if heard.sum() < 500: heard[:] = True; say("too few shared articles: all are tried")
+I, J = np.triu_indices(len(rows), 1); k = ((lang[I] != lang[J]) if CROSS else (lang[I] == lang[J])) & (pub[I] != pub[J]) & heard[I] & heard[J]; I, J = I[k], J[k]
+say("----", "different languages" if CROSS else "one language", int(heard.sum()), "articles")
 t, x = (T[I] * T[J]).sum(1), (X[I] * X[J]).sum(1)
 k = (t >= .84) | (x >= .86); I, J, t, x = I[k], J[k], t[k], x[k]; say(len(I), "close enough pairs of different publishers")
 F = {"headline by meaning": [t], "description by meaning": [x], "headline words": [], "description words": [], "names (Wikidata)": [], "time": [np.minimum(60, np.abs(at[I] - at[J]) / 3600)], "sections, agency, reporter": []}
@@ -25,15 +29,26 @@ def both(B, rate):
     n, r, p = (np.zeros(len(I)) for _ in range(3))
     for m, (i, j) in enumerate(zip(I, J)):
         s = set(B[i]) & set(B[j])
-        if s: n[m] = len(s); r[m] = sum(rate(w, lang[i]) for w in s); p[m] = r[m] / max(1e-9, sum(rate(w, lang[i]) for w in set(B[i]) | set(B[j])))
+        if s: n[m] = len(s); r[m] = sum(max(rate(w, lang[i]), rate(w, lang[j])) for w in s); p[m] = r[m] / max(1e-9, sum(max(rate(w, lang[i]), rate(w, lang[j])) for w in set(B[i]) | set(B[j])))
     return [n, r, p]
 F["headline words"] = both(W, rare) + [np.array([len(W[i] & W[j]) / max(1, len(W[i] | W[j])) for i, j in zip(I, J)])]; F["description words"] = both(A, rare)
 nr = lambda q, l: log(len(rows) / named[q]); F["names (Wikidata)"] = both(links, nr) + [np.array([sum(not links[i][q] for q in set(links[i]) & set(links[j])) for i, j in zip(I, J)], float)]
 tags = [set(r["tags"]) for r in rows]
 F["sections, agency, reporter"] = [np.array([len(B[i] & B[j]) for i, j in zip(I, J)], float) for B in (tags, agency, names)]
-live = (t >= .94) & (F["headline words"][0] >= 2) & (F["headline words"][3] >= .2)
+tagged = [{accounts["whose"].get(posts["handles"].get(a, ""), a) for a in p["tagged"]} for p in pages]
+crowd = [set(p["shared"]) for p in pages]; talk = [set(p["shared"]) | set(p["answered"]) for p in pages]
+def few(B, most=40):
+    """Whoever shares everything says nothing about a pair."""
+    c = Counter(a for b in B for a in b); B = [{a for a in b if c[a] <= most} for b in B]; n = sum(map(bool, B)); return B, lambda a, _: log(1 + n / c[a])
+F["tagged accounts"] = both(*few(tagged)); F["tagged accounts"].append(np.array([len(set(tagged[i]) & set(links[j])) + len(set(tagged[j]) & set(links[i])) for i, j in zip(I, J)], float))
+tie = Counter((min(a, b), max(a, b)) for t_ in posts["threads"] if len(t_) < 30 for a in t_ for b in t_ if a < b)
+F["same people share both"] = both(*few(crowd)); F["same people share or discuss both"] = both(*few(talk)) + [np.array([tie[(min(i, j), max(i, j))] for i, j in zip(I, J)], float)]
+own = {tuple(p) for p in accounts["together"]}; kin = np.array([(min(pub[i], pub[j]), max(pub[i], pub[j])) in own for i, j in zip(I, J)])
+ACC = ["tagged accounts", "same people share both", "same people share or discuss both"]
+if CROSS: live = ((F["names (Wikidata)"][0] >= 2) & (F["names (Wikidata)"][0] > F["names (Wikidata)"][3]) & (t >= .88)) | ((F["names (Wikidata)"][0] >= 1) & (t >= .92))
+else: live = (t >= .94) & (F["headline words"][0] >= 2) & (F["headline words"][3] >= .2)
 # A first guess picks what to ask about; the pairs left out are asked about at random, and count for all of their kind.
-guess = (t - .9) / .03 + (x - .9) / .03 + F["description words"][2] * 12 + F["names (Wikidata)"][1] * .15 - F["time"][0] / 30
+guess = (t - .9) / .03 + (x - .9) / .03 + F["description words"][2] * 12 + F["names (Wikidata)"][1] * .15 - F["time"][0] / 30 + np.minimum(3, F["same people share or discuss both"][1] * .3) + np.minimum(2, F["tagged accounts"][1] * .2)
 order = np.argsort(-guess); rng = np.random.default_rng(5); TOP, REST = int(os.environ.get("TOP", 3000)), int(os.environ.get("REST", 500))
 rest = rng.permutation(order[TOP:])[:REST]; asked = np.r_[order[:TOP], rest]; weight = np.r_[np.ones(min(TOP, len(order))), np.full(len(rest), max(0, len(order) - TOP) / max(1, len(rest)))]
 Q = "Do articles {a} and {b} report the same news event? Yes only if both are about the same thing that happened. No if they only share a topic, person, team, war or place, or report different developments."
@@ -87,14 +102,19 @@ def finds(s, goal):
     o = np.argsort(-s); r, f = np.cumsum((weight * y)[o]), np.cumsum((weight * ~y)[o]); good = np.where((r / (r + f) >= goal) & (np.arange(len(o)) >= 20))[0]
     return (r[good[-1]] / total, s[o[good[-1]]]) if len(good) else (0, 1)
 line = lambda n, s: say(f"  {n:58}" + "  ".join(f"at {g:.0%} right finds {finds(s, g)[0]:.0%}" for g in (.98, .95, .9)))
-every = list(F); line("headline by meaning alone", t[asked]); line("headline by meaning and words", learn(every[:1] + ["headline words"]))
-for q in every[1:]: line("headline by meaning and words, and " + q, learn(list(dict.fromkeys([every[0], "headline words", q]))))
-ours = learn(every); line("ALL OUR TOOLS", ours); line("all our tools, simpler model", learn(every, "line"))
-for q in every: line("all but " + q, learn([e for e in every if e != q]))
-np.savez(f"{folder}/pairs.npz", asked=asked, weight=weight, G=G, ours=ours)
-# To judge by hand: read these first, then the answers below them.
-cut = finds(ours, .98)[1]; kinds = {"both yes": y & (ours >= cut), "only Gemini": y & (ours < cut), "only ours": ~y & (ours >= cut), "unsure": (G > .25) & (G < .75), "near no": ~y & (ours > .2) & (ours < cut)}
-pick = [(q, p) for q, m in kinds.items() for p in rng.permutation(np.where(m)[0])[:26]]; pick = [pick[i] for i in rng.permutation(len(pick))]
-for n, (q, p) in enumerate(pick): a, b = rows[I[asked[p]]], rows[J[asked[p]]]; print(f"BLIND {n} [{a['lang']}] {abs(a['at']-b['at'])/3600:.0f}h {a['pub']}: {a['title'][:120]} ~ {a['text'][:90]} || {b['pub']}: {b['title'][:120]} ~ {b['text'][:90]}")
-print("ANSWERS " + " ".join(f"{n}:{q.replace(' ', '_')}:{G[p]:.2f}:{ours[p]:.2f}" for n, (q, p) in enumerate(pick)))
-for q, m in kinds.items(): print("SIZE", q, int(m.sum()), f"{(weight*m).sum():.0f}")
+for q in ACC: z = F[q][0][asked] > 0; say(f"  {q}: in {int(z.sum())} asked pairs, {(weight*(z&y)).sum()/max(1,(weight*z).sum()):.0%} of them one event (of all asked {(weight*y).sum()/weight.sum():.0%}); in {(weight*(z&y)).sum()/total:.0%} of the pairs that are one event")
+z = kin[asked]; say(f"  publishers that belong together: {int((z&y).sum())} of {int(y.sum())} pairs that are one event")
+every = list(F); base = [q for q in every if q not in ACC]
+line("headline by meaning and words", learn([every[0], "headline words"])); line("ALL WITHOUT ACCOUNTS", learn(base)); 
+for q in ACC: line("all and " + q, learn(base + [q]))
+ours = learn(every); line("ALL WITH ACCOUNTS", ours); line("all with accounts, simpler model", learn(every, "line")); line("all without accounts, simpler model", learn(base, "line"))
+line("all but names (Wikidata)", learn([q for q in every if q != "names (Wikidata)"]))
+# Is the gain more than chance? Stories drawn again, 300 times.
+A_, B_ = learn(base), ours; names_ = np.unique(group); where = {g: np.where(group == g)[0] for g in names_}; gain = []
+for _ in range(300):
+    d = np.concatenate([where[g] for g in rng.choice(names_, len(names_))]); w, v = weight[d], y[d]; got = []
+    for S in (A_, B_):
+        o = np.argsort(-S[d]); a_, f_ = np.cumsum((w * v)[o]), np.cumsum((w * ~v)[o]); g = np.where((a_ / (a_ + f_) >= .95) & (np.arange(len(o)) >= 20))[0]; got.append(a_[g[-1]] / max(1, (w * v).sum()) if len(g) else 0)
+    gain.append(got[1] - got[0])
+say(f"  accounts add at 95% right: {np.mean(gain):+.1%}, between {np.percentile(gain, 5):+.1%} and {np.percentile(gain, 95):+.1%} in nine of ten draws")
+np.savez(f"{folder}/pairs{int(CROSS)}.npz", asked=asked, weight=weight, G=G, ours=ours)
