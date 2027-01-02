@@ -36,7 +36,17 @@ export async function runSecureWorker(params: {
   stopSignal?: AbortSignal;
   handler: (message: Record<string, string>) => Promise<void>;
   batchHandler?: (messages: WorkerEnvelope[]) => Promise<BatchHandlerResult | void>;
+  /**
+   * How many messages are handled at the same time (default 1: one after
+   * another, in order). For work that mostly waits on the network. Each message
+   * is read only once there is room for it, so a slow one delays no other and
+   * none sits claimed in line. Not together with batchHandler.
+   */
+  concurrency?: number;
 }): Promise<void> {
+  const concurrency = params.concurrency ?? 1;
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw Error('Invalid worker concurrency');
+  if (concurrency > 1 && params.batchHandler) throw Error('A batch worker cannot also handle messages side by side');
   // Refuse to start a worker whose private-media settings would publish
   // private media (shared bucket, IPFS provider, missing signing secret).
   assertPrivateMediaConfig();
@@ -57,9 +67,53 @@ export async function runSecureWorker(params: {
   const readCount = params.readCount ?? config.workerReadCount;
   const blockMs = params.blockMs ?? config.workerBlockMs;
 
+  /** Messages being handled right now, by id (only with concurrency above 1). */
+  const inFlight = new Map<string, Promise<void>>();
+  /** The first infrastructure failure of a message handled on the side: the loop backs off for it. */
+  let sideFailure: { err: unknown } | undefined;
+  const start = (envelope: WorkerEnvelope, reclaimed: boolean) => {
+    // A claim also returns this worker's own message once it has run longer than
+    // the idle limit. It is still being handled: the claim only renews its hold.
+    if (inFlight.has(envelope.id)) return;
+    inFlight.set(envelope.id, processMessage(params.stream, params.group, consumerId, envelope, params.handler, reclaimed)
+      .then(() => { failureStreak = 0; }, (err: unknown) => { sideFailure ??= { err }; })
+      .finally(() => { inFlight.delete(envelope.id); }));
+  };
+
   try {
     while (!params.stopSignal?.aborted) {
       try {
+        if (sideFailure) {
+          const { err } = sideFailure;
+          sideFailure = undefined;
+          throw err;
+        }
+
+        if (concurrency > 1) {
+          if (inFlight.size >= concurrency) {
+            await Promise.race(inFlight.values());
+            continue;
+          }
+          await drainDueRetries(params.stream, Math.max(readCount, config.pendingClaimBatchSize));
+          const claimed = await claimPendingWithCleanup(
+            params.stream, params.group, consumerId, config.pendingMinIdleMs, claimCursor, concurrency - inFlight.size
+          );
+          claimCursor = claimed.nextId;
+          for (const envelope of claimed.messages) start(envelope, true);
+
+          const room = concurrency - inFlight.size;
+          if (room <= 0) continue;
+          const fresh = await blockingRedis.xReadGroup(
+            params.group, consumerId, [{ key: params.stream, id: '>' }], { COUNT: room, BLOCK: blockMs }
+          );
+          // What was read is ours now, so it is handled even when a stop came meanwhile.
+          for (const stream of fresh ?? []) {
+            for (const message of stream.messages) start({ id: message.id, message: message.message }, false);
+          }
+          if (!fresh && inFlight.size === 0 && !sideFailure) failureStreak = 0;
+          continue;
+        }
+
         await drainDueRetries(params.stream, Math.max(readCount, config.pendingClaimBatchSize));
 
         const reclaimed = await claimPendingWithCleanup(
@@ -119,6 +173,7 @@ export async function runSecureWorker(params: {
       }
     }
   } finally {
+    await Promise.all(inFlight.values());
     await blockingRedis.quit().catch(() => undefined);
   }
 }

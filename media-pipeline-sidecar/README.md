@@ -61,6 +61,7 @@ Environment controls:
 - `S3_FORCE_PATH_STYLE`: defaults to `true` for broad S3-compatible support.
 - `S3_PUBLIC_BASE_URL`: optional canonical URL base for public media links.
 - `WORKER_SCRATCH_DIR`: local scratch directory used for streamed downloads and rendition staging.
+- `FETCH_WORKER_CONCURRENCY` (6), `IMAGE_WORKER_CONCURRENCY` (4): how many files are fetched, and how many pictures converted and stored, at the same time. A picture of 40 megapixels needs about 160 MB while it is converted.
 - `WORKER_MAX_SCHEDULED_RETRIES`, `WORKER_RETRY_BASE_DELAY_MS`, `WORKER_RETRY_MAX_DELAY_MS`: bounded Redis-backed worker retry scheduling before DLQ.
 - `WORKER_SCRATCH_MAX_AGE_MS`, `WORKER_SCRATCH_CLEANUP_INTERVAL_MS`: stale scratch directory self-healing.
 - `FFMPEG_PATH` and `FFPROBE_PATH`: optional overrides for video tooling.

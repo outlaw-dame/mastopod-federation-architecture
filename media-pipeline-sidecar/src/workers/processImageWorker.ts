@@ -31,6 +31,7 @@ runSecureWorker({
   stream: MediaStreams.PROCESS_IMAGE,
   group: 'media',
   consumer: 'process-image-worker-1',
+  concurrency: config.imageWorkerConcurrency,
   handler: async (message) => {
     const transientKey = message.sourceObjectKey || '';
     let scratchDir: string | undefined;
