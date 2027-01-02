@@ -34,6 +34,7 @@
  * POST /internal/discovery/link-posts — finds the posts about a web page and takes them in (LinkPosts).
  * POST /internal/discovery/popular-posts — popular posts on both networks, ranked together (PopularPosts).
  *
+ * POST /internal/discovery/liked-together — for Bluesky videos, those the same people like (LikedTogether).
  * POST /internal/discovery/clip-videos — popular PeerTube videos that Clips shows whatever their length (ClipVideos).
  * POST /internal/discovery/podcasts — popular podcast episodes, and new ones of popular shows, on both networks (PodcastEpisodes).
  *
@@ -63,6 +64,7 @@ import { MAX_PEOPLE_LIMIT, MAX_QUERY_LENGTH, normalizePeopleQuery } from "./Peop
 import { type Category, isCategory } from "./Categories.js";
 import { languageCodes } from "./Languages.js";
 import { MAX_CLIP_VIDEOS } from "./ClipVideos.js";
+import { MAX_ASKED } from "./LikedTogether.js";
 import { MAX_EPISODES } from "./PodcastEpisodes.js";
 import { MAX_POPULAR } from "./PopularPosts.js";
 import { MAX_TRENDS } from "./Trending.js";
@@ -366,6 +368,26 @@ export function registerDiscoveryRoutes(app: FastifyInstance, deps: {
       return reply.code(400).send({ error: "invalid_request", message: `send up to ${MAX_MEANINGS} posts with text and author` });
     }
     return suggestions.meanings.of(posts);
+  });
+
+  /**
+   * POST /internal/discovery/liked-together { posts: [at:// address] } → { videos: [{ uri, near: [[uri, closeness]] }] }: of these
+   * Bluesky videos those that are known, with the videos the same people like, closest first (LikedTogether).
+   */
+  app.post("/internal/discovery/liked-together", { bodyLimit: 256 * 1024 }, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    if (!authorized(req, deps.sidecarToken)) return reply.code(401).send({ error: "unauthorized" });
+    if (!suggestions.likedTogether) return reply.code(503).send({ error: "unavailable" });
+    const { posts } = jsonBody(req);
+    if (!Array.isArray(posts) || posts.length > MAX_ASKED || !posts.every((uri) => typeof uri === "string" && uri.length <= 1024 && uri.startsWith("at://did:"))) {
+      return reply.code(400).send({ error: "invalid_request", message: `send up to ${MAX_ASKED} at:// addresses` });
+    }
+    try {
+      return { videos: await suggestions.likedTogether.of(posts as string[]) };
+    } catch (error) {
+      deps.logger?.error("discovery: liked-together failed", { error: error instanceof Error ? error.message : String(error) });
+      return reply.code(503).send({ error: "unavailable" });
+    }
   });
 
   /**

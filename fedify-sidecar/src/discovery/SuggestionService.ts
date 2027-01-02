@@ -34,6 +34,7 @@ import type { BlueskyPopular } from "./BlueskyPopular.js";
 import type { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { alternate, type PeopleSearch } from "./PeopleSearch.js";
 import type { PopularAccounts } from "./PopularAccounts.js";
+import type { LikedTogether } from "./LikedTogether.js";
 import type { ClipVideos } from "./ClipVideos.js";
 import type { PodcastEpisodes } from "./PodcastEpisodes.js";
 import type { PopularPosts } from "./PopularPosts.js";
@@ -144,6 +145,8 @@ export class SuggestionService {
     popularPosts?: PopularPosts | null;
     podcasts?: PodcastEpisodes | null;
     clipVideos?: ClipVideos | null;
+    /** Videos the same people like, for Clips. */
+    likedTogether?: Pick<LikedTogether, "of"> | null;
     /** The Loops creators this server follows. */
     loopsCreators?: LoopsCreators | null;
     /** Web pages many people share, when servers to read them from are set. */
@@ -223,6 +226,10 @@ export class SuggestionService {
 
   get loopsCreators(): LoopsCreators | null {
     return this.deps.loopsCreators ?? null;
+  }
+
+  get likedTogether(): Pick<LikedTogether, "of"> | null {
+    return this.deps.likedTogether ?? null;
   }
 
   get clipVideos(): ClipVideos | null {

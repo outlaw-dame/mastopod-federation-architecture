@@ -51,6 +51,7 @@ import type { BridgedCopyStore } from "../search/aliases/BridgedCopyStore.js";
 import type { ReactedPosts } from "./ReactedPosts.js";
 import type { OwnFeeds } from "./OwnFeeds.js";
 import type { RelayFeedCounts } from "./RelayFeedCounts.js";
+import type { LikedTogether } from "./LikedTogether.js";
 import type { RelayPostCounts } from "./RelayPostCounts.js";
 import type { RelayTagCounts } from "./RelayTagCounts.js";
 import type { RelayTagPosts } from "./RelayTagPosts.js";
@@ -164,6 +165,8 @@ export function createDiscovery(options: {
   tagPostsRedis?: TagPostsRedis | null;
   /** The posts most people liked or reposted across the ATProto relays, for popular posts. */
   relayPosts?: Pick<RelayPostCounts, "top"> | null;
+  /** Videos the same people like, found across the ATProto relays, for Clips. */
+  likedTogether?: Pick<LikedTogether, "of"> | null;
   /** Posts people reacted to through this server, and what reads their counts from their own, for popular posts. */
   reactedPosts?: { posts: Pick<ReactedPosts, "top" | "byOurs">; ap: ApReader } | null;
   /** Where Bridgy put copies of fediverse posts on ATProto. */
@@ -382,6 +385,7 @@ export function createDiscovery(options: {
     feedPosts,
     podcasts,
     clipVideos,
+    likedTogether: options.likedTogether ?? null,
     loopsCreators,
     popularPosts: new PopularPosts({
       content: options.content,

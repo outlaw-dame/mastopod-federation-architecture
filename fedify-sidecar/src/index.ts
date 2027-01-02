@@ -274,6 +274,7 @@ import { OwnPosts } from "./discovery/OwnPosts.js";
 import { BroughtThreads } from "./discovery/BroughtThreads.js";
 import { OldPostOriginals } from "./discovery/OldPostOriginals.js";
 import { ReactedPosts } from "./discovery/ReactedPosts.js";
+import { LikedTogether } from "./discovery/LikedTogether.js";
 import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
 import { RelayTagCounts } from "./discovery/RelayTagCounts.js";
 import { POSTS_BY_PAGE } from "./discovery/LinkPosts.js";
@@ -3075,6 +3076,7 @@ async function main() {
           cache: remoteFetchCacheRedis as any,
           relayTags: new RelayTagCounts(remoteFetchCacheRedis as any),
           relayPosts: new RelayPostCounts(remoteFetchCacheRedis as any),
+          likedTogether: new LikedTogether(remoteFetchCacheRedis as any),
           reactedPosts: reactedPosts && {
             posts: reactedPosts,
             ap: countsAp,
@@ -5886,6 +5888,11 @@ async function main() {
                   ? undefined
                   : new RelayPostCounts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
                 relayPostCounts?.start();
+                // Videos the same people like, for Clips; AT_INGRESS_LIKED_TOGETHER=false turns it off.
+                const likedTogether = /^(false|off|0|no)$/i.test(process.env["AT_INGRESS_LIKED_TOGETHER"] ?? "")
+                  ? undefined
+                  : new LikedTogether(atRedis as any, { logger: { info: (message, meta) => logger.info(meta || {}, message), warn: (message, meta) => logger.warn(meta || {}, message) } });
+                void likedTogether?.start();
                 // Web pages posts link to across everything the relays send, for trending links and who talks about one; AT_INGRESS_LINK_COUNTS=false turns it off.
                 const relayLinks = /^(false|off|0|no)$/i.test(process.env["AT_INGRESS_LINK_COUNTS"] ?? "")
                   ? undefined
@@ -5965,6 +5972,7 @@ async function main() {
                   relevancePolicy: atIngressRelevance.policy,
                   tagCounts: relayTagCounts,
                   postCounts: relayPostCounts,
+                  likedTogether,
                   tagPosts: relayTagPosts,
                   feedCounts: relayFeedCounts,
                   // Finding packs people link to doesn't depend on counting links for Trending.
