@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import type { RemoteFetchService } from "./RemoteFetchService.js";
+import { parseManagedAssertionSelector, type RemoteFetchService } from "./RemoteFetchService.js";
 
 /**
  * POST /internal/ap/fetch   (Authorization: Bearer <sidecar token>; ActivityPods only)
@@ -19,6 +19,8 @@ export interface RemoteFetchRouteOptions {
   token: string;
   /** Origins of this provider's actors, e.g. ["https://pod.example"]. */
   localActorOrigins: readonly string[];
+  /** Explicitly enabled only by a qualified internal authority caller; default off. */
+  enableManagedAssertionRead?: boolean;
 }
 
 export function registerRemoteFetchRoute(app: FastifyInstance, options: RemoteFetchRouteOptions): void {
@@ -31,6 +33,25 @@ export function registerRemoteFetchRoute(app: FastifyInstance, options: RemoteFe
     const body = parseBody(request.body);
     if (!body || typeof body["url"] !== "string" || body["url"].length > 4096) {
       return reply.status(400).send({ error: "invalid-request" });
+    }
+    if (Object.hasOwn(body, "managedAssertionRead")) {
+      if (options.enableManagedAssertionRead !== true) return reply.status(403).send({ error: "managed-read-disabled" });
+      const selector = body["managedAssertionRead"];
+      const selected = parseManagedAssertionSelector(selector);
+      if (!selected || !selector || typeof selector !== "object" || Object.keys(selector).length !== 2 ||
+          !Object.hasOwn(selector, "verificationMethodUri") ||
+          Object.keys(body).length !== 3 || body["accept"] !== "application/activity+json" ||
+          body["url"] !== selected.document.href ||
+          Object.keys(body).some(key => !["url", "accept", "managedAssertionRead"].includes(key))) {
+        return reply.status(400).send({ error: "invalid-request" });
+      }
+      const managedAssertionRead = { actorUri: selected.actor.href, verificationMethodUri: selected.method?.href ?? null };
+      const result = await options.service.fetchManagedAssertionDocument(managedAssertionRead);
+      reply.header("cache-control", "no-store");
+      if (!result.ok) return reply.status(result.status).send({ error: result.reason,
+        ...(result.remoteStatus !== undefined ? { remoteStatus: result.remoteStatus } : {}) });
+      return reply.status(200).send({ contentType: result.contentType, body: result.body, finalUrl: result.finalUrl,
+        cached: false, managedAssertionRead });
     }
     const signAs = body["signAs"];
     if (signAs !== undefined && signAs !== null) {

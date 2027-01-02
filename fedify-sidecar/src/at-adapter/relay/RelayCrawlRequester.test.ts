@@ -186,7 +186,7 @@ describe('RelayCrawlRequester', () => {
       'https://bsky.network/xrpc/com.atproto.sync.requestCrawl',
       'https://atproto.africa/xrpc/com.atproto.sync.requestCrawl',
     ]);
-    // Writes within 20 minutes of it ask nothing.
+    // Writes within 20 minutes of it ask nothing yet.
     now += DEFAULT_MIN_ROUND_INTERVAL_MS - 1;
     for (let i = 0; i < 50; i += 1) requester.notifyOfUpdate();
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -205,6 +205,48 @@ describe('RelayCrawlRequester', () => {
     requester.notifyOfUpdate();
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(fetchImpl).toHaveBeenCalledTimes(4);
+  });
+
+  it('asks once when the 20 minutes end for writes that came inside them', async () => {
+    const fetchImpl = okFetch();
+    let now = 1_000;
+    const planned: Array<{ fn: () => void; ms: number }> = [];
+    const cleared: unknown[] = [];
+    const requester = new RelayCrawlRequester({
+      hostname: 'pds.example.social',
+      relays: ['bsky.network'],
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      now: () => now,
+      setIntervalImpl: () => ({ unref: () => undefined }),
+      clearIntervalImpl: () => undefined,
+      setTimeoutImpl: (fn, ms) => {
+        const entry = { fn, ms };
+        planned.push(entry);
+        return entry as unknown as { unref?: () => void };
+      },
+      clearTimeoutImpl: (handle) => cleared.push(handle),
+    });
+    requester.start(() => Promise.resolve());
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
+    // Nineteen minutes after the round: many writes, one plan, for the minute that is left.
+    now += DEFAULT_MIN_ROUND_INTERVAL_MS - 60_000;
+    for (let i = 0; i < 50; i += 1) requester.notifyOfUpdate();
+    expect(planned.map(({ ms }) => ms)).toEqual([60_000]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    // A timer that fires a moment early plans the rest instead of losing the writes.
+    now += 59_999;
+    planned[0]!.fn();
+    expect(planned.map(({ ms }) => ms)).toEqual([60_000, 1]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    now += 1;
+    planned[1]!.fn();
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2));
+    // The next write inside the new 20 minutes is planned again, and dropped on stop.
+    now += 1;
+    requester.notifyOfUpdate();
+    expect(planned).toHaveLength(3);
+    requester.stop();
+    expect(cleared).toEqual([planned[2]]);
   });
 
   it('never starts a round while the sequencer has not answered, even when the interval fires', async () => {

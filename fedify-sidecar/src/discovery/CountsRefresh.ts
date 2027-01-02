@@ -11,10 +11,11 @@
 import { createHash } from "node:crypto";
 import { type OriginEngagementCounts, readOriginEngagementCounts } from "../federation/conversation-backfill/apRefs.js";
 import type { BridgedCopyStore } from "../search/aliases/BridgedCopyStore.js";
-import type { BridgedReactions } from "./BridgedReactions.js";
-import { isTombstone } from "../federation/conversation-backfill/ConversationBackfillService.js";
+import { statusApi, type BridgedReactions, type ListGet } from "./BridgedReactions.js";
+import { isTombstone, verifyOriginPost } from "../federation/conversation-backfill/ConversationBackfillService.js";
 import { type ApReader, httpsUrl, record, sameOrigin } from "./AccountConsent.js";
-import { readOriginPost } from "./OriginCounts.js";
+import type { OldPostOriginals } from "./OldPostOriginals.js";
+import { originCollection, readOriginPost } from "./OriginCounts.js";
 
 export const MAX_COUNTS_ASKED = 50;
 const MAX_READING = 6;
@@ -36,25 +37,29 @@ export interface PodCounts extends OriginEngagementCounts {
   outsideReplyCount?: number;
 }
 
-export interface CountedPost { post: Record<string, unknown>; counts: PodCounts }
+export interface CountedPost {
+  post: Record<string, unknown>;
+  counts: PodCounts;
+  /** Where a post of ours was before its author moved here (OldPostOriginals). */
+  original?: string;
+}
 
 /** One of our posts, as its Pod has it now. */
-export async function readPodCounts(ap: ApReader, uri: string): Promise<CountedPost | null> {
+export async function readPodCounts(ap: ApReader, uri: string, originals?: Pick<OldPostOriginals, "withOriginal">): Promise<CountedPost | null> {
   const found = await readOriginPost(ap, uri, { fresh: true });
   if (!found) return null;
   const { likes, shares, replies } = found.counts;
-  return {
-    post: found.post,
-    counts: {
-      likeCount: likes.total, repostCount: shares.total, replyCount: replies.total,
-      outsideLikeCount: likes.outside, outsideRepostCount: shares.outside, outsideReplyCount: replies.outside,
-    },
+  const counts: PodCounts = {
+    likeCount: likes.total, repostCount: shares.total, replyCount: replies.total,
+    outsideLikeCount: likes.outside, outsideRepostCount: shares.outside, outsideReplyCount: replies.outside,
   };
+  return { post: found.post, ...(originals ? await originals.withOriginal(found.post, counts) : { counts }) };
 }
 
 /** Any other post: only what its server says, since one that gives no number may still have likes. Null when it says nothing. */
-export async function readStatedCounts(ap: ApReader, uri: string, onGone?: () => Promise<void>): Promise<CountedPost | null> {
+export async function readStatedCounts(ap: ApReader, uri: string, onGone?: () => Promise<void>, statusGet?: ListGet): Promise<CountedPost | null> {
   const fetched = await ap.fetch({ url: uri, bypassCache: true });
+  if (fetched.ok && !sameOrigin(fetched.finalUrl, uri)) return null;
   if (fetched.ok ? isTombstone(fetched.body, uri) : fetched.reason === "remote-status" && fetched.status === 410) {
     await onGone?.();
     return null;
@@ -69,7 +74,7 @@ export async function readStatedCounts(ap: ApReader, uri: string, onGone?: () =>
     const url = httpsUrl(collection ? collection["id"] : post[name]);
     if (!url || !sameOrigin(url, uri)) return undefined;
     const answer = await ap.fetch({ url, bypassCache: true });
-    return answer.ok ? stated(record(answer.body)) : undefined;
+    return stated(originCollection(answer, url, uri));
   };
   // Only a sound total counts: the items listed may be one page of many.
   const stated = (collection: Record<string, unknown> | null): number | undefined => readOriginEngagementCounts({ likes: collection })?.likeCount;
@@ -79,6 +84,33 @@ export async function readStatedCounts(ap: ApReader, uri: string, onGone?: () =>
     ...(repostCount !== undefined ? { repostCount } : {}),
     ...(replyCount !== undefined ? { replyCount } : {}),
   };
+  // Mastodon's AP replies collection frequently omits the total, while its
+  // same-origin public status API reports it. Only fill missing values;
+  // never override an explicit ActivityPub zero or count, crawl the thread,
+  // use a proxy API, or ask about an unverified/nonpublic origin post.
+  if (statusGet && (likeCount === undefined || repostCount === undefined || replyCount === undefined) && verifyOriginPost(uri, post).ok) {
+    const api = statusApi(uri);
+    if (api) {
+      try {
+        const status = record((await statusGet(api.url)).body);
+        if (status?.["id"] === api.id && status["uri"] === uri &&
+          (status["visibility"] === "public" || status["visibility"] === "unlisted") &&
+          status["reblog"] == null) {
+          const rest = readOriginEngagementCounts({
+            likes: { totalItems: status["favourites_count"] },
+            shares: { totalItems: status["reblogs_count"] },
+            replies: { totalItems: status["replies_count"] },
+          });
+          if (counts.likeCount === undefined && rest?.likeCount !== undefined) counts.likeCount = rest.likeCount;
+          if (counts.repostCount === undefined && rest?.repostCount !== undefined) counts.repostCount = rest.repostCount;
+          if (counts.replyCount === undefined && rest?.replyCount !== undefined) counts.replyCount = rest.replyCount;
+        }
+      } catch {
+        // The shared public REST budget, endpoint or server may be unavailable.
+        // Existing origin readings stand; missing numbers remain unknown.
+      }
+    }
+  }
   return Object.keys(counts).length || typeof post["updated"] === "string" ? { post, counts } : null;
 }
 
@@ -91,13 +123,17 @@ export class CountsRefresh {
   constructor(private readonly deps: {
     /** For posts on our own Pods, and for everyone else's: blocked servers are refused by both. */
     ownAp: ApReader;
+    /** For posts on our own Pods that were brought along from another server. */
+    originals?: Pick<OldPostOriginals, "withOriginal">;
     ap: ApReader;
     redis: CountsRefreshRedis;
     isOurs: (uri: string) => boolean;
+    /** Public same-origin Mastodon-compatible status read, under the existing shared REST-list budget (no redirects). */
+    statusGet?: ListGet;
     /** For a post Bridgy copied to ATProto: where that copy is, and how many reactions it carried over. */
     bridged?: { copies: Pick<BridgedCopyStore, "getCopy">; reactions: Pick<BridgedReactions, "read"> } | null;
-    /** Sends the counts of a public post to the app. */
-    pass: (post: Record<string, unknown>, counts: PodCounts) => Promise<boolean>;
+    /** Sends the counts of a public post to the app, and where it was before. */
+    pass: (post: Record<string, unknown>, counts: PodCounts, original?: string) => Promise<boolean>;
     /** Tells the app that a post was deleted, as its own server says (410 or a Tombstone; a 404 can mean other things). */
     gone?: (uri: string) => Promise<void>;
     logger?: { info(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void };
@@ -138,7 +174,7 @@ export class CountsRefresh {
   }
 
   private async readOther(uri: string): Promise<CountedPost | null> {
-    const found = await readStatedCounts(this.deps.ap, uri, () => this.deps.gone?.(uri) ?? Promise.resolve());
+    const found = await readStatedCounts(this.deps.ap, uri, () => this.deps.gone?.(uri) ?? Promise.resolve(), this.deps.statusGet);
     // Not knowing about a copy is no reason to hold back the counts.
     const copy = found && await this.deps.bridged?.copies.getCopy({ protocol: "ap", id: uri }).catch(() => null);
     if (copy?.protocol !== "at") return found;
@@ -158,8 +194,8 @@ export class CountsRefresh {
     try {
       const key = `discovery:counts-read:v1:${createHash("sha256").update(uri).digest("base64url")}`;
       if ((await this.deps.redis.set(key, "1", "EX", CLAIM_SECONDS, "NX")) !== "OK") return false;
-      const found = await (this.deps.isOurs(uri) ? readPodCounts(this.deps.ownAp, uri) : this.readOther(uri));
-      return found ? await this.deps.pass(found.post, found.counts) : false;
+      const found = await (this.deps.isOurs(uri) ? readPodCounts(this.deps.ownAp, uri, this.deps.originals) : this.readOther(uri));
+      return found ? await this.deps.pass(found.post, found.counts, ...(found.original ? [found.original] : [])) : false;
     } catch (error) {
       this.deps.logger?.warn("post counts: could not be read", { error: error instanceof Error ? error.message : String(error) });
       return false;

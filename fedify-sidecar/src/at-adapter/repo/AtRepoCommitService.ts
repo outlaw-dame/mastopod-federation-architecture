@@ -226,6 +226,7 @@ function egressKind(collection: string): AtEgressV1['kind'] {
     case 'app.bsky.graph.list': return 'list';
     case 'app.bsky.graph.listitem': return 'listitem';
     case 'app.bsky.graph.starterpack': return 'starterpack';
+    case 'app.bsky.graph.referencelistoptout': return 'referencelistoptout';
     case 'app.bsky.feed.like': return 'like';
     case 'org.activitypods.emojiReaction': return 'emojiReaction';
     case 'app.bsky.feed.repost': return 'repost';

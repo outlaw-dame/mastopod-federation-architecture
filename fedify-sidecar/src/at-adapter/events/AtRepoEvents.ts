@@ -19,7 +19,8 @@ export type AtRepoCollection =
 export type AtStarterPackCollection =
   | 'app.bsky.graph.list'
   | 'app.bsky.graph.listitem'
-  | 'app.bsky.graph.starterpack';
+  | 'app.bsky.graph.starterpack'
+  | 'app.bsky.graph.referencelistoptout';
 
 export interface AtRepoBridgeMetadata {
   canonicalIntentId: string;
@@ -81,7 +82,7 @@ export interface AtEgressV1 {
   canonicalAccountId: string;
   kind:
     | 'profile' | 'post' | 'article' | 'follow' | 'block' | 'listblock' | 'like' | 'repost' | 'emojiReaction'
-    | 'list' | 'listitem' | 'starterpack';
+    | 'list' | 'listitem' | 'starterpack' | 'referencelistoptout';
   canonicalRefId: string;
   atUri?: string;
   cid?: string;

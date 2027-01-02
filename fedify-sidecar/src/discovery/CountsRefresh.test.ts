@@ -33,6 +33,47 @@ describe("the counts another server states", () => {
     expect((await readStatedCounts(ap, POST))?.counts).toEqual({ likeCount: 6 });
   });
 
+  it("takes a collection count only from the origin that owns the requested collection", async () => {
+    const url = POST + "/likes";
+    const root = { id: POST, likes: url, shares: { totalItems: 2 } };
+    const read = async (body: unknown, finalUrl: string) => readStatedCounts({ fetch: async ({ url: requested }) =>
+      requested === POST ? { ok: true, body: root, finalUrl: POST } : { ok: true, body, finalUrl } }, POST);
+    expect((await read({ totalItems: 999 }, "https://elsewhere.example/likes"))?.counts).toEqual({ repostCount: 2 });
+    expect((await read({ id: POST + "/unrelated", totalItems: 999 }, url))?.counts).toEqual({ repostCount: 2 });
+    expect((await read({ id: "https://elsewhere.example/likes", totalItems: 999 }, url))?.counts).toEqual({ repostCount: 2 });
+    expect((await read({ totalItems: 3 }, url))?.counts).toEqual({ likeCount: 3, repostCount: 2 });
+    expect((await read({ id: url + "/canonical", totalItems: 7 }, url + "/canonical"))?.counts).toEqual({ likeCount: 7, repostCount: 2 });
+    expect(await readStatedCounts({ fetch: async () => ({ ok: true, body: root, finalUrl: "https://elsewhere.example/claim" }) }, POST)).toBeNull();
+  });
+
+  it("fills only missing AP totals from a proven public same-origin status, once and without crawling replies", async () => {
+    const doc = { id: POST, type: "Note", attributedTo: "https://m.example/users/cy", to: ["https://www.w3.org/ns/activitystreams#Public"],
+      likes: { totalItems: 0 }, shares: { totalItems: 2 }, replies: { id: POST + "/replies", first: { items: [] } } };
+    const ap = server({ [POST]: doc });
+    const rest = { id: "1", uri: POST, visibility: "public", reblog: null, favourites_count: 99, reblogs_count: 99, replies_count: 8 };
+    const statusGet = vi.fn(async (_url: string) => ({ body: rest, next: null }));
+    expect((await readStatedCounts(ap, POST, undefined, statusGet))?.counts).toEqual({ likeCount: 0, repostCount: 2, replyCount: 8 });
+    expect(ap.fetch).toHaveBeenCalledOnce();
+    expect(statusGet).toHaveBeenCalledExactlyOnceWith("https://m.example/api/v1/statuses/1");
+    statusGet.mockClear();
+    const complete = server({ [POST]: { ...doc, replies: { totalItems: 0 } } });
+    expect((await readStatedCounts(complete, POST, undefined, statusGet))?.counts).toEqual({ likeCount: 0, repostCount: 2, replyCount: 0 });
+    expect(statusGet).not.toHaveBeenCalled();
+    const privatePost = server({ [POST]: { ...doc, to: ["https://m.example/users/cy/followers"] } });
+    await readStatedCounts(privatePost, POST, undefined, statusGet);
+    expect(statusGet).not.toHaveBeenCalled();
+    for (const mismatch of [
+      { ...rest, uri: "https://elsewhere.example/posts/1" },
+      { ...rest, id: "2" },
+      { ...rest, visibility: "private" },
+      { ...rest, reblog: {} },
+      { ...rest, replies_count: -1 },
+    ]) {
+      expect((await readStatedCounts(ap, POST, undefined, async () => ({ body: mismatch, next: null })))?.counts).toEqual({ likeCount: 0, repostCount: 2 });
+    }
+    expect((await readStatedCounts(ap, POST, undefined, async () => { throw new Error("unavailable"); }))?.counts).toEqual({ likeCount: 0, repostCount: 2 });
+  });
+
   it("are left out when the total makes no sense, rather than guessed", async () => {
     for (const totalItems of [-1, 1.5, 1e20, "4"]) {
       const ap = server({ [POST]: { id: POST, likes: { totalItems, items: ["https://m.example/a"] }, shares: `${POST}/shares` }, [`${POST}/shares`]: { totalItems } });
@@ -121,12 +162,13 @@ describe("the queue", () => {
   it("says a post is gone only when its server does, and passes the date of an edit on", async () => {
     const run = async (answer: unknown) => {
       const [gone, pass, logger] = [vi.fn(async () => {}), vi.fn(async () => true), { info: vi.fn(), warn: vi.fn() }];
-      new CountsRefresh({ ownAp: server({}), ap: { fetch: async () => answer } as any, redis: { set: async () => "OK" }, isOurs: () => false, pass, gone, logger }).ask([POST]);
+      new CountsRefresh({ ownAp: server({}), ap: { fetch: async () => ({ finalUrl: POST, ...(answer as object) }) } as any, redis: { set: async () => "OK" }, isOurs: () => false, pass, gone, logger }).ask([POST]);
       await vi.waitFor(() => expect(logger.info).toHaveBeenCalled());
       return { gone: gone.mock.calls, pass: pass.mock.calls };
     };
     expect(await run({ ok: false, status: 410, reason: "remote-status" })).toEqual({ gone: [[POST]], pass: [] });
     expect(await run({ ok: true, body: { id: POST, type: "Tombstone" } })).toEqual({ gone: [[POST]], pass: [] });
+    expect(await run({ ok: true, body: { id: POST, type: "Tombstone" }, finalUrl: "https://elsewhere.example/tombstone" })).toEqual({ gone: [], pass: [] });
     expect(await run({ ok: false, status: 404, reason: "remote-status" })).toEqual({ gone: [], pass: [] });
     expect(await run({ ok: true, body: { id: "https://m.example/other", type: "Tombstone" } })).toEqual({ gone: [], pass: [] });
     const edited = { id: POST, type: "Note", updated: "2026-12-27T00:00:00Z" };

@@ -633,7 +633,7 @@ function hasStandardSiteOp(ops: unknown): boolean {
 }
 
 const POST_COLLECTION = 'app.bsky.feed.post';
-const FOLLOWED_TAG_REASON = 'followed_tag_post';
+export const FOLLOWED_TAG_REASON = 'followed_tag_post';
 export const TOPIC_SAMPLE_REASON = 'topic_sample_post';
 
 export function hasPostCreateOp(ops: unknown): boolean {

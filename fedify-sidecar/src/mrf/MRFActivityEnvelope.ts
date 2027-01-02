@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { shortNames } from "../utils/activityTypes.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -104,13 +105,15 @@ export function buildEnvelopeFromAP(opts: {
   visibility?: "public" | "unlisted" | "followers" | "direct" | "unknown";
   requestId?: string;
 }): MRFActivityEnvelope {
-  const { activityId, actorUri, actorDocument, activity, visibility, requestId } = opts;
+  const { activityId, actorUri, actorDocument, visibility, requestId } = opts;
+  // Also when it is written as prefixed or expanded JSON-LD.
+  const activity = shortNames(opts.activity);
 
   // --- Content signals ---
   const obj = activity["object"];
   const objRec: Record<string, unknown> | null =
     obj !== null && typeof obj === "object" && !Array.isArray(obj)
-      ? (obj as Record<string, unknown>)
+      ? shortNames(obj as Record<string, unknown>)
       : null;
 
   let rawContent: string | null = null;

@@ -58,11 +58,13 @@ describe("discovery routes on the sidecar's own server", () => {
       expect(list).toHaveBeenCalledWith(5, "science", ["ja"]);
     }
     expect(await send(at("pack-suggestions"), { tags: ["art"], limit: 4 })).toBe(200);
-    expect(suggestions.packs.suggest).toHaveBeenCalledWith(["art"], 4);
+    expect(suggestions.packs.suggest).toHaveBeenCalledWith(["art"], 4, false);
     const pages = [{ url: "https://news.example/tides", title: "Tides", language: "en" }];
     expect(await send(at("same-story"), { pages })).toBe(200);
     expect(suggestions.sameStory.group).toHaveBeenCalledWith(pages);
     expect(await send(at("same-story"), { pages: [{ url: "https://news.example/tides" }] })).toBe(400);
+    expect(await send(at("same-story"), { pages: [{ ...pages[0], about: [{ item: "Q90", country: false }] }] })).toBe(200);
+    expect(await send(at("same-story"), { pages: [{ ...pages[0], about: [{ item: "Paris" }] }] })).toBe(400);
     expect(await send(at("featured"), { actorUri: ADA })).toBe(200);
     expect(suggestions.authorPosts.featured).toHaveBeenCalledWith(ADA);
     expect(await send(at("featured"), { actorUri: "file:///etc" })).toBe(400);

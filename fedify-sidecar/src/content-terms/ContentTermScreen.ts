@@ -7,7 +7,8 @@
  * author marked it so, or the sense model says so. When the model can't answer, the post goes through and is
  * counted as unjudged.
  *
- * Public posts that no term keeps out are also counted by kind of harm, when an OpenAI key is set (HarmCheck.ts).
+ * Public posts are also counted by kind of harm, when an OpenAI key is set (HarmCheck.ts). That check takes a post
+ * only once it is let in by every rule, not by the words alone: see `admittedActivityPub` and `admittedAtproto`.
  *
  * Counts go to Redis every minute and are logged every hour, so a report-only run can be judged
  * on real numbers before enforcement is switched on.
@@ -24,22 +25,30 @@ import {
   resolveContentTermConfig,
   type ContentTermInput,
   type ContentTermMatch,
+  type ContentTermTier,
 } from "./ContentTermFilter.js";
 import { hasPublicSearchOptOut, isPublicPost } from "../utils/searchConsent.js";
 import type { AuthorChoice } from "./AuthorChoice.js";
-import { HarmCheck, type HarmPost } from "./HarmCheck.js";
+import { HarmCheck } from "./HarmCheck.js";
 import { OpenAiModeration } from "./OpenAiModeration.js";
 import { RedisCounts } from "./RedisCounts.js";
 import { contextOf, TermSense } from "./TermSense.js";
 
 export const CONTENT_TERM_HITS_KEY = "content-terms:v1:hits";
+/** How many words of each kind this server last had, so that a list that is suddenly empty is noticed. */
+export const CONTENT_TERM_SIZES_KEY = "content-terms:v1:sizes";
 const FLUSH_MS = 60_000;
 const REPORT_MS = 60 * 60_000;
 
 /** other-use: a by-use term in a post that isn't sexual. unjudged: the model couldn't be asked. */
 const OUTCOMES = ["rejected", "would-reject", "other-use", "unjudged"] as const;
 export type ContentTermOutcome = (typeof OUTCOMES)[number];
-type Source = "ap" | "at" | "local";
+/** read: a post this server fetched by its address (an opened link, a boost, a thread, an old post). */
+type Source = "ap" | "at" | "local" | "read";
+
+const TIER_NAMES: Record<ContentTermTier, string> = {
+  always: "words always kept out", "by-use": "words kept out by their use", general: "counted words",
+};
 
 export interface ContentTermDecision {
   moduleId: "content-terms";
@@ -82,9 +91,10 @@ export class ContentTermScreen {
 
   constructor(
     readonly filter: ContentTermFilter,
-    private readonly redis: Pick<Redis, "hincrby" | "hgetall"> | null = null,
-    private readonly sense: Pick<TermSense, "isSexual"> | null = null,
+    private readonly redis: Pick<Redis, "hincrby" | "hgetall" | "hset"> | null = null,
+    private readonly sense: (Pick<TermSense, "isSexual"> & Partial<Pick<TermSense, "problem">>) | null = null,
     private readonly harm: HarmCheck | null = null,
+    private readonly emptyMeant = process.env["CONTENT_TERMS_ALLOW_EMPTY"] === "true",
   ) {
     this.counts = new RedisCounts(redis, CONTENT_TERM_HITS_KEY);
   }
@@ -122,6 +132,54 @@ export class ContentTermScreen {
     this.reportTimer.unref?.();
   }
 
+  /** How many words keep a post out on their own, how many by their use, and how many are only counted. */
+  inForce(): { enforced: number; byUse: number; counted: number } {
+    const { filter } = this;
+    const of = (tier: ContentTermTier) => filter.config.mode === "off" ? 0 : filter.terms.filter((term) => term.tier === tier).length;
+    const general = of("general");
+    const enforced = filter.config.mode === "enforce";
+    return {
+      enforced: of("always") + (enforced ? general : 0),
+      byUse: filter.config.byUseMode === "enforce" ? of("by-use") : 0,
+      counted: enforced ? 0 : general,
+    };
+  }
+
+  /**
+   * What stands in the way of the listed words, in words. An operator without a list has no problem; one whose list
+   * was there before and is gone does, until they set it again or say that it is meant: CONTENT_TERMS_ALLOW_EMPTY=true,
+   * or CONTENT_TERMS_MODE=off for no words at all.
+   */
+  async problems(): Promise<string[]> {
+    if (this.filter.config.mode === "off") return [];
+    const found = new Set<string>();
+    const now: Record<ContentTermTier, number> = { always: 0, "by-use": 0, general: 0 };
+    for (const { tier } of this.filter.terms) now[tier] += 1;
+    const tiers = Object.keys(now) as ContentTermTier[];
+    if (this.redis) {
+      const before = await this.redis.hgetall(CONTENT_TERM_SIZES_KEY);
+      const had = (tier: ContentTermTier) => Number(before[tier]) || 0;
+      // Words moved from one kind to another leave the total as it was.
+      const fewer = this.filter.terms.length < tiers.reduce((sum, tier) => sum + had(tier), 0);
+      for (const tier of tiers) {
+        if (!this.emptyMeant && fewer && now[tier] === 0 && had(tier) > 0) found.add(`the list of ${TIER_NAMES[tier]} is empty and held ${had(tier)} before`);
+      }
+      if (found.size === 0) await this.redis.hset(CONTENT_TERM_SIZES_KEY, ...tiers.flatMap((tier) => [tier, String(now[tier])]));
+    }
+    // One listed word is looked up the way a post is read, plain and disguised.
+    const sample = this.filter.terms.find((term) => this.filter.isEnforced(term.tier));
+    if (sample) {
+      for (const text of [sample.key, `${sample.key.slice(0, 1)}\u200b${sample.key.slice(1)}`]) {
+        if (!this.filter.match({ texts: [text] })?.enforced) found.add("a listed word is not kept out");
+      }
+    }
+    if (this.filter.config.byUseMode === "enforce" && now["by-use"] > 0) {
+      const wrong = this.sense ? await this.sense.problem?.() : "there is none";
+      if (wrong) found.add(`the model that reads posts with one of ${now["by-use"]} words doesn't answer, so those posts come in unread (${wrong})`);
+    }
+    return [...found];
+  }
+
   /** Stops the timers and writes what hasn't been written yet (a restart loses no counts). */
   async stop(): Promise<void> {
     if (this.flushTimer) clearInterval(this.flushTimer);
@@ -132,11 +190,14 @@ export class ContentTermScreen {
     await this.flush();
   }
 
-  /** `sender`: the verified one, with their profile where it could be read. */
-  screenActivityPub(activity: Record<string, unknown>, activityId: string, sender: { id: string; actor: Record<string, unknown> | null } | null = null):
-    Promise<ContentTermDecision | null> {
-    const post = sender && publicPostBy(activity, sender.id);
-    return this.screen(activityPubTermFields(activity), "ap", activityId, false, post && { ...post, actor: sender.actor });
+  screenActivityPub(activity: Record<string, unknown>, activityId: string): Promise<ContentTermDecision | null> {
+    return this.screen(activityPubTermFields(activity), "ap", activityId, false);
+  }
+
+  /** An activity that every rule has let in. `sender`: the verified one, with their profile where it could be read. */
+  admittedActivityPub(activity: Record<string, unknown>, sender: { id: string; actor: Record<string, unknown> | null }): void {
+    const post = this.harm && publicPostBy(activity, sender.id);
+    if (post) this.harm?.note({ ...activityPubTermFields(activity), ...post, actor: sender.actor, source: "ap" });
   }
 
   /**
@@ -155,27 +216,33 @@ export class ContentTermScreen {
   }
 
   /** A post by one of our own users, before it federates (to ActivityPub servers and to ATProto). */
-  screenLocal(activity: Record<string, unknown>, activityId: string, actorUri: string | null = null): Promise<ContentTermDecision | null> {
-    return this.screen(activityPubTermFields(activity), "local", activityId, false, actorUri ? publicPostBy(activity, actorUri) : null);
-  }
-
-  /** A post from someone's public ATProto repo. */
-  screenAtproto(record: Record<string, unknown> | null, text: string | null, hashtags: readonly string[], activityId: string, did: string | null = null):
-    Promise<ContentTermDecision | null> {
-    const author = shownTo(record, did);
-    return this.screen(atprotoTermFields(record ?? {}, text, hashtags), "at", activityId, selfLabelledAdult(record), author ? { author } : null);
-  }
-
-  /** `publicPost`: who wrote it, for a post anyone can read; null for every other. */
-  private async screen(
-    fields: ContentTermInput, source: Source, activityId: string, adult: boolean, publicPost: Pick<HarmPost, "author" | "actor"> | null = null,
-  ): Promise<ContentTermDecision | null> {
-    const decision = await this.screenTerms(fields, source, activityId, adult);
-    if (publicPost && decision?.appliedAction !== "reject") this.harm?.note({ ...fields, ...publicPost, source });
+  async screenLocal(activity: Record<string, unknown>, activityId: string, actorUri: string | null = null): Promise<ContentTermDecision | null> {
+    const fields = activityPubTermFields(activity);
+    const decision = await this.screen(fields, "local", activityId, false);
+    const post = this.harm && actorUri && decision?.appliedAction !== "reject" ? publicPostBy(activity, actorUri) : null;
+    if (post) this.harm?.note({ ...fields, ...post, source: "local" });
     return decision;
   }
 
-  private async screenTerms(fields: ContentTermInput, source: Source, activityId: string, adult: boolean): Promise<ContentTermDecision | null> {
+  /** Whether a fediverse post read by its address is kept out. */
+  async refusesRead(post: Record<string, unknown>): Promise<boolean> {
+    const id = typeof post["id"] === "string" ? post["id"] : "";
+    return (await this.screen(activityPubTermFields(post), "read", id, false))?.appliedAction === "reject";
+  }
+
+  /** A post from someone's public ATProto repo. */
+  screenAtproto(record: Record<string, unknown> | null, text: string | null, hashtags: readonly string[], activityId: string):
+    Promise<ContentTermDecision | null> {
+    return this.screen(atprotoTermFields(record ?? {}, text, hashtags), "at", activityId, selfLabelledAdult(record));
+  }
+
+  /** A post from someone's public ATProto repo that every rule has let in. */
+  admittedAtproto(record: Record<string, unknown> | null, text: string | null, hashtags: readonly string[], did: string | null): void {
+    const author = shownTo(record, did);
+    if (author) this.harm?.note({ ...atprotoTermFields(record ?? {}, text, hashtags), author, source: "at" });
+  }
+
+  private async screen(fields: ContentTermInput, source: Source, activityId: string, adult: boolean): Promise<ContentTermDecision | null> {
     const match = this.filter.match(fields);
     if (match?.enforced) return this.decide(match, "rejected", source, activityId);
     const byUse = this.filter.matchByUse(fields);

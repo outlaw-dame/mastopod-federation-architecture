@@ -4,13 +4,14 @@ vi.mock("../utils/logger.js", () => {
   return { logger, default: logger };
 });
 
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   BOTH_REFUSED_TTL_MS,
   CAVAGE_TTL_MS,
   SIGNATURE_FORMAT_KEY_PREFIX,
   SignatureFormatMemory,
   isOutboundRfc9421Enabled,
+  rememberInboundRfc9421,
   sendWithSignatureFormatFallback,
   type HttpSignatureFormat,
   type SignatureFormatRedis,
@@ -44,7 +45,54 @@ function clock(start = 1_000_000) {
   return { now: () => now, advance: (ms: number) => (now += ms) };
 }
 
+describe("unknown hosts are signed draft-cavage by default", () => {
+  it("signs an unknown host draft-cavage once and remembers nothing, even when it answers 200", async () => {
+    const memory = new SignatureFormatMemory();
+    const r = remote({ rfc9421: 200, cavage: 200 });
+    await sendWithSignatureFormatFallback({ url: URL_A, memory, enabled: true, rfc9421OnUnknownHosts: false, send: r.send });
+    expect(r.sent).toEqual(["cavage"]);
+    expect(await memory.get("a.example")).toBeNull();
+  });
+
+  it("signs RFC 9421 once the host has sent a verified RFC 9421 request, and writes Redis once", async () => {
+    const writes: string[] = [];
+    const memory = new SignatureFormatMemory({
+      redis: { get: async () => null, set: async (key: string) => void writes.push(key) },
+    });
+    await rememberInboundRfc9421("https://a.example/users/alice#main-key", { memory, enabled: true });
+    await rememberInboundRfc9421("https://a.example/users/bob", { memory, enabled: true });
+    expect(writes).toEqual([`${SIGNATURE_FORMAT_KEY_PREFIX}a.example`]);
+    const r = remote({ rfc9421: 202 });
+    await sendWithSignatureFormatFallback({ url: URL_A, memory, enabled: true, rfc9421OnUnknownHosts: false, send: r.send });
+    expect(r.sent).toEqual(["rfc9421"]);
+  });
+
+  it("learns nothing when RFC 9421 is switched off", async () => {
+    const memory = new SignatureFormatMemory();
+    await rememberInboundRfc9421("https://a.example/users/alice", { memory, enabled: false });
+    expect(await memory.get("a.example")).toBeNull();
+  });
+
+  it("a host remembered as cavage is still signed cavage", async () => {
+    const memory = new SignatureFormatMemory();
+    await memory.remember("a.example", "cavage", CAVAGE_TTL_MS);
+    const r = remote({ rfc9421: 202, cavage: 202 });
+    await sendWithSignatureFormatFallback({ url: URL_A, memory, enabled: true, rfc9421OnUnknownHosts: false, send: r.send });
+    expect(r.sent).toEqual(["cavage"]);
+  });
+});
+
 describe("RFC 9421 double-knock", () => {
+  // These knock RFC 9421 first on unknown hosts, as OUTBOUND_RFC9421_UNKNOWN_HOSTS=true does.
+  const saved = process.env["OUTBOUND_RFC9421_UNKNOWN_HOSTS"];
+  beforeAll(() => {
+    process.env["OUTBOUND_RFC9421_UNKNOWN_HOSTS"] = "true";
+  });
+  afterAll(() => {
+    if (saved === undefined) delete process.env["OUTBOUND_RFC9421_UNKNOWN_HOSTS"];
+    else process.env["OUTBOUND_RFC9421_UNKNOWN_HOSTS"] = saved;
+  });
+
   it("sends RFC 9421 once to a host that takes it, and remembers it", async () => {
     const memory = new SignatureFormatMemory();
     const r = remote({ rfc9421: 202 });
@@ -160,6 +208,15 @@ describe("RFC 9421 double-knock", () => {
 });
 
 describe("Redis-backed signature format memory", () => {
+  const saved = process.env["OUTBOUND_RFC9421_UNKNOWN_HOSTS"];
+  beforeAll(() => {
+    process.env["OUTBOUND_RFC9421_UNKNOWN_HOSTS"] = "true";
+  });
+  afterAll(() => {
+    if (saved === undefined) delete process.env["OUTBOUND_RFC9421_UNKNOWN_HOSTS"];
+    else process.env["OUTBOUND_RFC9421_UNKNOWN_HOSTS"] = saved;
+  });
+
   function fakeRedis() {
     const store = new Map<string, string>();
     const redis: SignatureFormatRedis & { get: ReturnType<typeof vi.fn>; set: ReturnType<typeof vi.fn> } = {

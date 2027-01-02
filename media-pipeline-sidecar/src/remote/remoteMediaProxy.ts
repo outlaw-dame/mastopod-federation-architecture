@@ -1,3 +1,4 @@
+import { mediaFederationBlocks } from './federationBlocks';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { config } from '../config/config';
@@ -10,6 +11,8 @@ import { deleteAsset, loadAsset } from '../storage/assetStore';
 import { objectKeyFromCanonicalMediaUrl } from '../storage/cdnUrlBuilder';
 import { deleteFromFilebase } from '../storage/filebaseClient';
 import { purgeCdnUrls } from '../storage/cdnPurge';
+import { publicObjectKeys, publicObjectUrls } from '../storage/assetQuarantine';
+import { buildMediaObjectUrl } from '../storage/mediaObjectLayout';
 import { LOCAL_BLOB_KEYS, withAssetGcLock, type AssetGcStore } from '../storage/assetGc';
 import { normalizeRemoteAccount, RemoteMediaCache, type RemoteCacheStore, signRemoteProxyPath, verifyRemoteProxyPathWithRotation } from './remoteMediaCache';
 import { isInternalBearerAuthorized } from '../server/internalBlobs';
@@ -39,7 +42,10 @@ let cache: RemoteMediaCache | null = null;
 export async function remoteMediaCache(): Promise<RemoteMediaCache> {
   if (!cache) {
     await initRedis();
-    cache = new RemoteMediaCache(redis as unknown as RemoteCacheStore, { retentionDays: config.remoteMediaRetentionDays });
+    cache = new RemoteMediaCache(redis as unknown as RemoteCacheStore, {
+      retentionDays: config.remoteMediaRetentionDays,
+      rejectsHost: (hostname) => mediaFederationBlocks().rejectsMediaFrom(hostname)
+    });
   }
   return cache;
 }
@@ -71,14 +77,12 @@ async function removeUnownedLocked(sha256: string): Promise<void> {
   const owners = asset.ownerIds?.length ? asset.ownerIds : [asset.ownerId];
   if (owners.some((owner) => !isRemoteOwner(owner))) return;
   const removed: string[] = [];
-  for (const url of assetObjectUrls(asset)) {
-    const key = objectKeyFromCanonicalMediaUrl(url);
-    if (!key || key.startsWith('private/')) continue;
+  for (const key of await remoteObjectKeys(asset)) {
     // The same key may hold a local account's ATProto blob of identical bytes.
     if (await redis.sIsMember(LOCAL_BLOB_KEYS, key)) continue;
     try {
       await deleteFromFilebase(key);
-      removed.push(url);
+      removed.push(buildMediaObjectUrl(key));
     } catch (error) {
       logger.warn({ sha256, key, error: error instanceof Error ? error.message : String(error) }, 'remote-media-object-delete-failed');
     }
@@ -88,14 +92,17 @@ async function removeUnownedLocked(sha256: string): Promise<void> {
   await purgeCdnUrls(removed);
 }
 
-function assetObjectUrls(asset: CanonicalAsset): string[] {
-  const urls = [asset.canonicalUrl, asset.variants.original, asset.variants.preview, asset.variants.thumbnail];
-  for (const playback of asset.variants.playback ?? []) urls.push(playback.url);
-  for (const alternate of asset.variants.alternates ?? []) urls.push(alternate.url);
-  // Streaming manifests point at a directory of segments; the manifest is
-  // removed here and the segment prefix is left for bucket lifecycle rules.
-  for (const manifest of asset.variants.streaming ?? []) urls.push(manifest.url);
-  return [...new Set(urls.filter((url): url is string => typeof url === 'string' && url.length > 0))];
+/** Every public object of a remote asset, with the streaming segments that videos cached before Dec 2026 have. */
+async function remoteObjectKeys(asset: CanonicalAsset): Promise<string[]> {
+  try {
+    return await publicObjectKeys(asset);
+  } catch (error) {
+    // The segments could not be listed: what the record names goes all the same.
+    logger.warn({ sha256: asset.sha256, error: error instanceof Error ? error.message : String(error) }, 'remote-media-segments-not-listed');
+    return publicObjectUrls(asset)
+      .map((url) => objectKeyFromCanonicalMediaUrl(url))
+      .filter((key): key is string => Boolean(key) && !key!.startsWith('private/'));
+  }
 }
 
 export async function handleRemoteMediaProxy(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
@@ -267,7 +274,7 @@ async function fetchQueueHasRoom(): Promise<boolean> {
   }
 }
 
-/** Drops unviewed remote media on a timer; returns a stop function. */
+/** Drops remote media that nobody viewed for the retention period, or that no longer fits, on a timer; returns a stop function. */
 export function startRemoteMediaEviction(intervalMs = 15 * 60 * 1000): () => void {
   const timer = setInterval(() => {
     void (async () => {
@@ -275,6 +282,9 @@ export function startRemoteMediaEviction(intervalMs = 15 * 60 * 1000): () => voi
         const remote = await remoteMediaCache();
         const dropped = await remote.evictUnviewed(removeRemoteAssetIfUnowned);
         if (dropped > 0) logger.info({ dropped }, 'remote-media-evicted');
+        await remote.countExisting(async (sha256) => (await loadAsset(sha256))?.size ?? 0);
+        const overLimit = await remote.evictOverLimit(config.remoteMediaMaxBytes, removeRemoteAssetIfUnowned);
+        if (overLimit > 0) logger.info({ dropped: overLimit, bytes: await remote.totalBytes() }, 'remote-media-evicted-over-limit');
       } catch (error) {
         logger.warn({ error: error instanceof Error ? error.message : String(error) }, 'remote-media-eviction-failed');
       }
@@ -313,11 +323,13 @@ function send(response: ServerResponse, status: number, headers: Record<string, 
  *                                        more than REMOTE_MEDIA_REFRESH_MIN_AGE_SECONDS ago), so the first
  *                                        view doesn't wait and a replaced image is picked up. Up to 8 items.
  *                                        status: fetching | fresh | deferred (a limit said no) | blocked | invalid
+ *   POST /internal/remote-media/forget   {"urls": [...]} -> {"forgotten"}  (up to 100: a story that is over;
+ *                                        its copy goes now instead of 45 days after its last view, unless pinned)
  * Links are only made for http(s) URLs; the proxy key never leaves this service.
  */
 export async function handleRemoteMediaInternal(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
   const url = new URL(request.url || '/', 'http://localhost');
-  const action = /^\/internal\/remote-media\/(links|block|unblock|block-account|unblock-account|status|pin|unpin|refresh)$/.exec(url.pathname)?.[1];
+  const action = /^\/internal\/remote-media\/(links|block|unblock|block-account|unblock-account|status|pin|unpin|refresh|forget)$/.exec(url.pathname)?.[1];
   if (!action) return false;
   if (!isInternalBearerAuthorized(request.headers.authorization)) {
     sendJson(response, 401, { error: 'unauthorized' });
@@ -407,6 +419,18 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
       results.push({ url: source, status });
     }
     sendJson(response, 200, { items: results });
+    return true;
+  }
+
+  if (action === 'forget') {
+    const urls = Array.isArray(body.urls) ? body.urls.filter((value): value is string => typeof value === 'string').slice(0, 100) : [];
+    const remote = await remoteMediaCache();
+    let forgotten = 0;
+    for (const source of urls) {
+      if (!/^https?:\/\//iu.test(source) || !URL.canParse(source)) continue;
+      if (await remote.forget(source, removeRemoteAssetIfUnowned)) forgotten += 1;
+    }
+    sendJson(response, 200, { forgotten });
     return true;
   }
 

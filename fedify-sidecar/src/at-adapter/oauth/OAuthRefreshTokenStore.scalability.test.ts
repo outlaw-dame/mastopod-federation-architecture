@@ -61,6 +61,9 @@ class FakeRedis {
     return keys.map((key) => this.records.get(key) ?? null);
   });
 
+  // The family's revoked marker (written before the scan).
+  set = vi.fn(async () => 'OK');
+
   multi = vi.fn(() => {
     const tx = new FakeMulti();
     this.transactions.push(tx);

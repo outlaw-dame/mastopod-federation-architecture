@@ -289,6 +289,9 @@ export interface ModerationCase {
   /** Structured reason category */
   reasonType: CanonicalReportReasonType;
 
+  /** What the reporter chose in the Pod's app, finer than reasonType. */
+  category?: string;
+
   /** Free-form reason/content extracted from the report */
   reason?: string;
 

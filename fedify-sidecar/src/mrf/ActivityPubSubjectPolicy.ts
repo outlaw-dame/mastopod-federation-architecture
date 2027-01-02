@@ -57,7 +57,8 @@ function findMatch(
 ): MatchResult | null {
   const actorUri = input.actorUri;
   const actorWebId = input.actorWebId;
-  const actorDomain = input.originHost?.toLowerCase() || extractDomain(actorUri);
+  // "bad.social." is the same server as "bad.social".
+  const actorDomain = (input.originHost?.toLowerCase() || extractDomain(actorUri))?.replace(/\.$/, "");
   const rules = [...config.rules].sort((left, right) => rankRule(left) - rankRule(right));
 
   for (const rule of rules) {

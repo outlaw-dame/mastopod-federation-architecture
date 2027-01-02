@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { ModuleRegistration } from "../types.js";
-import { dedupeStrings, rejectUnknownKeys } from "../common.js";
+import { NOT_EVALUATED_WARNING, dedupeStrings, rejectUnknownKeys } from "../common.js";
 
 export interface ContentPolicyConfig {
   blockedLabels: string[];
@@ -71,6 +71,7 @@ export const contentPolicyRegistration: ModuleRegistration<ContentPolicyConfig> 
       supportsEnforce: true,
       supportsStopOnMatch: true,
       warnings: [
+        NOT_EVALUATED_WARNING,
         "Large blocked label lists can increase moderation latency.",
       ],
       safety: {

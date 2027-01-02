@@ -6,7 +6,8 @@
  *  - ActivityPub: the actor must set Mastodon's indexable flag (toot:indexable
  *    true) and must not have turned discoverable off.
  *  - ATProto: there is no indexable flag, so an account that hides from
- *    logged-out viewers (the !no-unauthenticated label) is never suggested.
+ *    logged-out viewers (the !no-unauthenticated label) is never suggested. It
+ *    may be put in a starter pack by hand, as Bluesky allows (`allowHiddenFromLoggedOut`).
  *  - Both: an account with a no-indexing tag such as #NoAI or #NoBots
  *    (SEARCH_OPTOUT_TAGS, any case) in its bio or its pinned posts is never
  *    suggested, even when it is indexable.
@@ -14,6 +15,8 @@
  * Every answer, yes or no, is kept for a day, so a busy interest does not
  * fetch the same profile again and a change of mind is seen within a day.
  */
+import { accountAddress } from "./AccountAddress.js";
+import { htmlToText } from "../utils/htmlToText.js";
 import { createHash } from "node:crypto";
 import { extractAtprotoTagsFromFacets, extractAtprotoTagsFromRecordTags, extractHashtagsFromActivityPubTags } from "../utils/hashtags.js";
 import {
@@ -48,6 +51,8 @@ export interface SuggestableAccount {
   displayName: string | null;
   avatarUrl: string | null;
   summary: string | null;
+  /** A group or community (an actor of type Group), which people post to together. */
+  group?: true;
   /** Featured hashtags (Mastodon's featuredTags), lower case without #. */
   featuredTags: string[];
 }
@@ -114,13 +119,7 @@ export function sameOrigin(a: string, b: string): boolean {
 
 export function plainText(value: unknown, max = SUMMARY_MAX): string | null {
   if (typeof value !== "string") return null;
-  const text = value
-    .replace(/<br\s*\/?>/giu, " ")
-    .replace(/<\/p>/giu, " ")
-    .replace(/<[^>]*>/gu, "")
-    .replace(/&amp;/gu, "&").replace(/&lt;/gu, "<").replace(/&gt;/gu, ">").replace(/&quot;/gu, "\"").replace(/&#39;/gu, "'")
-    .replace(/\s+/gu, " ")
-    .trim();
+  const text = htmlToText(value).replace(/\s+/gu, " ").trim();
   return text ? text.slice(0, max) : null;
 }
 
@@ -166,15 +165,25 @@ export class AccountConsentChecker {
   /**
    * Checks an ActivityPub actor by its URI. `ours`: an account of a Pod here. Those are indexable unless their
    * owner turned Discoverable off (activity-pods, search-consent), which the profile itself doesn't state.
+   * `allowUnstated`: a profile that says nothing about being indexed is not a no (Loops' never do). Only for showing
+   * something its owner made discoverable itself, such as a starter kit; kept apart, so that it never counts for
+   * suggesting the account. A profile that says no still means no.
    */
-  async checkActor(actorUri: string, { ours = this.deps.isOurs?.(actorUri) ?? false }: { ours?: boolean } = {}): Promise<ConsentAnswer> {
-    return this.cached(`${ours ? "ap-ours" : "ap"}:${actorUri}`, () => this.readActor(actorUri, ours));
+  async checkActor(
+    actorUri: string,
+    { ours = this.deps.isOurs?.(actorUri) ?? false, allowUnstated = false }: { ours?: boolean; allowUnstated?: boolean } = {},
+  ): Promise<ConsentAnswer> {
+    const kind = ours ? "ap-ours" : allowUnstated ? "ap-unstated" : "ap";
+    return this.cached(`${kind}:${actorUri}`, () => this.readActor(actorUri, ours || allowUnstated));
   }
 
-  /** Checks an ATProto account by its DID. */
-  async checkDid(did: string): Promise<ConsentAnswer> {
+  /**
+   * Checks an ATProto account by its DID. `allowHiddenFromLoggedOut`: hiding from logged-out viewers alone is not a
+   * no. Kept apart, so that such a yes never counts for suggestions.
+   */
+  async checkDid(did: string, { allowHiddenFromLoggedOut = false }: { allowHiddenFromLoggedOut?: boolean } = {}): Promise<ConsentAnswer> {
     if (!DID_PATTERN.test(did)) return { ok: false, reason: "invalid_did" };
-    return this.cached(`at:${did}`, () => this.readAtProfile(did));
+    return this.cached(`${allowHiddenFromLoggedOut ? "at-any-viewer" : "at"}:${did}`, () => this.readAtProfile(did, allowHiddenFromLoggedOut));
   }
 
   /** The kept answer for an account, or a fresh read that is then kept (failures to read are not kept). */
@@ -218,18 +227,17 @@ export class AccountConsentChecker {
     const pinned = await this.pinnedCheck(id, actor["featured"]);
     if (pinned !== "clear") return { ok: false, reason: pinned };
 
-    const host = new URL(id).host;
-    const username = typeof actor["preferredUsername"] === "string" ? actor["preferredUsername"].trim() : "";
     return {
       ok: true,
       account: {
         protocol: "ap",
         actorUri: id,
         did: null,
-        handle: username ? `@${username}@${host}` : null,
+        handle: await accountAddress(actor, id, this.deps.ap),
         displayName: plainText(actor["name"], 200),
         avatarUrl: httpsUrl(asArray(actor["icon"])[0]),
         summary: plainText(actor["summary"]),
+        ...(types.includes("Group") ? { group: true as const } : {}),
         featuredTags: await this.featuredTags(id, actor["featuredTags"]),
       },
     };
@@ -282,11 +290,18 @@ export class AccountConsentChecker {
     return extractHashtagsFromActivityPubTags(items).slice(0, MAX_FEATURED_TAGS);
   }
 
-  private async readAtProfile(did: string): Promise<ConsentAnswer> {
-    const profile = record(await this.deps.appView("app.bsky.actor.getProfile", { actor: did }));
+  private async readAtProfile(did: string, allowHiddenFromLoggedOut: boolean): Promise<ConsentAnswer> {
+    let profile: Record<string, unknown> | null;
+    try {
+      profile = record(await this.deps.appView("app.bsky.actor.getProfile", { actor: did }));
+    } catch (error) {
+      // The AppView answers 400 for an account that was deleted, deactivated or taken down.
+      if (error instanceof Error && /^HTTP 400\b/u.test(error.message)) return { ok: false, reason: "gone" };
+      throw error;
+    }
     if (!profile || profile["did"] !== did) return { ok: false, reason: "unreadable" };
     const labels = asArray(profile["labels"]).map((label) => record(label)?.["val"]);
-    if (labels.includes(NO_UNAUTHENTICATED)) return { ok: false, reason: "hidden_from_logged_out" };
+    if (!allowHiddenFromLoggedOut && labels.includes(NO_UNAUTHENTICATED)) return { ok: false, reason: "hidden_from_logged_out" };
     const viewer = record(profile["viewer"]);
     if (viewer?.["blockedBy"] === true) return { ok: false, reason: "blocked" };
     if (textHasSearchOptOutTag(profile["description"])) return { ok: false, reason: "opt_out_tag" };

@@ -24,3 +24,8 @@ export function rejectUnknownKeys(raw: Record<string, unknown>, allowedKeys: str
     throw new Error(`Unknown config keys: ${unknown.join(", ")}`);
   }
 }
+
+/** Modules whose settings are kept and shown while nothing in this server reads them to judge a post. */
+export const MODULES_NOT_EVALUATED: ReadonlySet<string> = new Set(["trust-eval", "spam-filter", "content-policy"]);
+export const NOT_EVALUATED_WARNING =
+  "Nothing judges posts with this module yet: its settings are kept, and no post is labelled or stopped because of them.";

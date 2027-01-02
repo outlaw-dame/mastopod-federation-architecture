@@ -27,11 +27,14 @@ import type { AccountProfiles } from "./AccountProfiles.js";
 import type { FeedDirectory } from "./FeedDirectory.js";
 import type { FeedPosts } from "./FeedPosts.js";
 import type { FollowLists } from "./FollowLists.js";
+import type { LoopsCreators } from "./LoopsCreators.js";
+import type { LoopsKits } from "./LoopsKits.js";
 import type { PackSuggestions } from "./PackSuggestions.js";
 import type { BlueskyPopular } from "./BlueskyPopular.js";
 import type { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { alternate, type PeopleSearch } from "./PeopleSearch.js";
 import type { PopularAccounts } from "./PopularAccounts.js";
+import type { ClipVideos } from "./ClipVideos.js";
 import type { PodcastEpisodes } from "./PodcastEpisodes.js";
 import type { PopularPosts } from "./PopularPosts.js";
 import type { LinkPosts } from "./LinkPosts.js";
@@ -139,6 +142,9 @@ export class SuggestionService {
     trending?: Trending | null;
     popularPosts?: PopularPosts | null;
     podcasts?: PodcastEpisodes | null;
+    clipVideos?: ClipVideos | null;
+    /** The Loops creators this server follows. */
+    loopsCreators?: LoopsCreators | null;
     /** Web pages many people share, when servers to read them from are set. */
     trendingLinks?: TrendingLinks | null;
     sameStory?: SameStory | null;
@@ -153,6 +159,8 @@ export class SuggestionService {
     feedPosts?: FeedPosts | null;
     /** Starter packs and collections matched to the same hashtags, when the pack index is built. */
     packs?: PackSuggestions | null;
+    /** Loops' popular starter kits. */
+    kits?: LoopsKits | null;
     cache: DiscoveryCache;
     /** Time allowed for checking accounts, so the answer comes back before the caller gives up. */
     budgetMs?: number;
@@ -175,6 +183,10 @@ export class SuggestionService {
   }
 
   /** Pack suggestions, when the pack index is built. */
+  get kits(): LoopsKits | null {
+    return this.deps.kits ?? null;
+  }
+
   get packs(): PackSuggestions | null {
     return this.deps.packs ?? null;
   }
@@ -205,6 +217,14 @@ export class SuggestionService {
 
   get linkPosts(): LinkPosts | null {
     return this.deps.linkPosts ?? null;
+  }
+
+  get loopsCreators(): LoopsCreators | null {
+    return this.deps.loopsCreators ?? null;
+  }
+
+  get clipVideos(): ClipVideos | null {
+    return this.deps.clipVideos ?? null;
   }
 
   get podcasts(): PodcastEpisodes | null {

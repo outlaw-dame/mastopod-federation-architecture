@@ -68,4 +68,25 @@ describe("TermSense", () => {
     reply = { sexual: false };
     expect(await sense.isSexual("a")).toBe(false);
   });
+
+  it("says why it can't answer, and leaves a model that answers alone", async () => {
+    let broken = true;
+    const { sense, ask } = setup(() => {
+      if (broken) throw new Error("ended with SIGKILL");
+      return { sexual: false };
+    });
+    expect(await Promise.all([sense.problem(), sense.problem()])).toEqual(["ended with SIGKILL", "ended with SIGKILL"]);
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(await sense.isSexual("a")).toBeNull();
+    broken = false;
+    expect(await sense.problem()).toBeNull();
+    // Back at once, without the rest that follows a failure.
+    expect(await sense.isSexual("a")).toBe(false);
+    const asked = ask.mock.calls.length;
+    expect(await sense.problem()).toBeNull();
+    expect(ask).toHaveBeenCalledTimes(asked);
+    broken = true;
+    expect(await sense.isSexual("b")).toBeNull();
+    expect(await sense.problem()).toBe("ended with SIGKILL");
+  });
 });

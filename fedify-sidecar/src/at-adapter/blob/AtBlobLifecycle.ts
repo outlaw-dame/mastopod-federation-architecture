@@ -76,7 +76,7 @@ export interface BlobCommitPlan {
 export class BlobLifecycleError extends Error {
   constructor(
     message: string,
-    readonly code: 'BlobNotFound' | 'InvalidMimeType' | 'InvalidSize' | 'BlobTakendown' | 'BlobTooLarge'
+    readonly code: 'BlobNotFound' | 'InvalidMimeType' | 'InvalidSize' | 'BlobTakendown' | 'BlobTooLarge' | 'BlobMismatch'
   ) {
     super(message);
     this.name = 'BlobLifecycleError';
@@ -92,6 +92,8 @@ export interface AtBlobLifecycleOptions {
 }
 
 const MIN_TEMP_TTL_SECONDS = 3_600;
+/** Blobs of a repository that moved here, linked side by side. */
+const LINKED_AT_ONCE = 25;
 
 export class AtBlobLifecycle {
   private readonly prefix: string;
@@ -296,6 +298,11 @@ export class AtBlobLifecycle {
     return { cids: page, ...(page.length === limit ? { cursor: page[page.length - 1] } : {}) };
   }
 
+  /** The accounts that hold a blob: as an upload not used yet, in a record, or in a space. */
+  async holders(cid: string): Promise<string[]> {
+    return this.index.smembers(this.key('holders', cid));
+  }
+
   /** repo.listMissingBlobs: blobs records link that this DID does not hold (after an import). */
   async listMissingBlobs(did: string, options: { cursor?: string; limit?: number } = {}): Promise<{ blobs: Array<{ cid: string; recordUri: string }>; cursor?: string }> {
     const limit = Math.min(1_000, Math.max(1, options.limit ?? 500));
@@ -309,6 +316,62 @@ export class AtBlobLifecycle {
       if (missing.length === limit) break;
     }
     return { blobs: missing, ...(missing.length === limit ? { cursor: missing[missing.length - 1]!.cid } : {}) };
+  }
+
+  /**
+   * The blobs that the records of a repository taken in from another server name (an account that moves here). Its
+   * records did not pass prepareWrites and linkWrites, so they are linked here. Answers the blobs still to be fetched
+   * (putImported), which listMissingBlobs names too. Repeating it changes nothing.
+   *
+   * With `live` the account is active here, and its own writes keep the links: nothing is linked any more, since a
+   * record named here may have been deleted meanwhile. Blobs that no record links any more are then not missing.
+   */
+  async linkImported(
+    did: string,
+    blobs: ReadonlyArray<{ cid: string; recordUris: readonly string[] }>,
+    { live = false }: { live?: boolean } = {}
+  ): Promise<string[]> {
+    const missing = new Set<string>();
+    const link = async ({ cid, recordUris }: (typeof blobs)[number]): Promise<void> => {
+      if (recordUris.length === 0) return;
+      if (live) {
+        if ((await this.index.scard(this.key('records', did, cid))) === 0) return;
+      } else {
+        await Promise.all([
+          this.index.sadd(this.key('records', did, cid), ...recordUris),
+          ...recordUris.map((uri) => this.index.sadd(this.key('recblobs', did, uri), cid)),
+          this.index.sadd(this.key('linked', did), cid),
+        ]);
+      }
+      const meta = await this.store.getBlobMetadata(did, cid);
+      if (meta) await this.keepImported(did, meta);
+      else missing.add(cid);
+    };
+    // Side by side: a large account names tens of thousands, and each takes several trips to the index.
+    for (let start = 0; start < blobs.length; start += LINKED_AT_ONCE) {
+      await Promise.all(blobs.slice(start, start + LINKED_AT_ONCE).map(link));
+    }
+    return blobs.map(({ cid }) => cid).filter((cid) => missing.has(cid));
+  }
+
+  /** The bytes of a blob that linkImported named, exactly as the old server had them. */
+  async putImported(did: string, cid: string, source: BlobSource, mimeType: string): Promise<void> {
+    const actual = isSpooledBlob(source) ? rawBlobCidFromSha256Hex(source.sha256) : rawBlobCidFromBytes(source);
+    if (actual !== cid) throw new BlobLifecycleError('The bytes are not those of the blob', 'BlobMismatch');
+    if ((await this.index.scard(this.key('records', did, cid))) === 0) {
+      throw new BlobLifecycleError(`No record names blob ${cid}`, 'BlobNotFound');
+    }
+    await this.putTemporary(did, source, mimeType);
+    const meta = await this.store.getBlobMetadata(did, cid);
+    if (!meta) throw new Error(`Blob ${cid} was not stored`);
+    await this.keepImported(did, meta);
+  }
+
+  private async keepImported(did: string, meta: StoredBlobMetadata): Promise<void> {
+    if (await this.isPermanent(did, meta.cid)) return;
+    const sha256 = sha256HexFromRawBlobCid(meta.cid);
+    if (sha256) await this.options.janitor?.publish?.(sha256, meta.mimeType);
+    await this.makePermanent(did, meta.cid);
   }
 
   /** Applies or lifts a takedown of one blob for one DID. */

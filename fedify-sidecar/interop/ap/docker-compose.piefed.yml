@@ -1,0 +1,49 @@
+# PieFed (the threadiverse, in Python and Flask): communities are Group actors that people follow and post to. The
+# interop account is the community `interop` (https://piefed.test/c/interop), owned by the instance admin. The image
+# is built from PieFed's own source at a pinned commit (bootstrap-piefed-community.sh); settings are in
+# runtime/piefed/env.
+x-piefed: &piefed
+  image: ${PIEFED_IMAGE:?PIEFED_IMAGE is required}
+  env_file: ./runtime/piefed/env
+  volumes:
+    - ./runtime/certs/rootCA.crt:/certs/rootCA.crt:ro
+  networks:
+    - ap-interop
+
+services:
+  piefed-db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: piefed
+      POSTGRES_USER: piefed
+      POSTGRES_PASSWORD: ${PIEFED_DB_PASSWORD:?PIEFED_DB_PASSWORD is required}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U piefed -d piefed"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - ap-interop
+
+  piefed-redis:
+    image: redis:6.2-alpine
+    networks:
+      - ap-interop
+
+  piefed-app:
+    <<: *piefed
+    depends_on:
+      piefed-db:
+        condition: service_healthy
+      piefed-redis:
+        condition: service_started
+
+  # PieFed sends its activities and processes incoming ones from Celery queues.
+  piefed-celery:
+    <<: *piefed
+    entrypoint: ./entrypoint_celery.sh
+    depends_on:
+      piefed-db:
+        condition: service_healthy
+      piefed-redis:
+        condition: service_started

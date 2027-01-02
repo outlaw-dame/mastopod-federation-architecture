@@ -32,3 +32,48 @@ The initial security configuration in the existing volume must be treated as per
 Use Railway CPU, memory, persistent disk, crash and restart metrics first. During initial idle/startup observation memory was approximately 1.25 GB, disk 31 MB; these are not production capacity measurements. Keep the current resource limits until a representative hosted workload qualifies. Measure p95/p99 latency, heap and GC behavior, index and translog usage, shard count, rejected operations and recovery time. Do not lower durability or replication policy for production to make a benchmark appear cheaper. The optional Performance Analyzer startup messages are not, by themselves, a reason to restart a healthy node.
 
 Acceptance requires actual hosted evidence. The disposable role proof is necessary, not sufficient. No changes to signup, PDS provisioning, Track A scoped-release boundaries, or production release controls.
+
+
+## 2026-12-30 hosted staging storage incident
+
+At 17:58 UTC the existing public-content primary shard 2 failed during a Lucene
+segment merge with “No space left on device”; the cluster became RED and recovery
+retries exhausted. The 1 GiB persistent volume subsequently regained some free
+space, but that alone did not recover the primary. The writer was also denied
+`indices:data/read/scroll/clear` before the disk incident. These are separate
+failures: the narrowly scoped writer-role addition requires a disposable
+security proof AND a separately verified hosted policy application.
+
+Recovery order (staging only; retain evidence):
+
+1. Confirm the existing volume identity and mount, available bytes and current
+   backups/recovery evidence. Expand **that volume**, initially to 5 GiB to
+   provide segment-merge headroom; verify actual capacity after expansion.
+   Do not create a replacement, delete index data, lower disk watermarks, disable
+   security, or force-allocate a stale or empty primary.
+2. Check authenticated private cluster health, allocation explanation and disk
+   usage. A controlled restart of the same persisted service may release a
+   stuck shard lock. If automatic recovery has exhausted retry attempts, a
+   separately authorized operator may request
+   `POST /_cluster/reroute?retry_failed=true` (no allocation commands and no
+   `accept_data_loss`); inspect the result. Do not grant reroute or administration
+   to a runtime service identity. If the primary has no valid copy after
+   recovery, stop and qualify a verified restoration or rebuild instead.
+3. Verify all primary shards are assigned, canonical schemas and retained
+   records are present, TLS and scoped access still apply, and bootstrap can
+   succeed. Apply the reviewed scroll-clear role update using the established
+   secured configuration management path; verify its persisted state.
+4. Reconcile affected Redpanda source records and governed DLQ receipts against
+   current source authorization, tombstones and consent before any replay.
+   Never blindly replay DLQ records or reset consumer offsets. Confirm bounded
+   write throughput, consumer lag and eventual reconciliation with actual
+   evidence. Treat a Railway SUCCESS deployment status as insufficient.
+5. Set capacity alerts and re-evaluate baseline and peak merge headroom using
+   volume utilization, shard allocation and write backlog measurements. Keep
+   existing index codec and replica policy until separately qualified.
+
+The proposed indexer hardening retains source offsets and uses capped backoff
+for classified backend unavailability or incomplete lifecycle receipts instead
+of spending the poison-message budget. Genuine deterministic record failures
+remain subject to the governed DLQ. This does not recover previously DLQ'd
+records, certify a hosted rollout, or change acceptance status by itself.

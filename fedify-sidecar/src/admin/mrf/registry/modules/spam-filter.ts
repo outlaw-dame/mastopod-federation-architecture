@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { ModuleRegistration } from "../types.js";
-import { dedupeStrings, rejectUnknownKeys } from "../common.js";
+import { NOT_EVALUATED_WARNING, dedupeStrings, rejectUnknownKeys } from "../common.js";
 
 export interface SpamFilterConfig {
   keywordRules: string[];
@@ -80,6 +80,7 @@ export const spamFilterRegistration: ModuleRegistration<SpamFilterConfig> = {
       supportsEnforce: true,
       supportsStopOnMatch: true,
       warnings: [
+        NOT_EVALUATED_WARNING,
         "Reject action should only be enabled with conservative confidence thresholds.",
       ],
       invariants: [

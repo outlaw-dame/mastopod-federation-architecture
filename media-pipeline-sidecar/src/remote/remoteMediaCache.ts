@@ -12,6 +12,8 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
  *   - a view refreshes the clock; a source not viewed for the retention
  *     period (REMOTE_MEDIA_RETENTION_DAYS, 45 by default) is dropped, and
  *     its bytes are deleted unless a local account also holds them;
+ *   - when the files together exceed a limit (REMOTE_MEDIA_MAX_BYTES), those
+ *     viewed longest ago are dropped sooner than that;
  *   - a dropped source is fetched again the next time someone views it;
  *   - a takedown (by source URL or by content hash) is checked before every
  *     serve, so a cached copy is never served after it is taken down.
@@ -41,7 +43,11 @@ export interface RemoteCacheStore {
   sCard(key: string): Promise<number>;
   sMembers(key: string): Promise<string[]>;
   incr(key: string): Promise<number>;
-  expire(key: string, seconds: number): Promise<boolean | number>;
+  expire(key: string, seconds: number, mode?: 'GT'): Promise<boolean | number>;
+  hSetNX(key: string, field: string, value: string): Promise<boolean | number>;
+  hGet(key: string, field: string): Promise<string | null | undefined>;
+  hDel(key: string, field: string): Promise<number>;
+  incrBy(key: string, by: number): Promise<number>;
 }
 
 export interface FetchAdmissionLimits {
@@ -55,12 +61,18 @@ export type FetchAdmission = 'ok' | 'host-rate' | 'global-rate' | 'recently-fail
 export type RemoteAssetRemover = (sha256: string) => Promise<void>;
 
 export interface RemoteMediaCacheOptions {
+  /** Whether the provider blocks this server (remote/federationBlocks.ts). */
+  rejectsHost?: (hostname: string) => Promise<boolean>;
   retentionDays: number;
   keyPrefix?: string;
   now?: () => number;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** A file viewed this recently may still be playing (audio may last four hours): it stays, also over the limit. */
+const IN_USE_MS = 6 * 60 * 60 * 1000;
+/** A trim goes a little below the limit, so that not every new file causes one. */
+const TRIM_TO = 0.9;
 
 export function normalizeRemoteUrl(rawUrl: string): string {
   const parsed = new URL(rawUrl);
@@ -98,12 +110,20 @@ export function remoteAccountId(account: string): string {
   return createHash('sha256').update(normalizeRemoteAccount(account)).digest('hex');
 }
 
+function hostOf(value: string): string | null {
+  try {
+    return new URL(value).hostname || null;
+  } catch {
+    return null;
+  }
+}
+
 export class RemoteMediaCache {
   private readonly prefix: string;
   private readonly retentionMs: number;
   private readonly now: () => number;
 
-  constructor(private readonly store: RemoteCacheStore, options: RemoteMediaCacheOptions) {
+  constructor(private readonly store: RemoteCacheStore, private readonly options: RemoteMediaCacheOptions) {
     this.prefix = options.keyPrefix ?? 'media:remote';
     this.retentionMs = Math.max(1, options.retentionDays) * DAY_MS;
     this.now = options.now ?? Date.now;
@@ -125,7 +145,7 @@ export class RemoteMediaCache {
    * content or account was taken down while it was being fetched is dropped
    * instead of cached (the takedown may have landed mid-fetch).
    */
-  async record(sourceUrl: string, sha256: string, mimeType: string, remover?: RemoteAssetRemover): Promise<void> {
+  async record(sourceUrl: string, sha256: string, mimeType: string, remover?: RemoteAssetRemover, size = 0): Promise<void> {
     const id = remoteSourceId(sourceUrl);
     if (await this.isBlocked(sourceUrl, sha256)) {
       await this.store.del(this.key('fetching', id));
@@ -136,14 +156,70 @@ export class RemoteMediaCache {
     const entry: RemoteCacheEntry = { sourceUrl: normalizeRemoteUrl(sourceUrl), sha256, mimeType, cachedAt: new Date(this.now()).toISOString() };
     await this.store.set(this.key('src', id), JSON.stringify(entry));
     await this.store.sAdd(this.key('sources', sha256), id);
+    await this.countBytes(sha256, size);
     await this.store.zAdd(this.key('viewed'), [{ score: this.now(), value: id }]);
     await this.store.del(this.key('fetching', id));
     // A re-fetch found new bytes at the same address (an avatar replaced in
     // place): the old copy is released, and removed once nothing else holds it.
     if (previous && previous.sha256 !== sha256) {
       await this.store.sRem(this.key('sources', previous.sha256), id);
-      if (remover && (await this.store.sCard(this.key('sources', previous.sha256))) === 0) await remover(previous.sha256);
+      if (remover) await this.removeUnlessHeld(previous.sha256, remover);
     }
+  }
+
+  /** What the cached files take together, each counted once however many sources share it. */
+  async totalBytes(): Promise<number> {
+    return Number(await this.store.get(this.key('bytes'))) || 0;
+  }
+
+  /** Counts the files cached before sizes were kept. Runs once. */
+  async countExisting(sizeOf: (sha256: string) => Promise<number>): Promise<void> {
+    if ((await this.store.get(this.key('bytes-counted'))) !== null) return;
+    for (const id of await this.store.zRangeByScore(this.key('viewed'), '-inf', '+inf')) {
+      const sha256 = await this.hashOf(id);
+      // One that can't be read is left out: it must not keep the others from being bounded.
+      if (sha256) await this.countBytes(sha256, await sizeOf(sha256).catch(() => 0));
+    }
+    await this.store.set(this.key('bytes-counted'), '1');
+  }
+
+  /**
+   * Over `maxBytes`, drops the sources viewed longest ago until the rest fits, whatever their retention. Pinned ones and
+   * those viewed in the last six hours stay. Returns how many were dropped.
+   */
+  async evictOverLimit(maxBytes: number, remover: RemoteAssetRemover, batch = 100): Promise<number> {
+    if (maxBytes <= 0 || (await this.totalBytes()) <= maxBytes) return 0;
+    const target = Math.floor(maxBytes * TRIM_TO);
+    let dropped = 0;
+    let kept = 0;
+    for (;;) {
+      const oldest = await this.store.zRangeByScore(this.key('viewed'), '-inf', this.now() - IN_USE_MS, {
+        LIMIT: { offset: kept, count: batch }
+      });
+      if (oldest.length === 0) return dropped;
+      for (const id of oldest) {
+        if ((await this.store.sCard(this.key('pinned', id))) > 0) {
+          kept += 1;
+          continue;
+        }
+        await this.drop(id, remover);
+        dropped += 1;
+        if ((await this.totalBytes()) <= target) return dropped;
+      }
+    }
+  }
+
+  private async countBytes(sha256: string, size: number): Promise<void> {
+    if (!Number.isSafeInteger(size) || size <= 0) return;
+    if (await this.store.hSetNX(this.key('sizes'), sha256, String(size))) await this.store.incrBy(this.key('bytes'), size);
+  }
+
+  /** Removes a file, and its size from the total, once no source holds it. */
+  private async removeUnlessHeld(sha256: string, remover: RemoteAssetRemover): Promise<void> {
+    if ((await this.store.sCard(this.key('sources', sha256))) > 0) return;
+    const size = Number(await this.store.hGet(this.key('sizes'), sha256)) || 0;
+    if ((await this.store.hDel(this.key('sizes'), sha256)) > 0 && size > 0) await this.store.incrBy(this.key('bytes'), -size);
+    await remover(sha256);
   }
 
   /** How long ago a cached copy was fetched, in ms (Infinity when the date is unreadable). */
@@ -167,6 +243,17 @@ export class RemoteMediaCache {
   async claimFetch(sourceUrl: string, ttlSeconds = 600): Promise<boolean> {
     const result = await this.store.set(this.key('fetching', remoteSourceId(sourceUrl)), '1', { NX: true, EX: ttlSeconds });
     return result === 'OK';
+  }
+
+  /** Keep a remote-source fetch claim through a durable retry cooldown.
+   * Existing claims may only be lengthened (Redis/Valkey EXPIRE GT); a
+   * concurrently acquired claim is never overwritten. */
+  async deferFetch(sourceUrl: string, ttlSeconds: number): Promise<void> {
+    const key = this.key('fetching', remoteSourceId(sourceUrl));
+    const seconds = Math.max(60, Math.ceil(ttlSeconds));
+    if (!await this.store.expire(key, seconds, 'GT')) {
+      await this.store.set(key, '1', { NX: true, EX: seconds });
+    }
   }
 
   /**
@@ -220,8 +307,15 @@ export class RemoteMediaCache {
     return (await this.store.get(this.key('blocked', 'sha', sha256))) !== null;
   }
 
-  /** Taken down by URL, by content hash (processed or original), or through a suspended account that posted it. */
+  /**
+   * Taken down by URL, by content hash (processed or original), or through a suspended account that posted it; or on
+   * a server the provider blocks, whose files saved before the block aren't shown either.
+   */
   async isBlocked(sourceUrl: string, sha256?: string | null, account?: string | null): Promise<boolean> {
+    for (const from of [sourceUrl, account]) {
+      const host = from && this.options.rejectsHost ? hostOf(from) : null;
+      if (host && (await this.options.rejectsHost!(host))) return true;
+    }
     const id = remoteSourceId(sourceUrl);
     if ((await this.store.get(this.key('blocked', 'url', id))) !== null) return true;
     if (sha256 && (await this.store.get(this.key('blocked', 'sha', sha256))) !== null) return true;
@@ -361,20 +455,30 @@ export class RemoteMediaCache {
     return dropped;
   }
 
+  /** Drops one source now, unless a post pinned it: what it came with (a story) is over. */
+  async forget(sourceUrl: string, remover: RemoteAssetRemover): Promise<boolean> {
+    if (await this.isPinned(sourceUrl)) return false;
+    await this.drop(remoteSourceId(sourceUrl), remover);
+    return true;
+  }
+
   private async drop(id: string, remover: RemoteAssetRemover): Promise<void> {
-    const raw = await this.store.get(this.key('src', id));
+    const sha256 = await this.hashOf(id);
     await this.store.zRem(this.key('viewed'), id);
     await this.store.del(this.key('src', id));
-    if (!raw) return;
-    let sha256: string | null = null;
-    try {
-      sha256 = (JSON.parse(raw) as RemoteCacheEntry).sha256;
-    } catch {
-      sha256 = null;
-    }
     if (!sha256) return;
     await this.store.sRem(this.key('sources', sha256), id);
-    if ((await this.store.sCard(this.key('sources', sha256))) === 0) await remover(sha256);
+    await this.removeUnlessHeld(sha256, remover);
+  }
+
+  private async hashOf(id: string): Promise<string | null> {
+    const raw = await this.store.get(this.key('src', id));
+    if (!raw) return null;
+    try {
+      return (JSON.parse(raw) as RemoteCacheEntry).sha256 || null;
+    } catch {
+      return null;
+    }
   }
 
   private async sourcesOf(sha256: string): Promise<string[]> {

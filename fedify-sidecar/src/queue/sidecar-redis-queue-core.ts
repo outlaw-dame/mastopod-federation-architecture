@@ -18,6 +18,9 @@
  * - Inbound and outbound streams are separate
  */
 
+import { parseManagedOriginalWitness, isSyntheticManagedEnvelope, type ManagedOriginalWitness } from "../delivery/managed-original-witness-codec.js";
+import type { DisposableManagedSourceBinding, DisposableManagedLocation } from "./managed-outbox-admission-proof.js";
+import type { ContentTermScreen } from "../content-terms/ContentTermScreen.js";
 import { isFederationSuspended } from "../federation-blocks/active.js";
 import { createClient, RedisClientType } from "redis";
 import { logger } from "../utils/logger.js";
@@ -90,6 +93,9 @@ export interface InboundEnvelope {
    * by a trusted ingress runtime before being queued.
    */
   verification?: InboundEnvelopeVerification;
+  /** Present only for controlled managed proof candidates. null means a
+   * persisted invalid candidate requiring quarantine, never authorization. */
+  managedOriginal?: ManagedOriginalWitness | null;
 }
 
 /**
@@ -425,6 +431,12 @@ export class RedisStreamsQueue {
   async enqueueInbound(envelope: InboundEnvelope): Promise<void> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
+    let managedOriginal:ManagedOriginalWitness|null=null;
+    if(Object.hasOwn(envelope,"managedOriginal")){
+      if(isSyntheticManagedEnvelope(envelope.headers))throw Error("Synthetic managed original candidate refused");
+      managedOriginal=parseManagedOriginalWitness(envelope.managedOriginal,envelope.body,envelope.verification);
+      if(!managedOriginal||Buffer.byteLength(JSON.stringify(managedOriginal),"utf8")>32*1024)throw Error("Invalid managed original candidate");
+    }
     const messageId = await appendOneWithAdmission(this.redis as any, this.inboundStreamKey, [
       {
         envelopeId: envelope.envelopeId,
@@ -437,6 +449,7 @@ export class RedisStreamsQueue {
         attempt: envelope.attempt.toString(),
         notBeforeMs: envelope.notBeforeMs.toString(),
         verification: envelope.verification ? JSON.stringify(envelope.verification) : "",
+        ...(managedOriginal?{managedOriginal:JSON.stringify(managedOriginal)}:{}),
       },
     ], this.maxStreamLength);
 
@@ -507,7 +520,7 @@ export class RedisStreamsQueue {
   }
 
   private deserializeInboundEnvelope(messageId: string, fields: Record<string, string>): InboundEnvelope {
-    return {
+    const envelope:InboundEnvelope = {
       envelopeId: this.requireField(fields, "envelopeId", messageId),
       method: this.requireField(fields, "method", messageId),
       path: this.requireField(fields, "path", messageId),
@@ -519,6 +532,21 @@ export class RedisStreamsQueue {
       notBeforeMs: parseInt(fields["notBeforeMs"] || "0", 10),
       verification: this.parseInboundVerification(fields["verification"], messageId),
     };
+    if(!Object.hasOwn(fields,"managedOriginal"))return envelope;
+    // Field presence is significant. A malformed candidate cannot become an
+    // ordinary raw-body envelope with preverified transport. Never log raw
+    // data and let the existing worker quarantine/ACK the poison entry.
+    let witness:ManagedOriginalWitness|null=null;
+    try{
+      const raw=fields["managedOriginal"];
+      if(typeof raw==="string"&&Buffer.byteLength(raw,"utf8")<=32*1024&&!isSyntheticManagedEnvelope(envelope.headers)){
+        const decoded:unknown=JSON.parse(raw);
+        if(JSON.stringify(decoded)===raw)witness=parseManagedOriginalWitness(decoded,envelope.body,envelope.verification);
+      }
+    }catch{/* malformed persisted candidate */}
+    if(witness)return {...envelope,managedOriginal:witness};
+    const {verification:_untrusted,...without}=envelope;void _untrusted;
+    return {...without,managedOriginal:null};
   }
 
   private parseInboundVerification(
@@ -662,6 +690,90 @@ export class RedisStreamsQueue {
   // ==========================================================================
   // Outbox Intent Queue Operations
   // ==========================================================================
+
+  /** Inactive controlled proof; existing native serializer/state/stream. */
+  private async verifyDisposableManagedLocation(location:DisposableManagedLocation|null,source:DisposableManagedSourceBinding,workerIntent?:OutboxIntent){
+    if(!location)return null;
+    if(location.phase==="ready"){
+      const {deriveDisposableManagedOutboxBinding}=await import("./managed-outbox-admission-proof.js");
+      const stored=await this.redis.xRange(this.outboxIntentStreamKey,location.messageId,location.messageId,{COUNT:1});
+      if(stored.length!==1)throw new Error("Managed admission source not retained");
+      const observed=this.deserializeOutboxIntent(location.messageId,stored[0]!.message);
+      const exact=deriveDisposableManagedOutboxBinding(observed,source);
+      if(exact.bindingDigest!==location.receipt.bindingDigest||exact.rawSha!==location.receipt.rawSha){
+        throw new Error("Managed stored envelope digest mismatch");
+      }
+      if(workerIntent&&(observed.attempt!==workerIntent.attempt||observed.maxAttempts!==workerIntent.maxAttempts||
+        observed.notBeforeMs!==workerIntent.notBeforeMs||observed.lastError!==workerIntent.lastError)){
+        throw new Error("Managed stored worker retry fields mismatch");
+      }
+    }
+    return location;
+  }
+
+  /**
+   * Where the admitted intent is now. A call made at the same time can move it on (park or complete it), which removes
+   * its message, between reading the location and reading the message: then the later location counts.
+   */
+  private async currentDisposableManagedLocation(intent:OutboxIntent,source:DisposableManagedSourceBinding){
+    const {readDisposableManagedLocation}=await import("./managed-outbox-admission-proof.js");
+    const read=()=>readDisposableManagedLocation(this.redis as any,this.outboxIntentStateKey(intent.intentId),this.outboxIntentStreamKey,intent,source);
+    const first=await read();
+    return this.verifyDisposableManagedLocation(first,source,intent).catch(async(error)=>{
+      const later=await read();
+      if(!later||later.phase===first?.phase)throw error;
+      return this.verifyDisposableManagedLocation(later,source,intent);
+    });
+  }
+
+  async qualifyDisposableManagedOutboxAdmission(intent:OutboxIntent,source:DisposableManagedSourceBinding,readOnly=false){
+    if(!this.isConnected)throw new Error("Queue not connected");
+    const {qualifyDisposableManagedAdmission}=await import("./managed-outbox-admission-proof.js");
+    const location=await qualifyDisposableManagedAdmission(this.redis as any,this.outboxIntentStateKey(intent.intentId),
+      this.outboxIntentStreamKey,intent,source,this.serializeOutboxIntent(intent),this.maxStreamLength,readOnly);
+    return (await this.verifyDisposableManagedLocation(location,source))?.receipt??null;
+  }
+
+  async qualifyDisposableOrdinaryOutboxLane(intent:OutboxIntent){
+    if(!this.isConnected)throw new Error("Queue not connected");
+    const {qualifyDisposableOrdinaryLane}=await import("./managed-outbox-admission-proof.js");
+    return qualifyDisposableOrdinaryLane(this.redis as any,this.outboxIntentStateKey(intent.intentId),intent);
+  }
+
+  async qualifyDisposableManagedOutboxPark(messageId:string,intent:OutboxIntent,replacement:OutboxIntent,source:DisposableManagedSourceBinding){
+    if(!this.isConnected)throw new Error("Queue not connected");
+    const {qualifyDisposableManagedPark}=await import("./managed-outbox-admission-proof.js");
+    const state=this.outboxIntentStateKey(intent.intentId),current=await this.currentDisposableManagedLocation(intent,source);
+    if(!current||current.phase==="completed"||(current.phase==="ready"&&current.messageId!==messageId))return null;
+    return (await qualifyDisposableManagedPark(this.redis as any,state,this.outboxIntentStreamKey,this.consumerGroup,this.consumerId,messageId,
+      intent,replacement,source))?.receipt??null;
+  }
+
+  async qualifyDisposableManagedOutboxPromote(intent:OutboxIntent,source:DisposableManagedSourceBinding){
+    if(!this.isConnected)throw new Error("Queue not connected");
+    const {readDisposableManagedLocation,qualifyDisposableManagedPromote}=await import("./managed-outbox-admission-proof.js");
+    const state=this.outboxIntentStateKey(intent.intentId),current=await readDisposableManagedLocation(this.redis as any,state,this.outboxIntentStreamKey,intent,source);
+    if(!current||current.phase==="completed")return null;
+    if(current.phase==="ready")return (await this.verifyDisposableManagedLocation(current,source))?.receipt??null;
+    const promoted=await qualifyDisposableManagedPromote(this.redis as any,state,this.outboxIntentStreamKey,intent,source,current,
+      this.serializeOutboxIntent(current.intent),this.maxStreamLength);
+    return (await this.verifyDisposableManagedLocation(promoted,source))?.receipt??null;
+  }
+
+  async qualifyDisposableManagedOutboxWithhold(messageId:string,intent:OutboxIntent,source:DisposableManagedSourceBinding,screen:ContentTermScreen){
+    if(!this.isConnected)throw new Error("Queue not connected");
+    const {qualifyDisposableManagedWithhold}=await import("./managed-outbox-admission-proof.js");
+    const state=this.outboxIntentStateKey(intent.intentId),current=await this.currentDisposableManagedLocation(intent,source);
+    if(!current||current.phase==="parked")return null;
+    if(current.phase==="completed")return current.kind==="withheld-terms"?current.receipt:null;
+    if(current.messageId!==messageId)return null;
+    // Only real existing content-terms policy rejection qualifies this
+    // fixture's withheld disposition; no event/fanout/remote ACK is claimed.
+    const decision=await screen.screenLocal(JSON.parse(intent.activity),intent.activityId,intent.actorUri);
+    if(decision?.appliedAction!=="reject"||decision.traceId!==intent.activityId)return null;
+    return (await qualifyDisposableManagedWithhold(this.redis as any,state,this.outboxIntentStreamKey,this.consumerGroup,this.consumerId,messageId,
+      intent,source))?.receipt??null;
+  }
 
   async enqueueOutboxIntent(intent: OutboxIntent): Promise<string> {
     if (!this.isConnected) throw new Error("Queue not connected");
@@ -1107,7 +1219,8 @@ export class RedisStreamsQueue {
   // Domain Control (Blocklist, Rate Limiting, Concurrency)
   // ==========================================================================
 
-  async isDomainBlocked(domain: string): Promise<boolean> {
+  async isDomainBlocked(host: string): Promise<boolean> {
+    const domain = host.replace(/\.$/, "");
     // Server block lists (suspend) first: in memory, subdomains included.
     if (isFederationSuspended(domain)) return true;
     if (!this.isConnected) throw new Error("Queue not connected");

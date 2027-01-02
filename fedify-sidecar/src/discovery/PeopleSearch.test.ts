@@ -66,6 +66,21 @@ describe("people search", () => {
     expect(result.partial).toBe(false);
   });
 
+  it("finds an account by a domain of the person's own, when the account says so too", async () => {
+    const fetch = vi.fn(async () => ({
+      ok: true,
+      finalUrl: "https://ada.com/.well-known/webfinger",
+      body: { subject: "acct:ada@ada.com", links: [{ rel: "self", type: "application/activity+json", href: ap("ada") }] },
+    }));
+    const profile = (handle: string) =>
+      vi.fn(async ([id]: string[]) => [{ ok: true, profile: { protocol: "ap", id, handle, displayName: "Ada", avatarUrl: null, summary: null } }]);
+    const found = await build({ fetch, profiles: profile("@ada@ada.com") }).search.search("@ada@ada.com", 10);
+    expect(found.accounts[0]).toMatchObject({ actorUri: ap("ada"), exact: true });
+    // Any domain can point at any account.
+    const claimed = await build({ fetch, profiles: profile("@ada@masto.example") }).search.search("@ada@ada.com", 10);
+    expect(claimed.accounts).toEqual([]);
+  });
+
   it("goes on when one index is down, says so, and does not keep that answer", async () => {
     const cache = memoryCache();
     const { search } = build({ sources: [source("a", new Error("HTTP 503")), source("b", ["one"])], cache });
@@ -167,6 +182,44 @@ describe("people search", () => {
       expect(ids(await again)).toEqual(names.map(did));
       expect(ids(await search.search("photo", 10))).toEqual(names.map(did));
       expect(check).toHaveBeenCalledTimes(names.length);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not wait for the slowest source to answer with who the others found, and asks about nobody twice", async () => {
+    vi.useFakeTimers();
+    try {
+      const names = ["a", "b", "c", "d", "e", "spam"];
+      let finish = (_: string[]) => {};
+      const slow = { name: "slow.example", search: vi.fn(() => new Promise<string[]>((resolve) => { finish = resolve; })) };
+      const { search, check } = build({ sources: [source("a", names, { spam: ["spam"] })], apSources: [slow] });
+      const first = search.search("photo", 10);
+      await vi.advanceTimersByTimeAsync(700);
+      const soon = await first;
+      expect(ids(soon)).toEqual(names.slice(0, 5).map(did));
+      expect(soon.partial).toBe(true);
+      const whole = search.search("photo", 10);
+      finish([ap("ada")]);
+      expect(await whole).toMatchObject({ partial: false });
+      expect(ids(await whole)).toEqual([did("a"), ap("ada"), ...["b", "c", "d", "e"].map(did)]);
+      expect(check.mock.calls.map(([id]) => id).sort()).toEqual([...names.slice(0, 5).map(did), ap("ada")].sort());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits with an early answer when an address is typed, whose account comes first", async () => {
+    vi.useFakeTimers();
+    try {
+      let finish = () => {};
+      const appView = vi.fn(() => new Promise((_, reject) => { finish = () => reject(new Error("HTTP 400")); }));
+      const { search, check } = build({ sources: [source("a", ["a", "b", "c", "d", "e"])], appView });
+      const answer = search.search("someone.example.com", 10);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(check).not.toHaveBeenCalled();
+      finish();
+      expect(ids(await answer)).toHaveLength(5);
     } finally {
       vi.useRealTimers();
     }

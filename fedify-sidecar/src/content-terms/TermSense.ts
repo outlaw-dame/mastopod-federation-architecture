@@ -27,6 +27,8 @@ export function contextOf(fields: { texts: ReadonlyArray<string | null | undefin
 const ANSWER_MS = 20 * 1000;
 /** How long the model is left alone after a failure, so posts don't each wait for one that can't answer. */
 const REST_MS = 2 * 60 * 1000;
+/** What the model is asked to see whether it answers: a word with two senses in an everyday sentence. */
+const SAMPLE = "She graduated magna cum laude";
 /** More posts than this waiting means something is wrong; the rest goes through unjudged. */
 const MAX_WAITING = 100;
 /** The same post often comes more than once (relays, both networks, edits). */
@@ -42,6 +44,9 @@ export class TermSense {
   private readonly answers = new Map<string, boolean>();
   private readonly asked = new Map<string, Promise<boolean | null>>();
   private restUntil = 0;
+  /** Whether the model answered the last time it was asked; null before the first time. */
+  private answered: boolean | null = null;
+  private probing: Promise<string | null> | null = null;
 
   constructor(private readonly deps: { process?: Pick<ModelProcess, "ask">; answerMs?: number; now?: () => number; logger?: Logger } = {}) {}
 
@@ -58,11 +63,34 @@ export class TermSense {
     return answer;
   }
 
-  private async ask(text: string, key: string): Promise<boolean | null> {
+  /**
+   * Why the model can't be asked, or null when it can. It is tried here only when nothing was asked yet or the last
+   * answer failed to come, so a model that works isn't kept in memory by being looked after.
+   */
+  problem(): Promise<string | null> {
+    if (this.answered) return Promise.resolve(null);
+    return this.probing ??= this.read(SAMPLE).then(() => null, (error: unknown) => error instanceof Error ? error.message : String(error))
+      .finally(() => { this.probing = null; });
+  }
+
+  /** The model's answer; throws when there is none. */
+  private async read(text: string): Promise<boolean> {
     try {
       const { answers } = await (this.deps.process ?? sharedModelProcess()).ask({ texts: [text], about: "sense" }, this.deps.answerMs ?? ANSWER_MS);
       const sexual = Array.isArray(answers) ? (answers[0] as { sexual?: unknown } | null)?.sexual : null;
       if (typeof sexual !== "boolean") throw new Error("the model answered something else");
+      this.answered = true;
+      this.restUntil = 0;
+      return sexual;
+    } catch (error) {
+      this.answered = false;
+      throw error;
+    }
+  }
+
+  private async ask(text: string, key: string): Promise<boolean | null> {
+    try {
+      const sexual = await this.read(text);
       if (this.answers.size >= KEPT_ANSWERS) this.answers.delete(this.answers.keys().next().value!);
       this.answers.set(key, sexual);
       return sexual;

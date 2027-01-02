@@ -726,6 +726,29 @@ describe('SearchIndexerService starter pack index', () => {
   });
 });
 
+describe('SearchIndexerService pack links', () => {
+  it('shows posts to the pack finder from batches and one by one, once each', async () => {
+    const { createSearchIndexerService } = await import('../service/SearchIndexerService.js');
+    const seen: any[] = [];
+    const service = createSearchIndexerService({ maxBatchSize: 100, packLinks: { observeActivity: (activity) => { seen.push(activity); } } }) as any;
+    service.writer = { onUpsertBatch: async () => undefined };
+    const payload = (topic: string) => ({ batch: { topic, partition: 0 }, resolveOffset: () => undefined, heartbeat: async () => undefined });
+    const msg = (event: unknown) => ({ offset: '0', value: Buffer.from(JSON.stringify(event)), headers: {} });
+
+    // An ordinary post, one its author keeps out of search, and one a relay only announced.
+    const quiet = makeCreateNote({ meta: { searchConsent: { isPublic: false, explicitlySet: true } } });
+    const group = [makeCreateNote(), quiet, makeHydratedRelayAnnounce()].map(msg);
+    expect(group.every((message) => service.canUseContentBatch('ap.firehose.v1', message))).toBe(true);
+    await service.processContentGroup(group, payload('ap.firehose.v1'));
+    expect(seen.map((activity) => activity.type)).toEqual(['Create', 'Create', 'Create']);
+    expect(seen[2].object.id).toBe(RELAYED_NOTE_ID);
+
+    service.projector = { onApFirehoseEvent: async () => undefined };
+    await service.processSingleMessage(msg({ activity: { type: 'Update', object: { type: 'Note' } } }), payload('ap.firehose.v1'));
+    expect(seen).toHaveLength(4);
+  });
+});
+
 describe('maxRecordLagMs', () => {
   it('measures from the oldest record timestamp', () => {
     expect(maxRecordLagMs([{ timestamp: '1000' }, { timestamp: '400' }, { timestamp: '900' }], 1500)).toBe(1100);

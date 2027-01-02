@@ -105,6 +105,8 @@ interface ReportForwardingServiceConfig {
   fetchRetries?: number;
   fetchRetryBaseMs?: number;
   fetchRetryMaxMs?: number;
+  /** Signs a GET for a server that shows its accounts only to signed requests (authorized fetch). */
+  signFetch?: (url: string) => Promise<{ date: string; signature: string } | null>;
 }
 
 interface FetchActivityPubDocumentResult {
@@ -151,6 +153,7 @@ export class ActivityPubReportForwardingService {
   private readonly fetchRetries: number;
   private readonly fetchRetryBaseMs: number;
   private readonly fetchRetryMaxMs: number;
+  private readonly signFetch: ReportForwardingServiceConfig["signFetch"];
   private readonly requestImpl: typeof request;
   private readonly logger: ActivityPubReportForwardingLogger;
 
@@ -169,6 +172,7 @@ export class ActivityPubReportForwardingService {
     this.fetchRetries = Math.max(0, config.fetchRetries ?? DEFAULT_FETCH_RETRIES);
     this.fetchRetryBaseMs = Math.max(25, config.fetchRetryBaseMs ?? DEFAULT_FETCH_RETRY_BASE_MS);
     this.fetchRetryMaxMs = Math.max(this.fetchRetryBaseMs, config.fetchRetryMaxMs ?? DEFAULT_FETCH_RETRY_MAX_MS);
+    this.signFetch = config.signFetch;
     this.requestImpl = requestImpl;
     this.logger = logger ?? NOOP_LOGGER;
     this.domain = config.domain;
@@ -290,7 +294,7 @@ export class ActivityPubReportForwardingService {
       }
 
       const actorDocument = await this.fetchActivityPubDocument(resolvedSubject.targetActorUri);
-      const targetInbox = this.extractPreferredInbox(actorDocument.document);
+      const targetInbox = this.extractServerInbox(actorDocument.document);
       const targetDomain = new URL(targetInbox).hostname.toLowerCase();
       const activityId = buildModerationFlagActivityId(
         this.domain,
@@ -304,14 +308,15 @@ export class ActivityPubReportForwardingService {
         canonicalIntentId: event.canonicalIntentId,
         targetActorUri: resolvedSubject.targetActorUri,
       };
-      const flagContent = buildFlagContent(caseRecord.reason);
+      const flagContent = buildFlagContent(caseRecord);
       const activity = {
         "@context": "https://www.w3.org/ns/activitystreams",
         id: activityId,
         type: "Flag",
         actor: moderationActorUri,
+        // Addressed to nobody, as Mastodon's is: a server that files what it gets by recipient would show the report to
+        // the very person it is about.
         object: resolvedSubject.flagObjectIds,
-        to: [resolvedSubject.targetActorUri],
         published: new Date().toISOString(),
         ...(flagContent ? { content: flagContent } : {}),
       };
@@ -390,7 +395,9 @@ export class ActivityPubReportForwardingService {
         };
       }
 
-      if (!forwardingError.retryable) {
+      // The other server's fault, even one that may pass: the report is marked failed, and the Pod asks again later.
+      // Throwing would hold every later report behind this one until that server answers.
+      if (error instanceof ActivityPubReportForwardingError) {
         await this.markFailed(caseRecord.id, {
           protocol: "activitypub",
           caseId,
@@ -511,21 +518,31 @@ export class ActivityPubReportForwardingService {
       caseRecord.subject.object.activityPubObjectId
       ?? safeOptionalActivityPubUrl(caseRecord.subject.object.canonicalUrl)
       ?? null;
-    let targetActorUri = safeOptionalActivityPubUrl(caseRecord.subject.owner?.activityPubActorUri) ?? null;
+    const statedActorUri = safeOptionalActivityPubUrl(caseRecord.subject.owner?.activityPubActorUri) ?? null;
+    let targetActorUri: string | null = null;
     let resolvedObjectUrl = fallbackObjectUrl;
 
-    if (!targetActorUri) {
-      if (!fallbackObjectUrl) {
-        throw new ActivityPubReportForwardingError(
-          "Reported ActivityPub object is missing both an owner actor URI and a resolvable object URI",
-          { retryable: false },
-        );
-      }
-
-      const objectDocument = await this.fetchActivityPubDocument(fallbackObjectUrl);
-      targetActorUri = extractObjectOwnerActorUri(objectDocument.document);
-      resolvedObjectUrl = extractObjectId(objectDocument.document) ?? resolvedObjectUrl;
+    if (!fallbackObjectUrl && !statedActorUri) {
+      throw new ActivityPubReportForwardingError(
+        "Reported ActivityPub object is missing both an owner actor URI and a resolvable object URI",
+        { retryable: false },
+      );
     }
+
+    // The post says who wrote it. The author an app gives counts only when the post can't be read (deleted, or not
+    // public), so that nobody is accused of someone else's post.
+    if (fallbackObjectUrl) {
+      try {
+        const { document } = await this.fetchActivityPubDocument(fallbackObjectUrl);
+        const author = extractObjectOwnerActorUri(document);
+        // A server speaks for its own accounts only.
+        if (author && new URL(author).host === new URL(fallbackObjectUrl).host) targetActorUri = author;
+        resolvedObjectUrl = extractObjectId(document) ?? resolvedObjectUrl;
+      } catch (error) {
+        if (!statedActorUri) throw error;
+      }
+    }
+    targetActorUri ??= statedActorUri;
 
     if (!targetActorUri) {
       throw new ActivityPubReportForwardingError(
@@ -556,6 +573,7 @@ export class ActivityPubReportForwardingService {
   private async fetchDocumentOnce(
     url: string,
     redirectCount: number,
+    signature: { date: string; signature: string } | null = null,
   ): Promise<FetchActivityPubDocumentResult> {
     let response: Dispatcher.ResponseData;
 
@@ -565,6 +583,7 @@ export class ActivityPubReportForwardingService {
         headers: {
           accept: ACCEPT_ACTIVITYPUB,
           "user-agent": this.userAgent,
+          ...(signature ?? {}),
         },
         headersTimeout: this.fetchTimeoutMs,
         bodyTimeout: this.fetchTimeoutMs,
@@ -609,6 +628,10 @@ export class ActivityPubReportForwardingService {
     }
 
     const bodyText = await response.body.text().catch(() => "");
+    if ((response.statusCode === 401 || response.statusCode === 403) && !signature && this.signFetch) {
+      const signed = await this.signFetch(url).catch(() => null);
+      if (signed) return this.fetchDocumentOnce(url, redirectCount, signed);
+    }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw new ActivityPubReportForwardingError(
         `ActivityPub document fetch failed with HTTP ${response.statusCode}`,
@@ -643,17 +666,19 @@ export class ActivityPubReportForwardingService {
     };
   }
 
-  private extractPreferredInbox(document: Record<string, unknown>): string {
-    const inbox = normalizeSafeInboxUrl(document["inbox"]);
-    if (inbox) return inbox;
-
+  /**
+   * The server's own inbox, never the reported person's: they may read what comes to theirs, and where a server has no
+   * shared one the reported person mostly runs it. Then the report stays with the moderators here, and its reporter is
+   * told so.
+   */
+  private extractServerInbox(document: Record<string, unknown>): string {
     const endpoints = isRecord(document["endpoints"]) ? document["endpoints"] : null;
     const sharedInbox = normalizeSafeInboxUrl(endpoints?.["sharedInbox"]);
-    if (sharedInbox) return sharedInbox;
+    if (sharedInbox && sharedInbox !== normalizeSafeInboxUrl(document["inbox"])) return sharedInbox;
 
     throw new ActivityPubReportForwardingError(
-      "Resolved ActivityPub actor does not expose a safe inbox",
-      { retryable: false },
+      "The reported account's server has no inbox of its own",
+      { skipped: true, skippedReason: "no_server_inbox" },
     );
   }
 
@@ -856,11 +881,26 @@ function collectFlagObjectIds(
   return Array.from(ordered).slice(0, MAX_ACTIVITY_OBJECTS + 1);
 }
 
-function buildFlagContent(reason: string | undefined): string | undefined {
-  if (!reason) return undefined;
-  const trimmed = reason.trim();
-  if (!trimmed) return undefined;
-  return trimmed.slice(0, MAX_REASON_LENGTH);
+/** The words for what the reporter chose in an app. A Flag has no field for it, so the other server's admins read it. */
+const CATEGORY_WORDS: Readonly<Record<string, string>> = {
+  spam: "Spam",
+  scam: "Scam or fraud",
+  impersonation: "Impersonation",
+  harassment: "Harassment",
+  hate: "Hate",
+  "private-info": "Private information shared",
+  violence: "Violence or threats",
+  sexual: "Sexual content",
+  "intimate-images": "Intimate images shared without consent",
+  "child-safety": "Child safety",
+  "self-harm": "Self-harm or suicide",
+  illegal: "Illegal goods or activity",
+  copyright: "Copyright",
+};
+
+function buildFlagContent({ category, reason }: Pick<ModerationCase, "category" | "reason">): string | undefined {
+  const words = category && Object.hasOwn(CATEGORY_WORDS, category) ? CATEGORY_WORDS[category] : undefined;
+  return [words, reason?.trim()].filter(Boolean).join(": ").slice(0, MAX_REASON_LENGTH) || undefined;
 }
 
 function compactActivityPubForwardingState(

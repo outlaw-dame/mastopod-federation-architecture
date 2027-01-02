@@ -10,6 +10,7 @@
  *   DISCOVERY_BLUESKY_POPULAR  false leaves the listed well-known Bluesky accounts out; see BlueskyPopular
  *   DISCOVERY_BLUESKY_TRENDS  false leaves Bluesky's own trends out of trending
  *   DISCOVERY_FEDIVERSE_TRENDS_SERVERS  Mastodon servers whose public trends are read, comma separated (default none); see FediverseTrends
+ *   DISCOVERY_CLIP_VIDEOS     false turns off PeerTube videos for Clips; see ClipVideos
  *   DISCOVERY_PODCASTS        false turns off podcast episodes; see PodcastSources
  *   DISCOVERY_FUNKWHALE_SERVERS  Funkwhale servers whose public podcasts are read, comma separated ("off": none); see PodcastSources
  *   DISCOVERY_ACTOR_SEARCH_URLS  searchActors addresses to ask, comma separated ("off": none); see PeopleSearch
@@ -34,11 +35,14 @@ import { BlueskyPopular } from "./BlueskyPopular.js";
 import { type BridgedReactions, type ListGet, nextPage, ListRefused } from "./BridgedReactions.js";
 import { NetworkSuggestions } from "./NetworkSuggestions.js";
 import { apActorSources, atActorSources, PeopleSearch } from "./PeopleSearch.js";
+import { LoopsCreators, MAX_CREATORS } from "./LoopsCreators.js";
+import { LoopsKits } from "./LoopsKits.js";
 import { PopularAccounts } from "./PopularAccounts.js";
 import { FediverseTrends, hostsNamed, trendServers } from "./FediverseTrends.js";
 import { FeedDirectory } from "./FeedDirectory.js";
 import { FeedPosts, type ViewerRead, type SendFeedback } from "./FeedPosts.js";
 import { FollowLists } from "./FollowLists.js";
+import { ClipVideos, type ClipVideosRedis } from "./ClipVideos.js";
 import { PodcastEpisodes } from "./PodcastEpisodes.js";
 import { podcastSources, type PublicJson } from "./PodcastSources.js";
 import { type PopularPost, PopularPosts } from "./PopularPosts.js";
@@ -139,6 +143,8 @@ export function createDiscovery(options: {
   followsAp?: ApReader;
   /** Reads podcast shows, of which one server can have dozens, without using up what the others may ask it. */
   podcastsAp?: ApReader;
+  /** Reads the Loops creators this server follows, with an allowance of its own. */
+  creatorsAp?: ApReader;
   cache: DiscoveryCache;
   userAgent: string;
   /** This server's moderation, applied to every profile answer (domain blocks, subject rules). */
@@ -209,6 +215,27 @@ export function createDiscovery(options: {
       logger: options.logger,
     })
     : null;
+  // Off unless set: Loops' robots.txt asks automated readers to stay out of the address this list is at.
+  const kits = env["DISCOVERY_LOOPS_KITS"] !== "true"
+    ? null
+    : new LoopsKits({
+      getJson: (url) => getJson(url, options.userAgent),
+      ap: options.ap,
+      cache: options.cache,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      logger: options.logger,
+    });
+  const creatorsMax = Number.parseInt(env["AP_LOOPS_CREATORS_MAX"] ?? "", 10);
+  const loopsCreators = env["AP_FOLLOW_LOOPS_CREATORS"] !== "false"
+    ? new LoopsCreators({
+      kits,
+      ap: options.creatorsAp ?? options.ap,
+      cache: options.cache,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      ...(creatorsMax >= 0 ? { max: Math.min(MAX_CREATORS, creatorsMax) } : {}),
+      logger: options.logger,
+    })
+    : null;
   const servers = trendServers(env);
   const fediverse = servers.length
     ? new FediverseTrends({
@@ -218,12 +245,24 @@ export function createDiscovery(options: {
       logger: options.logger,
     })
     : null;
+  const clipVideos = env["DISCOVERY_CLIP_VIDEOS"] !== "false" && options.tagPostsRedis && options.bringPost
+    ? new ClipVideos({
+      redis: options.tagPostsRedis as ClipVideosRedis,
+      getJson: (url, maxBytes) => getJson(url, options.userAgent, fetch, { timeoutMs: PODCASTS_TIMEOUT_MS, ...(maxBytes ? { maxBytes } : {}) }),
+      consent,
+      ...(options.profileScreen ? { screen: options.profileScreen } : {}),
+      bring: options.bringPost,
+      ...(options.hasPost ? { has: options.hasPost } : {}),
+      logger: options.logger,
+    })
+    : null;
   const tagPosts = options.tagPostsRedis && options.bringPost
     ? new TagPosts({
       redis: options.tagPostsRedis,
       relayPosts: options.relayTagPosts,
       content: options.content,
       fediverse,
+      videos: clipVideos,
       consent,
       ...(options.profileScreen ? { screen: options.profileScreen } : {}),
       bring: options.bringPost,
@@ -287,7 +326,7 @@ export function createDiscovery(options: {
     process: sharedModelProcess(env),
     pictures: pictureMode(env["DISCOVERY_TOPIC_PICTURES"]),
     getPicture: async (url) => {
-      const response = await safeGet(url, { headers: { accept: "image/webp,image/jpeg,image/png", "user-agent": options.userAgent }, timeoutMs: 5000, maxBytes: 3 * 1024 * 1024 });
+      const response = await safeGet(url, { headers: { accept: "image/webp,image/jpeg,image/png", "user-agent": options.userAgent }, timeoutMs: 5000, maxBytes: 3 * 1024 * 1024, allowHop: async (hop) => !(await screenRefuses(options.profileScreen, `${hop.origin}/`, options.logger)) });
       return response?.statusCode === 200 && !response.truncated && response.contentType.startsWith("image/") ? response.body : null;
     },
     logger: options.logger,
@@ -337,6 +376,8 @@ export function createDiscovery(options: {
     feeds,
     feedPosts,
     podcasts,
+    clipVideos,
+    loopsCreators,
     popularPosts: new PopularPosts({
       content: options.content,
       cache: options.cache,
@@ -360,6 +401,7 @@ export function createDiscovery(options: {
     popular,
     cache: options.cache,
     packs,
+    kits,
     budgetMs,
     logger: options.logger,
   });

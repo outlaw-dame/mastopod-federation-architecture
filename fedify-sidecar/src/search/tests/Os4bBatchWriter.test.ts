@@ -18,6 +18,11 @@ function event(id: string): SearchPublicUpsertV1 {
   };
 }
 
+/** One of our own posts: filed under another id than its address, so it has an alias. */
+function ownEvent(id: string): SearchPublicUpsertV1 {
+  return { ...event(id), sourceKind: 'local', canonicalContentId: `post-${id}`, stableDocId: `post-${id}` };
+}
+
 function writer(store: PublicContentStore, aliases: SearchDocAliasCache = new InMemorySearchDocAliasCache()) {
   return { writer: new PublicContentIndexWriter(store, aliases, new DefaultSearchDedupService(aliases)), aliases };
 }
@@ -29,12 +34,34 @@ describe('OS4b ordered batch writer', () => {
     const upsertMany = vi.spyOn(store, 'upsertMany');
     const { writer: target, aliases } = writer(store);
 
-    await target.onUpsertBatch([event('1'), event('2'), event('3')]);
+    await target.onUpsertBatch([ownEvent('1'), ownEvent('2'), ownEvent('3')]);
 
     expect(getMany).toHaveBeenCalledTimes(1);
     expect(upsertMany).toHaveBeenCalledTimes(1);
     expect(store.getAll()).toHaveLength(3);
-    expect(await aliases.getByApUri('https://example.test/posts/2')).toBe('ap:https://example.test/posts/2');
+    expect(await aliases.getByApUri('https://example.test/posts/2')).toBe('post-2');
+  });
+
+  it('keeps no alias for a post filed under its own address, and still finds it', async () => {
+    const store = new InMemoryOpenSearchClient();
+    const { writer: target, aliases } = writer(store);
+
+    await target.onUpsertBatch([event('1'), event('2')]);
+    await target.onUpsert({ ...event('1'), content: { ...event('1').content, text: 'edited' } });
+
+    expect(await aliases.getByApUri('https://example.test/posts/1')).toBeNull();
+    expect(store.getAll()).toHaveLength(2);
+    expect((await store.get('ap:https://example.test/posts/1'))?.text).toBe('edited');
+  });
+
+  it('keeps a post of ours in the document it was first filed in under its address', async () => {
+    const store = new InMemoryOpenSearchClient();
+    const aliases = new InMemorySearchDocAliasCache();
+    const dedup = new DefaultSearchDedupService(aliases, async (id) => (await store.get(id)) !== null);
+    await new PublicContentIndexWriter(store, aliases, dedup).onUpsert(event('1'));
+
+    expect(await dedup.resolveStableDocId(ownEvent('1'))).toBe('ap:https://example.test/posts/1');
+    expect(await dedup.resolveStableDocId(ownEvent('2'))).toBe('post-2');
   });
 
   it('keeps duplicate target IDs on the sequential merge path', async () => {
@@ -68,15 +95,15 @@ describe('OS4b ordered batch writer', () => {
     const { writer: target, aliases } = writer(store);
 
     let failure: unknown;
-    try { await target.onUpsertBatch([event('a'), event('b'), event('c')]); }
+    try { await target.onUpsertBatch([ownEvent('a'), ownEvent('b'), ownEvent('c')]); }
     catch (error) { failure = error; }
 
     expect(failure).toBeInstanceOf(PublicContentBatchError);
     expect((failure as PublicContentBatchError).failedIndex).toBe(1);
-    expect(await aliases.getByApUri('https://example.test/posts/a')).toBe('ap:https://example.test/posts/a');
+    expect(await aliases.getByApUri('https://example.test/posts/a')).toBe('post-a');
     expect(await aliases.getByApUri('https://example.test/posts/b')).toBeNull();
-    expect(await aliases.getByApUri('https://example.test/posts/c')).toBe('ap:https://example.test/posts/c');
-    expect(docs.has('ap:https://example.test/posts/c')).toBe(true);
+    expect(await aliases.getByApUri('https://example.test/posts/c')).toBe('post-c');
+    expect(docs.has('post-c')).toBe(true);
   });
 
   it('heals a successful suffix alias on replay when an earlier bulk item failed', async () => {
@@ -124,7 +151,7 @@ describe('OS4b ordered batch writer', () => {
       setAtUri: (uri, stableDocId) => backingAliases.setAtUri(uri, stableDocId),
     };
     const { writer: target } = writer(store, aliases);
-    const batch = [event('a'), event('b'), event('c')];
+    const batch = [ownEvent('a'), ownEvent('b'), ownEvent('c')];
 
     let firstFailure: unknown;
     try { await target.onUpsertBatch(batch); }
@@ -133,16 +160,16 @@ describe('OS4b ordered batch writer', () => {
     expect(firstFailure).toBeInstanceOf(PublicContentBatchError);
     expect((firstFailure as PublicContentBatchError).failedIndex).toBe(1);
     expect(await aliases.getByApUri('https://example.test/posts/c')).toBeNull();
-    expect(docs.has('ap:https://example.test/posts/c')).toBe(true);
+    expect(docs.has('post-c')).toBe(true);
 
     await target.onUpsertBatch(batch);
 
-    expect(await aliases.getByApUri('https://example.test/posts/a')).toBe('ap:https://example.test/posts/a');
-    expect(await aliases.getByApUri('https://example.test/posts/b')).toBe('ap:https://example.test/posts/b');
-    expect(await aliases.getByApUri('https://example.test/posts/c')).toBe('ap:https://example.test/posts/c');
+    expect(await aliases.getByApUri('https://example.test/posts/a')).toBe('post-a');
+    expect(await aliases.getByApUri('https://example.test/posts/b')).toBe('post-b');
+    expect(await aliases.getByApUri('https://example.test/posts/c')).toBe('post-c');
     expect(docs.size).toBe(3);
-    expect(bulkWrittenIds.filter((id) => id === 'ap:https://example.test/posts/c')).toHaveLength(1);
-    expect(sequentialWrittenIds).not.toContain('ap:https://example.test/posts/c');
+    expect(bulkWrittenIds.filter((id) => id === 'post-c')).toHaveLength(1);
+    expect(sequentialWrittenIds).not.toContain('post-c');
   });
 
   it('does not publish aliases when the bulk request itself fails', async () => {
@@ -157,7 +184,7 @@ describe('OS4b ordered batch writer', () => {
     };
     const { writer: target, aliases } = writer(store);
 
-    await expect(target.onUpsertBatch([event('x'), event('y')])).rejects.toBeInstanceOf(PublicContentBatchError);
+    await expect(target.onUpsertBatch([ownEvent('x'), ownEvent('y')])).rejects.toBeInstanceOf(PublicContentBatchError);
     expect(await aliases.getByApUri('https://example.test/posts/x')).toBeNull();
     expect(await aliases.getByApUri('https://example.test/posts/y')).toBeNull();
   });

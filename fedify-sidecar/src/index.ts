@@ -40,6 +40,7 @@ import {
   defaultSignatureFormatMemory,
   isOutboundRfc9421Enabled,
   setDefaultSignatureFormatMemory,
+  isRfc9421FirstOnUnknownHosts,
 } from "./signing/signature-format-memory.js";
 import { createRedPandaProducer } from "./streams/redpanda-producer.js";
 import { bearerTokenMatches } from "./security/bearer-token.js";
@@ -59,6 +60,8 @@ import { createInboundWorker, InboundWorker, localActorOriginsFromEnv } from "./
 import { InboundKeyDocumentLoader } from "./delivery/inbound-key-document-loader.js";
 import { createRawInboundIngressHandler, DEFAULT_VERIFY_DEADLINE_MS, InboundIngressVerifier } from "./delivery/raw-inbound-ingress.js";
 import { resolveMemoryApWebhookConfig } from "./delivery/memory-ap-webhook-config.js";
+import { ownStoryEventsOf, StoriesToPod, storyEventsOf } from "./stories/StoriesToPod.js";
+import { storyOriginFetch } from "./stories/originFetch.js";
 import { AtIngressToMemory, ownPostsForMemory, resolveMemoryAtWebhookConfig } from "./at-adapter/ingress/AtIngressToMemory.js";
 import { InboundIdempotencyGuard } from "./delivery/InboundIdempotencyGuard.js";
 import { ProviderAnnounceGuard } from "./delivery/ProviderAnnounceGuard.js";
@@ -84,6 +87,8 @@ import { createDiscovery, discoveryAppView, outsideList } from "./discovery/crea
 import { PackIndex } from "./discovery/PackIndex.js";
 import { registerDiscoveryRoutes } from "./discovery/routes.js";
 import { registerConversationRefreshRoute, registerCountsRefreshRoute } from "./federation/conversation-backfill/routes.js";
+import { registerInboundScreenRoute } from "./delivery/inbound-screen-route.js";
+import { ListsInForce, registerListsInForceRoute } from "./admin/moderation/lists-in-force.js";
 import { registerServerDomainBlockRoute } from "./admin/moderation/server-domain-blocks.js";
 import { FederationBlockService } from "./federation-blocks/FederationBlockService.js";
 import { resolveFederationBlocklistConfig } from "./federation-blocks/config.js";
@@ -92,30 +97,39 @@ import { AuthorChoice } from "./content-terms/AuthorChoice.js";
 import { ContentTermScreen } from "./content-terms/ContentTermScreen.js";
 import { FederationTrafficMeter } from "./metrics/federation-traffic.js";
 import { registerContentTermAdminRoutes } from "./content-terms/admin-routes.js";
+import { registerBlobHolderAdminRoute, type BlobHolderSource } from "./at-adapter/blob/blobHolderRoutes.js";
 import { federationBlockHosts } from "./federation-blocks/hosts.js";
 import { isExcludedFromDiscovery, isFederationSuspended } from "./federation-blocks/active.js";
 import { inboundSignerHost } from "./federation-blocks/signer-host.js";
 import { HttpAtSyncRebuilder } from "./at-adapter/ingress/HttpAtSyncRebuilder.js";
 import { registerStarterPackAtSyncRoute } from "./at-adapter/starterpacks/routes.js";
-import {
+import { blueskyShortLink,
   RemoteStarterPackReader,
+  noteListLeft,
   type RemoteStarterPackReaderCache,
-  type RemoteStarterPackReaderDeps,
-} from "./starter-packs/RemoteStarterPackReader.js";
+  type RemoteStarterPackReaderDeps } from "./starter-packs/RemoteStarterPackReader.js";
+import { OriginalAccounts } from "./starter-packs/OriginalAccounts.js";
 import { registerRemoteStarterPackRoute } from "./starter-packs/routes.js";
 import { StarterPackAtSync } from "./at-adapter/starterpacks/StarterPackAtSync.js";
+import {
+  PackOptOutObserver, packLeftNotifier, ReferenceListOptOut, registerReferenceListOptOutRoute,
+} from "./at-adapter/starterpacks/ReferenceListOptOut.js";
+import { UnaddressedPacks } from "./discovery/UnaddressedPacks.js";
+import { PackLinks } from "./discovery/PackLinks.js";
 import { ModerationListAtSync } from "./at-adapter/moderationlists/ModerationListAtSync.js";
 import { registerModerationListAtSyncRoute } from "./at-adapter/moderationlists/routes.js";
 import { StarterPackAvatarResolver } from "./at-adapter/starterpacks/StarterPackAvatarResolver.js";
 import { BridgedActorDidResolver } from "./at-adapter/starterpacks/BridgedActorDidResolver.js";
 import { DEFAULT_MAX_TAG_RELAYS, fediBuzzTagRelay, FollowedTags, FollowedTagSnapshot } from "./discovery/FollowedTags.js";
+import type { LoopsCreators } from "./discovery/LoopsCreators.js";
 import { ConversationRecheck } from "./federation/conversation-backfill/ConversationRecheck.js";
 import { ActivityPodsClient } from "./services/activitypods-client.js";
 import { registerAtXrpcRoutes, attachSubscribeReposWebSocket } from "./at-adapter/xrpc/AtXrpcFastifyBridge.js";
-import { AtChatProxy, createAppViewProxy, readAppViewAs, sendFeedInteractionsAs } from "./at-adapter/xrpc/AtChatProxy.js";
+import { AtChatProxy, createAppViewProxy, createReportProxy, readAppViewAs, sendFeedInteractionsAs } from "./at-adapter/xrpc/AtChatProxy.js";
 import { AtNotificationXrpc, HttpAtPodNotificationClient } from "./at-adapter/notifications/AtNotificationXrpc.js";
 import { AtViewerMutes } from "./at-adapter/blocks/AtViewerMutes.js";
 import { registerAtPostMediaRoute } from "./at-adapter/xrpc/AtPostMediaRoute.js";
+import { registerAtMoveInRoutes } from "./at-adapter/xrpc/AtMoveInRoutes.js";
 import { registerAtChatInternalRoute } from "./at-adapter/xrpc/AtChatInternalRoute.js";
 import { registerAtAdminSubjectStatusRoutes } from "./at-adapter/xrpc/AtAdminSubjectStatusRoutes.js";
 import { registerOAuthRoutes } from "./at-adapter/oauth/OAuthFastifyBridge.js";
@@ -256,6 +270,8 @@ import { OwnLinks } from "./discovery/OwnLinks.js";
 import { BridgedReactions } from "./discovery/BridgedReactions.js";
 import { CountsRefresh } from "./discovery/CountsRefresh.js";
 import { OwnPosts } from "./discovery/OwnPosts.js";
+import { BroughtThreads } from "./discovery/BroughtThreads.js";
+import { OldPostOriginals } from "./discovery/OldPostOriginals.js";
 import { ReactedPosts } from "./discovery/ReactedPosts.js";
 import { RelayPostCounts } from "./discovery/RelayPostCounts.js";
 import { RelayTagCounts } from "./discovery/RelayTagCounts.js";
@@ -306,6 +322,7 @@ import { AtToApProjectionWorker } from "./protocol-bridge/workers/AtToApProjecti
 import { OwnActionPublisher } from "./protocol-bridge/runtime/OwnActionPublisher.js";
 import { RedisOwnActionStore } from "./protocol-bridge/runtime/OwnActionStore.js";
 import { OwnPostPublisher, type OwnPostPublisherDeps } from "./protocol-bridge/runtime/OwnPostPublisher.js";
+import { OldPostsPublisher } from "./protocol-bridge/runtime/OldPostsPublisher.js";
 import { RedisPostLinkStore } from "./protocol-bridge/runtime/PostLinkStore.js";
 import { SamePostsToMemory, samePostsEndpoint } from "./protocol-bridge/runtime/SamePostsToMemory.js";
 import { CanonicalIntentPublisher, CANONICAL_V1_TOPIC } from "./protocol-bridge/canonical/CanonicalIntentPublisher.js";
@@ -364,6 +381,9 @@ import {
   ApRelaySubscriptionService,
   resolveRelayActorUrls,
   parseLitePubRelayActorUrls,
+  LOOPS_RELAY_ACTOR_URL,
+  serverRelayActorUrls,
+  videoServerRelays,
 } from "./federation/relay/ApRelaySubscriptionService.js";
 import {
   AtJetstreamService,
@@ -701,6 +721,9 @@ const config = {
   // ApRelaySubscriptionService.ts); "none" disables relay
   // subscription entirely. Feeds dropped from the list are unfollowed.
   apRelayActorUrls: resolveRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
+  // AP_SERVER_RELAY_HOSTS: Akkoma and Pleroma servers whose own relay is followed on top of that list, receive only.
+  // Unset or blank -> DEFAULT_SERVER_RELAY_HOSTS; "none" follows none of them.
+  apServerRelayActorUrls: serverRelayActorUrls(process.env["AP_SERVER_RELAY_HOSTS"], process.env["AP_RELAY_ACTOR_URLS"]),
   // AP_RELAY_LOCAL_ACTOR_URI: the local AP actor that sends Follow activities
   // to relay servers.  Must be an actor whose private key is held by
   // ActivityPods.  Defaults to https://${DOMAIN}/users/relay.
@@ -906,6 +929,7 @@ let atExternalFirehoseRuntime: AtIngressRuntime | null = null;
 /** Reads one ATProto post from its author's PDS (popular posts); set while the external intake runs. */
 let atPostReader: Pick<AtThreadBackfill, "readPost" | "passedOn" | "open"> | null = null;
 let protocolBridgeRuntime: ProtocolBridgeRuntime | null = null;
+let oldPostsPublisher: OldPostsPublisher | null = null;
 let mediaAssetSyncConsumer: MediaAssetSyncConsumer | null = null;
 let searchIndexerRedis: Redis | null = null;
 let mrfAdminRedisClient: Redis | null = null;
@@ -913,6 +937,8 @@ let mrfAdminStore: MRFAdminStore | null = null;
 let domainReputationStore: RedisDomainReputationStore | null = null;
 let federationBlockService: FederationBlockService | null = null;
 let contentTermScreen: ContentTermScreen | null = null;
+let listsInForce: ListsInForce | null = null;
+let blobHolderSource: BlobHolderSource | null = null;
 /** Reads an ActivityPub author's profile for what they allow (AuthorChoice); set once this server can fetch. */
 let readAuthor: ApReader["fetch"] | null = null;
 let federationTraffic: FederationTrafficMeter | null = null;
@@ -951,12 +977,21 @@ let starterPackAtSync: StarterPackAtSync | null = null;
 let moderationListAtSync: ModerationListAtSync | null = null;
 // Other people's starter packs, read from their origin: each part is set where its services are built.
 let remotePackCache: RemoteStarterPackReaderCache | null = null;
+let unaddressedPacks: UnaddressedPacks | null = null;
+let packLinks: PackLinks | null = null;
+let referenceListOptOut: ReferenceListOptOut | null = null;
+/** The DID a handle belongs to; set once the ATProto side is up. */
+let packHandleResolver: ((handle: string) => Promise<string | null>) | null = null;
 let remotePackApFetch: RemoteStarterPackReaderDeps["apFetch"] | null = null;
+/** Whose bridged copies accounts are; set once the ATProto side is up. */
+let originalAccounts: OriginalAccounts | null = null;
 let remotePackAt: Pick<HttpAtSyncRebuilder, "fetchProvenRecord" | "listOriginRecords"> | null = null;
 /** Set once the ATProto side is up; the feed's media linker reads them per request. */
 const feedAtMediaResolvers: {
   localBlobUrl?: (did: string, cid: string) => Promise<string | null>;
   pdsEndpoint?: (did: string) => Promise<string | null>;
+  /** The same, but throws when it can't be told now; null means that they have none. */
+  pdsEndpointNow?: (did: string) => Promise<string | null>;
 } = {};
 let fedifyAdapter: FedifyFederationAdapter | null = null;
 let activityPubReportForwardingService: ActivityPubReportForwardingService | null = null;
@@ -966,6 +1001,7 @@ let canonicalAtprotoReportForwarder: CanonicalAtprotoReportForwarder | null = nu
 let apRelaySubscriptionService: ApRelaySubscriptionService | null = null;
 /** Every hashtag someone follows; drives the fedi.buzz tag relays and ATProto tag matching. */
 let followedTags: FollowedTags | null = null;
+let loopsCreators: LoopsCreators | null = null;
 /** The tag relays followed now; the inbound worker hydrates their Announces. */
 const dynamicRelayActorUris = new Set<string>();
 let conversationRecheck: ConversationRecheck | null = null;
@@ -981,6 +1017,9 @@ let publicStreams: PublicStreamsHandle | null = null;
 let unifiedFeedBridge: UnifiedFeedBridge | null = null;
 let atIngressToMemory: AtIngressToMemory | null = null;
 let ownAtPostsToMemory: AtIngressToMemory | null = null;
+/** Stories from other apps and servers go to the Pod (STORIES_FROM_ELSEWHERE=false turns it off). */
+let stories: StoriesToPod | null = null;
+let storyConsumers: AtIngressToMemory[] = [];
 let samePostsToMemory: SamePostsToMemory | null = null;
 let fep3ab2Runtime: Fep3ab2Runtime | null = null;
 let entrywayPostgres: Awaited<ReturnType<typeof openEntrywayPostgres>> | null = null;
@@ -1396,7 +1435,10 @@ async function main() {
       );
       setDefaultSignatureFormatMemory(new SignatureFormatMemory({ redis: signatureFormatRedis }));
     }
-    logger.info("Outbound HTTP signatures", { rfc9421First: outboundRfc9421 });
+    logger.info("Outbound HTTP signatures", {
+      rfc9421: outboundRfc9421 ? "hosts known to verify it" : "off",
+      rfc9421FirstOnUnknownHosts: outboundRfc9421 && isRfc9421FirstOnUnknownHosts(),
+    });
 
     // Inbound signature verification signs its key/actor-document GETs with
     // the same Pod signing API, so senders in authorized-fetch/secure mode
@@ -1420,6 +1462,7 @@ async function main() {
     let ownPosts: OwnPosts | null = null;
     let ownLinks: OwnLinks | null = null;
     let countsRefresh: CountsRefresh | null = null;
+    let broughtThreads: BroughtThreads | null = null;
     if (!/^(false|off|0|no)$/i.test(process.env["DISCOVERY_REACTED_POSTS"] ?? "")) {
       remoteFetchCacheRedis = new Redis(process.env["REDIS_URL"] ?? "redis://localhost:6379");
       remoteFetchCacheRedis.on("error", (err: Error) =>
@@ -1496,12 +1539,50 @@ async function main() {
         maxBytes: opts.maxBytes,
         timeoutMs: opts.timeoutMs,
         ...(opts.screenAuthors === false ? { screenAuthors: false } : {}),
+        refusesPost: (post) => (contentTermScreen ??= startContentTermScreen()).refusesRead(post),
       });
     };
     let authorReads: RemoteFetchService | null = null;
     readAuthor = (request) => (authorReads ??= createSidecarRemoteFetchService({
       rateLimitPrefix: "author-choice", perDomainPerMinute: 30, maxBytes: 512 * 1024, timeoutMs: 5000,
     })).fetch(request);
+
+    if (!/^(false|off|0|no)$/iu.test(process.env["STORIES_FROM_ELSEWHERE"]?.trim() ?? "")) {
+      const storyQueue = queue!;
+      const refusedBySubject = async (story: { uri: string; author: string }) => {
+        const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
+          activityId: story.uri,
+          actorUri: story.author,
+          actorWebId: story.author,
+          ...(story.author.startsWith("https://") ? { originHost: new URL(story.author).hostname } : {}),
+        });
+        return decision?.appliedAction === "reject" || decision?.appliedAction === "filter";
+      };
+      stories = new StoriesToPod({
+        podUrl: process.env["ACTIVITYPODS_URL"] || "http://localhost:3000",
+        podToken: process.env["ACTIVITYPODS_TOKEN"] || "",
+        resolvePdsEndpoint: async (did) => (await feedAtMediaResolvers.pdsEndpointNow?.(did)) ?? null,
+        listOriginRecords: async (did, collection, options) =>
+          (await remotePackAt?.listOriginRecords(did, collection, options)) ?? { status: "failed", reason: "ATProto is off here" },
+        fetchOrigin: storyOriginFetch(process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)"),
+        isDomainBlocked: (host) => storyQueue.isDomainBlocked(host),
+        checkDomainRateLimit: (host) => storyQueue.checkDomainRateLimit(`stories:${host}`, 60, 60),
+        isRefused: async (story) => {
+          if (await refusedBySubject(story)) return true;
+          const screen = (contentTermScreen ??= startContentTermScreen());
+          const words = `${story.alt}\n${story.text}`;
+          const tags = story.text.match(/#[\p{L}\p{N}_]+/gu)?.map((tag) => tag.slice(1)) ?? [];
+          const decision = story.author.startsWith("did:")
+            ? await screen.screenAtproto({ labels: { values: story.warning ? [{ val: story.warning }] : [] } }, words, tags, story.uri)
+            : await screen.screenActivityPub({ type: "Create", object: {
+                type: "Note", content: words, mediaType: "text/plain", tag: tags.map((name) => ({ type: "Hashtag", name: `#${name}` })),
+              } }, story.uri);
+          return decision?.appliedAction === "reject";
+        },
+        onStory: (network, outcome) => promMetrics.storiesFromElsewhere.inc({ network, outcome }),
+        logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+      });
+    }
 
     // FEP-8fcf Followers Sync Service (optional, feature-flagged)
     const followersSyncService: FollowersSyncService | undefined = config.enableFollowersSync
@@ -1690,6 +1771,16 @@ async function main() {
             process.env["ACTIVITYPUB_REPORT_FETCH_RETRY_MAX_MS"] || "2500",
             10,
           ),
+          signFetch: async (url) => {
+            const result = await signingClient.signOne({
+              actorUri: config.apRelayLocalActorUri || `https://${config.domain}/users/relay`,
+              method: "GET",
+              targetUrl: url,
+            });
+            return result.ok
+              ? { date: result.signedHeaders.date, signature: result.signedHeaders.signature }
+              : null;
+          },
         },
         {
           info: (message, meta) => logger.info(meta || {}, message),
@@ -1877,21 +1968,26 @@ async function main() {
       followedTags = new FollowedTags(relayRedis as any);
       // A fedi.buzz tag relay for each followed hashtag (AP_TAG_RELAYS=false turns them off).
       // AP_RELAY_ACTOR_URLS=none means no relays at all, tag relays included.
-      const tagRelaysOn = process.env["AP_TAG_RELAYS"] !== "false"
-        && (process.env["AP_RELAY_ACTOR_URLS"] ?? "").trim().toLowerCase() !== "none";
+      const relaysOn = (process.env["AP_RELAY_ACTOR_URLS"] ?? "").trim().toLowerCase() !== "none";
+      const tagRelaysOn = process.env["AP_TAG_RELAYS"] !== "false" && relaysOn;
       const tagRelayBase = process.env["AP_TAG_RELAY_BASE_URL"] || "https://relay.fedi.buzz";
       const tagRelayMaxSetting = Number.parseInt(process.env["AP_TAG_RELAY_MAX"] ?? "", 10);
       // 0 is allowed (no tag relays); anything unreadable falls back to the default.
       const tagRelayMax = Math.min(2000, Number.isFinite(tagRelayMaxSetting) && tagRelayMaxSetting >= 0 ? tagRelayMaxSetting : DEFAULT_MAX_TAG_RELAYS);
       const tagRelaysFrom = followedTags;
+      // The short-video servers' posts, for Clips: followed also where AP_RELAY_ACTOR_URLS names relays of its own.
+      const videoRelays = relaysOn ? videoServerRelays(process.env["AP_VIDEO_RELAY_HOSTS"], tagRelayBase) : [];
       apRelaySubscriptionService = new ApRelaySubscriptionService(
         relayRedis,
         queue!,
         {
           relayActorUrls: config.apRelayActorUrls,
-          ...(tagRelaysOn ? {
+          serverRelayActorUrls: config.apServerRelayActorUrls,
+          isServerBlocked: isExcludedFromDiscovery,
+          ...(tagRelaysOn || videoRelays.length ? {
             dynamicRelayActorUrls: async () => {
-              const urls = (await tagRelaysFrom.tags(tagRelayMax)).map((tag) => fediBuzzTagRelay(tag, tagRelayBase));
+              const tags = tagRelaysOn ? await tagRelaysFrom.tags(tagRelayMax) : [];
+              const urls = [...videoRelays, ...tags.map((tag) => fediBuzzTagRelay(tag, tagRelayBase))];
               // Swapped only after a good read: on an error the service keeps its last list, and so does this.
               const next = new Set<string>();
               for (const url of urls) {
@@ -1902,7 +1998,16 @@ async function main() {
               return urls;
             },
           } : {}),
-          litePubRelayActorUrls: parseLitePubRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]),
+          // Popular Loops creators, for Clips (AP_FOLLOW_LOOPS_CREATORS=false follows none). They are picked by discovery,
+          // which is set up further down, before the first pass; without it nothing is known, so nothing changes.
+          ...(relaysOn && process.env["AP_FOLLOW_LOOPS_CREATORS"] !== "false" ? {
+            followedAccounts: async () => {
+              if (!loopsCreators) throw new Error("discovery is not set up");
+              return loopsCreators.list();
+            },
+          } : {}),
+          // Loops' relay is followed as an actor, like Loops servers do it.
+          litePubRelayActorUrls: [...parseLitePubRelayActorUrls(process.env["AP_RELAY_ACTOR_URLS"]), LOOPS_RELAY_ACTOR_URL],
           localActorUri: relayLocalActorUri,
           domain: config.domain,
           resubscribeIntervalMs: config.apRelayResubscribeIntervalMs,
@@ -1915,7 +2020,7 @@ async function main() {
         start: async () => {
           await apRelaySubscriptionService!.start();
           logger.info("AP relay subscription service started", {
-            relays: config.apRelayActorUrls,
+            relays: [...config.apRelayActorUrls, ...config.apServerRelayActorUrls],
             localActorUri: relayLocalActorUri,
           });
         },
@@ -1939,6 +2044,7 @@ async function main() {
         packIndex: /^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_INDEX"] ?? "")
           ? null
           : new PackIndex(searchIndexerRedis as any),
+        packLinks: { observeActivity: (activity) => packLinks?.observeActivity(activity) },
       });
       startupTasks.push({
         name: "bootstrap OpenSearch indices and pipelines",
@@ -2154,7 +2260,7 @@ async function main() {
         logger.warn("Relay Announce hydration disabled (AP_RELAY_HYDRATION=false): relayed Announce{object: URL} will not be searchable");
       }
       const relayActorUris = new Set<string>();
-      for (const url of config.apRelayActorUrls) {
+      for (const url of [...config.apRelayActorUrls, ...config.apServerRelayActorUrls]) {
         try {
           relayActorUris.add(new URL(url).href);
         } catch {
@@ -2175,6 +2281,8 @@ async function main() {
       }
 
       inboundWorker = createInboundWorker(queue, redpanda, {
+        stories: { receive: async (activity, actorUri) => (await stories?.receive(activity, actorUri)) ?? null },
+        unaddressedPacks: { observe: async (activity, actor) => unaddressedPacks?.observe(activity, actor) },
         capabilityGate,
         keyFetchSigner: signInboundKeyFetch,
         keyFetchInstanceActorUri: inboundKeyFetchInstanceActorUri,
@@ -2828,15 +2936,34 @@ async function main() {
         // Authors are screened where a post is shown or passed on.
         screenAuthors: false,
       });
+      const oldPostOriginals = new OldPostOriginals({
+        podUrl: process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000",
+        ap: createSidecarRemoteFetchService({
+          rateLimitPrefix: "old-post-originals", perDomainPerMinute: 60, maxBytes: 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
+        }),
+        statusGet: (url) => publicStatusList(url),
+      });
       if (reactedPosts) {
         ownPosts = new OwnPosts({
           // An allowance of its own: a flood of likes can't use up what popular posts are read with.
           ap: createSidecarRemoteFetchService({
             rateLimitPrefix: "own-post-counts", perDomainPerMinute: 240, maxBytes: 4 * 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
           }),
+          originals: oldPostOriginals,
           redis: remoteFetchCacheRedis as any,
           isOurs,
           pass: async (post, counts, options) => (await inboundWorker?.passOwnPost(post, counts, options)) ?? false,
+          logger,
+        });
+        broughtThreads = new BroughtThreads({
+          ap: createSidecarRemoteFetchService({
+            rateLimitPrefix: "brought-threads", perDomainPerMinute: 240, maxBytes: 4 * 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
+          }),
+          redis: remoteFetchCacheRedis as any,
+          isOurs,
+          originals: oldPostOriginals,
+          bring: async (uri) => (await ownPosts?.bring(uri)) ?? false,
+          readOriginal: (uri) => { inboundWorker?.refreshConversation(uri); },
           logger,
         });
       }
@@ -2847,6 +2974,7 @@ async function main() {
         isDomainBlocked: (host) => isExcludedFromDiscovery(host)
           ? Promise.resolve(true)
           : queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
+        isDomainSuspended: (host) => queue ? queue.isDomainBlocked(host) : Promise.resolve(isFederationSuspended(host)),
         isSubjectRefused: async ({ url, actorUri, originHost }) => {
           const decision = await evaluateActivityPubSubjectPolicy(mrfAdminStore, {
             activityId: url,
@@ -2859,11 +2987,14 @@ async function main() {
       };
       const bridgedCopies = new RedisBridgedCopyStore(remoteFetchCacheRedis as any);
       const boundedQueue = queue;
+      // Counts fallback and bridge-list reads share the existing cap, rather
+      // than buying another per-host budget for a missing AP count.
+      const publicStatusList = outsideList(userAgent, profileScreen,
+        // Mastodon allows 300 requests in five minutes. All replicas together stay below that.
+        (host) => boundedQueue.checkDomainRateLimit(`bridged-lists:${host}`, 50, 60), logger);
       const bridgedReactions = new BridgedReactions({
         appView: discoveryAppView(process.env, userAgent),
-        getList: outsideList(userAgent, profileScreen,
-          // Mastodon allows 300 requests in five minutes. All replicas together stay below that.
-          (host) => boundedQueue.checkDomainRateLimit(`bridged-lists:${host}`, 50, 60), logger),
+        getList: publicStatusList,
         cache: remoteFetchCacheRedis as any,
         onError: (error) => logger.warn("bridged reactions: could not be read", { error: error instanceof Error ? error.message : String(error) }),
       });
@@ -2876,15 +3007,28 @@ async function main() {
           rateLimitPrefix: "shown-counts", perDomainPerMinute: 60, maxBytes: 1024 * 1024, timeoutMs: 5000, screenAuthors: false,
         }),
         redis: remoteFetchCacheRedis as any,
+        originals: oldPostOriginals,
         isOurs,
+        statusGet: publicStatusList,
         bridged: { copies: bridgedCopies, reactions: bridgedReactions },
-        pass: async (post, counts) => (await inboundWorker?.passOwnPost(post, counts, { onlyIfKnown: true })) ?? false,
+        pass: async (post, counts, original) => (await inboundWorker?.passOwnPost(post, counts, { onlyIfKnown: true, ...(original ? { original } : {}) })) ?? false,
         gone: async (uri) => { await inboundWorker?.passGone(uri); },
         logger,
       });
       try {
         const accountOf = async (webId: string) =>
           (await identityRepo?.getByWebId(webId)) ?? (await identityRepo?.getByActivityPubActorUri(webId)) ?? null;
+        // Read side of the pack index the search indexer keeps (same Valkey).
+        const packIndex = /^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_INDEX"] ?? "")
+          ? null
+          : new PackIndex(remoteFetchCacheRedis as any);
+        unaddressedPacks = packIndex && new UnaddressedPacks({
+          ap: createSidecarRemoteFetchService({
+            rateLimitPrefix: "unaddressed-packs", perDomainPerMinute: 30, maxBytes: 512 * 1024, timeoutMs: 5000,
+          }),
+          index: packIndex,
+          cache: remoteFetchCacheRedis as any,
+        });
         suggestions = createDiscovery({
           content: openSearchReader as any,
           ap: createSidecarRemoteFetchService({
@@ -2906,6 +3050,10 @@ async function main() {
             perDomainPerMinute: 90,
             maxBytes: 512 * 1024,
             timeoutMs: 5000,
+          }),
+          creatorsAp: createSidecarRemoteFetchService({
+            // Two dozen starter kits and two profiles for each place at most (MAX_CREATORS), all on one server, once a day.
+            rateLimitPrefix: "loops-creators", perDomainPerMinute: 240, maxBytes: 512 * 1024, timeoutMs: 5000,
           }),
           cache: remoteFetchCacheRedis as any,
           relayTags: new RelayTagCounts(remoteFetchCacheRedis as any),
@@ -2943,17 +3091,29 @@ async function main() {
           userAgent,
           profileScreen,
           bridgedReactions,
-          // Read side of the pack index the search indexer keeps (same Valkey).
-          packIndex: /^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_INDEX"] ?? "")
-            ? null
-            : new PackIndex(remoteFetchCacheRedis as any),
+          packIndex,
           logger,
         });
+        // Starter kits and collections nobody announces, by the links people share (DISCOVERY_PACK_LINKS=false: none).
+        if (packIndex && !/^(false|off|0|no)$/i.test(process.env["DISCOVERY_PACK_LINKS"] ?? "")) {
+          packLinks = new PackLinks({
+            ap: createSidecarRemoteFetchService({
+              rateLimitPrefix: "pack-links", perDomainPerMinute: 20, maxBytes: 512 * 1024, timeoutMs: 5000,
+            }),
+            index: packIndex,
+            cache: remoteFetchCacheRedis as any,
+            kits: suggestions.kits,
+            logger: { warn: (message, meta) => logger.warn(meta || {}, message), info: (message, meta) => logger.info(meta || {}, message) },
+          });
+          packLinks.start();
+        }
       } catch (error) {
         logger.error("Discovery suggestions are off: setup failed", { error: error instanceof Error ? error.message : String(error) });
       }
       // The directory of feeds takes a while to build the first time, so it is built before anyone asks.
       void suggestions?.feeds?.warm();
+      suggestions?.clipVideos?.start();
+      loopsCreators = suggestions?.loopsCreators ?? null;
       registerDiscoveryRoutes(app, {
         sidecarToken: config.sidecarToken,
         followedTags,
@@ -2967,7 +3127,10 @@ async function main() {
     registerConversationRefreshRoute(app, {
       token: config.sidecarToken,
       refresh: (postId) => {
-        if (!postId.startsWith("at://")) return inboundWorker?.refreshConversation(postId) ?? "unavailable";
+        if (!postId.startsWith("at://")) {
+          if (broughtThreads && isOurs(postId)) void broughtThreads.open(postId);
+          return inboundWorker?.refreshConversation(postId) ?? "unavailable";
+        }
         if (parseAtUri(postId)?.collection !== POST_COLLECTION) return "invalid";
         if (!atPostReader) return "unavailable";
         void atPostReader.open(postId).then((read) => { if (read === null) void conversationRecheck?.scheduleSoon("at", postId); });
@@ -3045,6 +3208,23 @@ async function main() {
     // Server-wide domain blocks, read by the Pod provider (starter packs drop accounts on blocked domains).
     if (config.sidecarToken) {
       registerServerDomainBlockRoute(app, { sidecarToken: config.sidecarToken, getStore: () => mrfAdminStore, logger });
+      listsInForce = new ListsInForce({
+        blocks: () => federationBlockService,
+        words: () => (contentTermScreen ??= startContentTermScreen()),
+        store: () => mrfAdminStore,
+        logger,
+      });
+      registerListsInForceRoute(app, { sidecarToken: config.sidecarToken, lists: listsInForce });
+      listsInForce.start();
+      // What another server delivers straight to a Pod gets the checks of the inbound worker.
+      if (inboundWorker) {
+        const worker = inboundWorker;
+        registerInboundScreenRoute(app, {
+          sidecarToken: config.sidecarToken,
+          screen: (activity, actorUri, requestId) => worker.screenDelivered(activity, actorUri, requestId),
+          logger,
+        });
+      }
       // Starter packs written to the curator's own ATProto repo (list, list items, starterpack), called by the Pod
       // provider. ENABLE_STARTER_PACK_ATPROTO_SYNC=false answers every pack "skipped".
       registerStarterPackAtSyncRoute(app, {
@@ -3082,8 +3262,15 @@ async function main() {
             : null,
       });
       // Other people's starter packs and collections, read from their origin (called by the Memory API).
+      registerReferenceListOptOutRoute(app, {
+        sidecarToken: config.sidecarToken,
+        getOptOut: () => referenceListOptOut,
+        logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+      });
+      const packAppView = discoveryAppView(process.env, process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)");
       registerRemoteStarterPackRoute(app, {
         sidecarToken: config.sidecarToken,
+        getOriginals: () => originalAccounts,
         getReader: () => {
           const at = remotePackAt;
           const apFetch = remotePackApFetch;
@@ -3110,7 +3297,11 @@ async function main() {
               fetchProvenRecord: (did: string, collection: string, rkey: string) => at.fetchProvenRecord(did, collection, rkey),
               listOriginRecords: (did: string, collection: string, options: { cursor?: string; limit?: number }) =>
                 at.listOriginRecords(did, collection, options),
+              appView: packAppView,
             } : {}),
+            ...(packHandleResolver ? { resolveHandle: packHandleResolver } : {}),
+            shortLink: blueskyShortLink(process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)"),
+            ...(originalAccounts ? { originals: originalAccounts.originals.bind(originalAccounts) } : {}),
             logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
           });
         },
@@ -3202,6 +3393,12 @@ async function main() {
         return { traffic: await meter.read() };
       });
     }
+
+    // Whose uploads the files on the CDN are. ATProto starts later, so the route reads it when called.
+    registerBlobHolderAdminRoute(app, {
+      source: () => blobHolderSource,
+      isAuthorized: (request) => hasAdminToken(request, config.mrfAdminToken),
+    });
 
     // Content-term report (what each term caught or would catch). The screen may start later (ATProto
     // ingestion without the ActivityPub workers), so the route reads it when called.
@@ -3452,6 +3649,22 @@ async function main() {
         reply,
         `/${username}/inbox`,
       );
+    });
+
+    // What someone has up in Stories now, for their profile. The Pod asks.
+    app.post("/internal/stories/of", async (request, reply) => {
+      if (!bearerTokenMatches(request.headers["authorization"], config.sidecarToken)) return reply.status(401).send({ error: "unauthorized" });
+      let did: unknown;
+      try {
+        did = ((typeof request.body === "string" ? JSON.parse(request.body) : request.body) as { did?: unknown } | null)?.did;
+      } catch {
+        did = null;
+      }
+      if (typeof did !== "string" || !/^did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.%:-]{1,253})$/u.test(did)) {
+        return reply.status(400).send({ error: "invalid-request" });
+      }
+      const found = await stories?.ofAccount(did);
+      return found ? reply.send({ stories: found }) : reply.status(503).send({ error: "unavailable" });
     });
 
     // ── Provider actor well-known paths ────────────────────────────────────────
@@ -3955,8 +4168,8 @@ async function main() {
           redisCache: atRedis,
           redisCacheTtlSeconds: config.didDocCacheTtlSeconds,
         });
-        feedAtMediaResolvers.pdsEndpoint = async (did: string) =>
-          (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.pdsEndpoint ?? null;
+        feedAtMediaResolvers.pdsEndpointNow = async (did: string) => (await observedAtIdentityResolver.resolveDocument(did)).pdsEndpoint ?? null;
+        feedAtMediaResolvers.pdsEndpoint = async (did: string) => (await feedAtMediaResolvers.pdsEndpointNow?.(did).catch(() => null)) ?? null;
         // Reads for other people's starter packs, from each creator's own PDS (blocked PDS hosts never contacted).
         remotePackAt = new HttpAtSyncRebuilder({
           repoRegistry: new RedisAtprotoRepoRegistry(atRedis),
@@ -3965,6 +4178,7 @@ async function main() {
           maxAttempts: config.externalPdsMaxAttempts,
           isBlockedHost: (host) => queue ? queue.isDomainBlocked(host) : Promise.resolve(false),
         });
+        packHandleResolver = (handle) => observedAtIdentityResolver.resolveHandleToDid(handle);
         const atIdentityObservationService = new AtIdentityObservationService(
           observedAtIdentityStore,
           identityRepo,
@@ -4179,6 +4393,13 @@ async function main() {
           temporaryTtlSeconds: Number(process.env["AT_BLOB_TEMP_TTL_SECONDS"]) || undefined,
           ...(blobStore instanceof MediaPipelineAtBlobStore ? { janitor: blobStore } : {}),
         });
+        blobHolderSource = {
+          lifecycle: blobLifecycle,
+          webIdOf: async (did) => {
+            const binding = await identityRepo?.getByAtprotoDid(did);
+            return binding && !isExternalAtprotoBinding(binding) ? binding.webId : null;
+          },
+        };
         const blobSweepTimer = setInterval(() => {
           blobLifecycle.sweepExpiredTemporary().catch((error: unknown) => {
             logger.warn({ error: error instanceof Error ? error.message : String(error) }, "AT temporary blob sweep failed");
@@ -4208,7 +4429,7 @@ async function main() {
           const meta = await blobStore.getBlobMetadata(did, cid);
           const cdnUrl = meta && blobStore.publicUrl ? await blobStore.publicUrl(cid, meta.mimeType) : null;
           if (cdnUrl) return cdnUrl;
-          const origin = config.atOauthResourceServerOrigin;
+          const origin = binding.atprotoPdsEndpoint ?? config.atOauthResourceServerOrigin;
           if (!origin) return null;
           const url = new URL("/xrpc/com.atproto.sync.getBlob", origin);
           url.searchParams.set("did", did);
@@ -4269,8 +4490,19 @@ async function main() {
         // Starter packs and moderation lists look up remote members' Bridgy Fed accounts the same way (one cache).
         const listMemberBridgedResolver = new BridgedActorDidResolver({
           redis: atRedis,
-          resolveHandleToDid: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
+          userAgent: process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)",
+        });
+        originalAccounts = new OriginalAccounts({
+          appView: discoveryAppView(process.env, process.env["USER_AGENT"] || "Fedify-Sidecar/5.0 (ActivityPods)"),
           resolveDocument: (did) => observedAtIdentityResolver.resolveDocument(did),
+          readActor: async (url) => {
+            const read = await remotePackApFetch?.({ url, accept: "application/activity+json" });
+            if (read?.ok) return read.body as Record<string, unknown> | null;
+            if (read && read.status >= 400 && read.status < 500 && read.status !== 429) return null;
+            throw new Error("the actor could not be read");
+          },
+          bridged: listMemberBridgedResolver,
+          logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
         });
         moderationListAtSync = new ModerationListAtSync({
           redis: atRedis,
@@ -4291,7 +4523,17 @@ async function main() {
           avatars: new StarterPackAvatarResolver(bridgeRasterImageClient, blobUploadService, {
             warn: (message, meta) => logger.warn(meta || {}, message),
           }),
+          resolveHandle: (handle) => observedAtIdentityResolver.resolveHandleToDid(handle),
           logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+        });
+        referenceListOptOut = new ReferenceListOptOut({
+          identityRepo,
+          commitWriter: repoCommitService,
+          podRepo,
+          fetchProvenRecord: (did, collection, rkey) => remotePackAt!.fetchProvenRecord(did, collection, rkey),
+          noted: async (pack, did, left) => {
+            if (remotePackCache) await noteListLeft(remotePackCache, pack, did, left);
+          },
         });
 
         const projectionWorker = new DefaultAtProjectionWorker(
@@ -4820,6 +5062,25 @@ async function main() {
             : null;
           const localDids = identityRepo ? new IdentityBindingLocalAtDidDirectory(identityRepo) : null;
           const isLocalDid = localDids ? async (did: string) => (await localDids.localDidStatus(did)) !== null : undefined;
+          const ownActionPublisher = ownPublishing && config.enableOwnAtActionsToFediverse
+            ? new OwnActionPublisher({ ...ownPublishing, actions: ownActions })
+            : undefined;
+          // The posts an account that moves here brings along. OLD_POSTS_TO_FEDIVERSE=false turns it off.
+          if (ownPublishing && identityRepo && process.env["OLD_POSTS_TO_FEDIVERSE"] !== "false") {
+            const bindings = identityRepo;
+            oldPostsPublisher = new OldPostsPublisher({
+              redis: atRedis,
+              repo: podRepo,
+              publishing: ownPublishing,
+              ...(ownActionPublisher ? { profile: ownActionPublisher } : {}),
+              didOf: async (canonicalAccountId) =>
+                (await bindings.getByCanonicalAccountId(canonicalAccountId))?.atprotoDid ?? null,
+              logger: {
+                info: (message, meta) => logger.info(meta || {}, message),
+                warn: (message, meta) => logger.warn(meta || {}, message),
+              },
+            });
+          }
           protocolBridgeRuntime = new ProtocolBridgeRuntime({
             config: {
               brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
@@ -4872,9 +5133,7 @@ async function main() {
             atSubjectIndex: new RedisAtSubjectIndex(atRedis, { ...(isLocalDid ? { isLocalDid } : {}) }),
             ...(isLocalDid ? { isLocalDid } : {}),
             ownPosts: ownPublishing ? new OwnPostPublisher(ownPublishing) : undefined,
-            ownActions: ownPublishing && config.enableOwnAtActionsToFediverse
-              ? new OwnActionPublisher({ ...ownPublishing, actions: ownActions })
-              : undefined,
+            ownActions: ownActionPublisher,
             canonicalNotificationConsumer,
             // Off with ENABLE_CANONICAL_EVENT_LOG or ENABLE_CANONICAL_NOTIFICATIONS=false.
             canonicalPublisher: canonicalNotificationConsumer ? canonicalPublisher : undefined,
@@ -4918,6 +5177,8 @@ async function main() {
             refreshStore: oauthRefreshStore,
             grantStore: oauthGrantStore,
             nonceStore: oauthNonceStore,
+            // A password reset or change signs OAuth apps out too, not only password sessions.
+            ...(sessionRevocationStore ? { revocationStore: sessionRevocationStore } : {}),
             scopeExpander: new OAuthScopeExpander({
               resolveDidDocument: async (did) =>
                 (await observedAtIdentityResolver.resolveDocument(did).catch(() => null))?.didDocument ?? null,
@@ -4933,6 +5194,7 @@ async function main() {
             keyManager: oauthKeyManager,
             dpopVerifier,
             nonceFactory: () => oauthAuthorizationServer.mintDpopNonce(),
+            ...(sessionRevocationStore ? { revocationStore: sessionRevocationStore } : {}),
           });
 
           oauthTokenVerifier = localOauthTokenVerifier;
@@ -5033,6 +5295,17 @@ async function main() {
           token: process.env['ACTIVITYPODS_TOKEN'] ?? '',
           uploads: blobUploadService,
           getIdentity: async (canonicalAccountId) => identityRepo ? identityRepo.getByCanonicalAccountId(canonicalAccountId) : null,
+          logger: { error: (meta, message) => logger.error(meta, message) },
+        });
+
+        // The pictures, videos and preferences of an account that moves here from another server, sent by its Pod.
+        registerAtMoveInRoutes(app, {
+          token: process.env['ACTIVITYPODS_TOKEN'] ?? '',
+          blobs: blobLifecycle,
+          preferences: atPreferencesService,
+          repoStatus: (did) => podRepo.getRepoStatus(did),
+          maxBlobBytes: AT_BLOB_MAX_BYTES,
+          addOldPosts: async (canonicalAccountId, options) => oldPostsPublisher?.add(canonicalAccountId, options),
           logger: { error: (meta, message) => logger.error(meta, message) },
         });
 
@@ -5259,6 +5532,12 @@ async function main() {
                     : {}),
                 })),
               }),
+          // Reports made in the Bluesky app, and Paper's reports about Bluesky
+          // accounts and posts: passed on to the labeler they are for.
+          // On by default; AT_REPORT_PROXY_ENABLED=false turns it off.
+          ...(process.env["AT_REPORT_PROXY_ENABLED"] === "false"
+            ? {}
+            : { reportProxy: createReportProxy({ signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req) }) }),
           // The Bluesky app's reads (timeline, threads, profiles, search,
           // notifications): app.bsky.* goes to Bluesky's AppView with a
           // service-auth token, as a PDS does. Preferences, mutes and bookmarks
@@ -5573,6 +5852,13 @@ async function main() {
                   };
                 relayLinks?.counts.start();
                 relayLinks?.posts.start();
+                const packOptOuts = process.env["ACTIVITYPODS_URL"] && process.env["ACTIVITYPODS_TOKEN"]
+                  ? new PackOptOutObserver({
+                    getSync: () => starterPackAtSync,
+                    tellPod: packLeftNotifier(process.env["ACTIVITYPODS_URL"], process.env["ACTIVITYPODS_TOKEN"]),
+                    logger: { warn: (message, meta) => logger.warn(meta || {}, message) },
+                  })
+                  : null;
                 const externalIngressBootstrap = buildAtExternalFirehoseBootstrap({
                   runtimeConfig: {
                     brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092")
@@ -5638,7 +5924,16 @@ async function main() {
                   postCounts: relayPostCounts,
                   tagPosts: relayTagPosts,
                   feedCounts: relayFeedCounts,
-                  links: relayLinks,
+                  // Finding packs people link to doesn't depend on counting links for Trending.
+                  links: relayLinks || packLinks ? {
+                    counts: {
+                      observe: (did, blocks) => {
+                        relayLinks?.counts.observe(did, blocks);
+                        packLinks?.observeBlocks(blocks);
+                      },
+                    },
+                    posts: { observe: (did, blocks, ops) => relayLinks?.posts.observe(did, blocks, ops) },
+                  } : undefined,
                   // AT_INGRESS_PREFILTER=false queues every relay frame again and filters afterwards.
                   prefilter: !/^(false|off|0|no)$/i.test(process.env["AT_INGRESS_PREFILTER"] ?? ""),
                   // AT_RELAY_SINGLE=false listens to every configured relay at once instead of one with backups.
@@ -5646,15 +5941,17 @@ async function main() {
                   relayIdleMs: envPositiveInt("AT_RELAY_IDLE_SECONDS", 60) * 1000,
                   conversationRecheck,
                   commitObserver: {
-                    observeVerifiedCommit: (commit) =>
-                      atBlockRelations.observe({
+                    observeVerifiedCommit: (commit) => {
+                      void packOptOuts?.observe(commit);
+                      return atBlockRelations.observe({
                         repoDid: commit.did,
                         operation: commit.operation,
                         collection: commit.collection,
                         rkey: commit.rkey,
                         record: commit.record,
                         source: "network",
-                      }),
+                      });
+                    },
                   },
                 });
 
@@ -5720,6 +6017,29 @@ async function main() {
               }
             }
 
+            if (stories) {
+              const storyConsumer = (name: string, topic: string, select: typeof storyEventsOf) => new AtIngressToMemory({
+                brokers: (process.env["REDPANDA_BROKERS"] || "localhost:9092").split(",").map((broker) => broker.trim()).filter(Boolean),
+                clientId: process.env["REDPANDA_CLIENT_ID"] || "fedify-sidecar",
+                groupId: `fedify-${name}-v1`,
+                topic,
+                url: "",
+                secret: "",
+                select,
+                forwarder: stories!,
+                to: { name: "the Pod", clientId: name },
+              }, { info: (message, meta) => logger.info(meta || {}, message), warn: (message, meta) => logger.warn(meta || {}, message) });
+              storyConsumers = [
+                storyConsumer("own-stories-to-pod", config.protocolBridgeAtCommitTopic, ownStoryEventsOf),
+                ...(atExternalFirehoseRuntime ? [storyConsumer("stories-to-pod", config.protocolBridgeAtVerifiedIngressTopic, storyEventsOf)] : []),
+              ];
+              for (const consumer of storyConsumers) {
+                consumer.start().catch((error) => logger.error("Stories are not passed on to the Pod: a consumer did not start", {
+                  error: error instanceof Error ? error.message : String(error),
+                }));
+              }
+            }
+
             // Outside accounts' posts reach Memory from at.ingress.v1; our own accounts' only stand in at.commit.v1.
             const memoryOwnAt = resolveMemoryAtWebhookConfig(process.env);
             if (memoryOwnAt.enabled && !/^(false|off|0|no)$/iu.test(process.env["MEMORY_OWN_AT_POSTS"]?.trim() ?? "")) {
@@ -5740,6 +6060,7 @@ async function main() {
 
             if (protocolBridgeRuntime) {
               await protocolBridgeRuntime.start();
+              oldPostsPublisher?.start();
 
               logger.info("Protocol bridge runtime enabled", {
                 enableApToAt: config.enableProtocolBridgeApToAt,
@@ -5941,6 +6262,7 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
 
     await atIngressToMemory?.stop();
     await ownAtPostsToMemory?.stop();
+    await Promise.all(storyConsumers.map((consumer) => consumer.stop()));
     await samePostsToMemory?.stop();
     if (unifiedFeedBridge) {
       await unifiedFeedBridge.shutdown();
@@ -6009,6 +6331,7 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
       logger.info("External AT firehose runtime stopped");
     }
 
+    await oldPostsPublisher?.stop();
     if (protocolBridgeRuntime) {
       await protocolBridgeRuntime.stop();
       protocolBridgeRuntime = null;
@@ -6048,6 +6371,7 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
     }
 
     // After the workers that screen posts have stopped: write the last content-term counts.
+    listsInForce?.stop();
     if (contentTermScreen) {
       await contentTermScreen.stop();
       logger.info("Content term counts flushed");
@@ -6070,6 +6394,9 @@ async function shutdown(signal: ShutdownReason): Promise<void> {
       identityWarmupService = null;
       logger.info("Identity warmup service stopped");
     }
+
+    packLinks?.stop();
+    packLinks = null;
 
     if (searchIndexerRedis) {
       await searchIndexerRedis.quit().catch(() => searchIndexerRedis!.disconnect());

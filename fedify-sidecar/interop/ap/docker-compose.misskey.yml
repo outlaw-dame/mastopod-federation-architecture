@@ -1,6 +1,9 @@
+# The Misskey family: Misskey itself, and its forks Sharkey and Catodon, which keep its database, API and
+# federation code. A lane picks the fork with MISSKEY_IMAGE, MISSKEY_HOME (where the image keeps its .config and
+# files), MISSKEY_DB_IMAGE and MISSKEY_HOST (prepare-misskey-config.sh); the defaults are Misskey's.
 services:
   misskey-db:
-    image: postgres:18-alpine@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2
+    image: ${MISSKEY_DB_IMAGE:-postgres:18-alpine@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2}
     environment:
       POSTGRES_DB: misskey
       POSTGRES_USER: misskey
@@ -31,20 +34,20 @@ services:
       - ap-interop
 
   misskey-config-init:
-    image: misskey/misskey:2026.7.0@sha256:2fd5c68fb02a354979caeb37560e0dea50d8a84b78a7b0d769e4e9cf426a4b68
+    image: ${MISSKEY_IMAGE:-misskey/misskey:2026.7.0@sha256:2fd5c68fb02a354979caeb37560e0dea50d8a84b78a7b0d769e4e9cf426a4b68}
     user: "0:0"
     entrypoint: ["/bin/sh", "-eu", "-c"]
     command:
       - |
         cp /source/default.yml /target/default.yml
-        chown misskey:misskey /target/default.yml
+        chown 991:991 /target/default.yml
         chmod 0600 /target/default.yml
     volumes:
       - ./runtime/misskey/default.yml:/source/default.yml:ro
       - ap_interop_misskey_config:/target
 
   misskey-app:
-    image: misskey/misskey:2026.7.0@sha256:2fd5c68fb02a354979caeb37560e0dea50d8a84b78a7b0d769e4e9cf426a4b68
+    image: ${MISSKEY_IMAGE:-misskey/misskey:2026.7.0@sha256:2fd5c68fb02a354979caeb37560e0dea50d8a84b78a7b0d769e4e9cf426a4b68}
     depends_on:
       misskey-db:
         condition: service_healthy
@@ -61,9 +64,9 @@ services:
       retries: 30
       start_period: 60s
     volumes:
-      - ap_interop_misskey_config:/misskey/.config:ro
+      - ap_interop_misskey_config:${MISSKEY_HOME:-/misskey}/.config:ro
       - ./runtime/certs:/interop/runtime/certs:ro
-      - ap_interop_misskey_files:/misskey/files
+      - ap_interop_misskey_files:${MISSKEY_HOME:-/misskey}/files
     networks:
       - ap-interop
 

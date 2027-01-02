@@ -71,6 +71,9 @@ function setup(opts: {
   memoryWebhookUrl?: string;
   backfill?: boolean;
   threadKey?: string;
+  backfillResult?: { threadKey: string; incomplete?: boolean; truncated?: boolean; skippedCooldown?: boolean; cooldownRetrySeconds?: number };
+  unaddressedPacks?: { observe: (activity: any, actor: string) => Promise<void> };
+  stories?: { receive: (activity: any, actor: string) => Promise<{ success: boolean; error?: string } | null> };
 } = {}) {
   const blocked = new Set(opts.blockedDomains ?? []);
   const queue = {
@@ -92,7 +95,7 @@ function setup(opts: {
   const conversationBackfillService = {
     trigger: vi.fn(async (input: ConversationBackfillTrigger, sink: ConversationBackfillSink) => {
       triggers.push({ input, sink });
-      return opts.threadKey ? { threadKey: opts.threadKey } : null;
+      return opts.backfillResult ?? (opts.threadKey ? { threadKey: opts.threadKey } : null);
     }),
     isLocal: (url: string) => new URL(url).hostname === "local.example",
   } as any;
@@ -113,6 +116,8 @@ function setup(opts: {
     ...(opts.backfill === false ? {} : { conversationBackfillService }),
     conversationRecheck,
     originConfirmFetch,
+    unaddressedPacks: opts.unaddressedPacks,
+    stories: opts.stories,
     ...(opts.memoryWebhookUrl
       ? { apRemoteWebhookUrl: opts.memoryWebhookUrl, apRemoteWebhookSecret: "s".repeat(48) }
       : {}),
@@ -196,6 +201,25 @@ describe("Inbound worker — conversation backfill", () => {
     await vi.waitFor(() => expect(ours.conversationRecheck.schedule).toHaveBeenCalledWith("ap", POST));
   });
 
+  it("defers transient and cooldown-skipped rechecks without retrying truncated page chains", async () => {
+    for (const [flags, retry] of [
+      [{ skippedCooldown: true, cooldownRetrySeconds: 900 }, true],
+      [{ incomplete: true, truncated: false }, true],
+      [{ incomplete: true, truncated: true }, false],
+      [{ incomplete: false, truncated: false }, false],
+    ] as const) {
+      const result = { threadKey: POST, ...flags };
+      const fixture = setup({ backfillResult: result });
+      const handler = fixture.conversationRecheck.register.mock.calls[0][1];
+      expect(await handler(POST)).toEqual("skippedCooldown" in flags
+        ? { kind: "thread-cooldown", retryAfterSeconds: 900 }
+        : retry ? null : result);
+    }
+    const fixture = setup({ backfillResult: { threadKey: POST, incomplete: true } });
+    fixture.worker.refreshConversation(POST);
+    await vi.waitFor(() => expect(fixture.conversationRecheck.scheduleSoon).toHaveBeenCalledWith("ap", POST));
+  });
+
   it("takes a deleted post out of search when Memory knows whose it was", async () => {
     let answer: unknown;
     const received: any[] = [];
@@ -269,6 +293,11 @@ describe("Inbound worker — conversation backfill", () => {
       expect(received[1]!.body).toMatchObject({ type: "Create", actor: AUTHOR, object: { id: POST } });
       expect(JSON.parse(String(received[0]!.headers["x-origin-counts"]))).toMatchObject(counts);
       expect(redpanda.publishToStream2).not.toHaveBeenCalled();
+      // Where a post was before its author moved here, both ways.
+      expect(received[0]!.headers["x-original-post"]).toBeUndefined();
+      const original = "https://old.example/users/alice/statuses/1";
+      for (const onlyIfKnown of [true, false]) expect(await worker.passOwnPost(note(), counts, { onlyIfKnown, original })).toBe(true);
+      expect(received.splice(2).map(({ headers }) => headers["x-original-post"])).toEqual([original, original]);
 
       expect(await worker.passOwnPost(note({ to: [`${AUTHOR}/followers`], cc: [] }), counts, { onlyIfKnown: true })).toBe(false);
       expect(received).toHaveLength(2);
@@ -390,5 +419,40 @@ describe("Inbound worker — origin reconciliation is confirmed by the origin", 
     const { worker, queue } = setup({ confirm: () => ({ ok: false, status: 410, reason: "remote-status" }) });
     await worker.run(envelope({ type: "Delete", id: "urn:d", actor: "https://evil.example/u/e", object: POST }, { trusted: false, headers }));
     expect(queue.moveToDlq).toHaveBeenCalledWith("inbound", expect.anything(), expect.stringContaining("cross-origin-actor"));
+  });
+});
+
+describe("collections announced without an audience", () => {
+  it("passes on what isn't public, and a failure there changes nothing", async () => {
+    const observe = vi.fn(async () => { throw new Error("down"); });
+    const { worker, queue } = setup({ unaddressedPacks: { observe } });
+    const add = { id: `${AUTHOR}#add/1`, type: "Add", actor: AUTHOR, object: { id: "https://origin.example/c/1", type: "FeaturedCollection" } };
+    await worker.run(envelope(add));
+    expect(observe).toHaveBeenCalledWith(expect.objectContaining({ type: "Add" }), AUTHOR);
+    expect(queue.ack).toHaveBeenCalled();
+    await worker.run(envelope({ ...add, id: `${AUTHOR}#add/2`, to: [PUBLIC] }));
+    expect(observe).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("stories announced by other servers", () => {
+  const add = { id: `${AUTHOR}#story/1`, type: "Add", actor: AUTHOR, object: { id: "https://origin.example/s/1", type: "Story" } };
+
+  it("go to the Pod once instead of into inboxes, and anything else goes the usual way", async () => {
+    const receive = vi.fn(async (activity: any) => (activity.object?.type === "Story" ? { success: true } : null));
+    const { worker, queue, bridge } = setup({ stories: { receive } });
+    await worker.run(envelope(add));
+    expect(receive).toHaveBeenCalledWith(expect.objectContaining({ type: "Add" }), AUTHOR);
+    expect(bridge.forwardInboundActivity).not.toHaveBeenCalled();
+    expect(queue.ack).toHaveBeenCalledOnce();
+    await worker.run(envelope({ id: `${POST}/activity`, type: "Create", actor: AUTHOR, to: [PUBLIC], object: note() }));
+    expect(bridge.forwardInboundActivity).toHaveBeenCalledOnce();
+  });
+
+  it("are tried again when the Pod or the story's server doesn't answer", async () => {
+    const { worker, queue, bridge } = setup({ stories: { receive: async () => ({ success: false, error: "down" }) } });
+    await worker.run(envelope(add));
+    expect(bridge.forwardInboundActivity).not.toHaveBeenCalled();
+    expect(queue.enqueueInbound).toHaveBeenCalledOnce();
   });
 });
