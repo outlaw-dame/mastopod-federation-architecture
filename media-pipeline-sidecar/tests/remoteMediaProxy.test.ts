@@ -552,7 +552,8 @@ test('says what the visual review found in a file that is here, and fetches the 
   const before = await queued();
   assert.deepEqual(await ask(), expected);
   assert.equal(await queued(), before);
-  assert.deepEqual(await ask(true), expected);
-  assert.deepEqual(await ask(true), expected);
+  // Far more often than the remote host's limit allows fetches: waiting for one takes nothing from it.
+  for (let asked = 0; asked < 70; asked += 1) assert.deepEqual(await ask(true), expected);
   assert.equal(await queued(), before + 1, 'one fetch, however often it is asked for');
+  assert.equal(await remote.admitFetch('https://review.example/other.jpg', { perHostPerMinute: 2, perMinute: 1_000_000 }), 'ok');
 });

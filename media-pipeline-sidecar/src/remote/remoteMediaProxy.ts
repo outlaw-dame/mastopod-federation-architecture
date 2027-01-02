@@ -552,8 +552,10 @@ async function remoteFile(sourceUrl: string, isVideo: boolean, fetchNow: boolean
         ...(asset.visualReview ? { visualReview: asset.visualReview } : {})
       };
     }
-    if (await remote.recentlyFailed(sourceUrl)) return { state: 'failed' };
-    return fetchNow && !(await startRemoteFetch(remote, sourceUrl, { refetch: false })) ? { state: 'failed' } : {};
+    if ((await remote.recentlyFailed(sourceUrl)) || (await remote.isBlocked(sourceUrl, entry?.sha256))) return { state: 'failed' };
+    // Asked again and again while it is on its way: only the first counts against the remote host's limit.
+    if (fetchNow && !(await remote.isFetching(sourceUrl))) await startRemoteFetch(remote, sourceUrl, { refetch: false });
+    return {};
   } catch {
     return {}; // the link matters more
   }

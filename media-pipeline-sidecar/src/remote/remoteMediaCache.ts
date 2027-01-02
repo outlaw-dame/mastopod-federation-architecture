@@ -245,6 +245,11 @@ export class RemoteMediaCache {
     return result === 'OK';
   }
 
+  /** Whether a fetch of it was started and hasn't ended. */
+  async isFetching(sourceUrl: string): Promise<boolean> {
+    return (await this.store.get(this.key('fetching', remoteSourceId(sourceUrl)))) !== null;
+  }
+
   /** Keep a remote-source fetch claim through a durable retry cooldown.
    * Existing claims may only be lengthened (Redis/Valkey EXPIRE GT); a
    * concurrently acquired claim is never overwritten. */
