@@ -38,6 +38,8 @@ const MAX_WAITING_REQUESTS = 64;
 /** How long a video stays wanted after its reader was last seen waiting, and after the time they were told to ask again. */
 const WANTED_WHILE_WAITING_SECONDS = 10;
 const WANTED_UNTIL_ASKED_AGAIN_SECONDS = 25;
+/** How long a file stays wanted after an app last asked what is in it: it asks several times a second while it waits. */
+const WANTED_WHILE_CHECKED_SECONDS = 5;
 /** As long as a fetch claim lasts. */
 const WANTED_ANYWAY_SECONDS = 600;
 let waitingRequests = 0;
@@ -263,9 +265,14 @@ async function startPinnedFetch(remote: RemoteMediaCache, sourceUrl: string): Pr
 /**
  * Starts a fetch of a remote source under the view limits. With `refetch`, a
  * source that is already cached is fetched again (its copy stays served until
- * the new one is recorded); without it, a cached source is left alone.
+ * the new one is recorded); without it, a cached source is left alone. With
+ * `onlyIfWanted`, it is given up when nobody asks for it any more.
  */
-async function startRemoteFetch(remote: RemoteMediaCache, sourceUrl: string, { refetch }: { refetch: boolean }): Promise<boolean> {
+async function startRemoteFetch(
+  remote: RemoteMediaCache,
+  sourceUrl: string,
+  { refetch, onlyIfWanted = false }: { refetch: boolean; onlyIfWanted?: boolean }
+): Promise<boolean> {
   const entry = await remote.lookup(sourceUrl);
   if (!refetch && entry && (await loadAsset(entry.sha256))) return false;
   if (await remote.isBlocked(sourceUrl, entry?.sha256)) return false;
@@ -276,9 +283,10 @@ async function startRemoteFetch(remote: RemoteMediaCache, sourceUrl: string, { r
   });
   if (admission !== 'ok') return false;
   // Also when a view started it already, whose reader may not stay.
-  await remote.keepWanted(sourceUrl, WANTED_ANYWAY_SECONDS);
+  await remote.keepWanted(sourceUrl, onlyIfWanted ? WANTED_WHILE_CHECKED_SECONDS : WANTED_ANYWAY_SECONDS);
   if (!(await remote.claimFetch(sourceUrl))) return true;
   await enqueue(MediaStreams.FETCH, {
+    ...(onlyIfWanted ? { onlyIfWanted: 'true' } : {}),
     sourceUrl,
     ownerId: `${REMOTE_OWNER_PREFIX}${new URL(sourceUrl).host}`,
     visibility: 'public',
@@ -291,8 +299,8 @@ async function startRemoteFetch(remote: RemoteMediaCache, sourceUrl: string, { r
 }
 
 /**
- * Whether to leave out a remote video that a view asked for, because its reader is gone: they swiped past it, and
- * preparing it would only keep those behind it in the queue waiting. The next view starts it again.
+ * Whether to leave out a remote file that a view or an app's check asked for, because nobody waits for it any more:
+ * they swiped past it, and getting it would only keep those behind it in the queue waiting. The next one starts it again.
  */
 export async function leaveOutUnwanted(message: Record<string, string>): Promise<boolean> {
   if (message.onlyIfWanted !== 'true' || !message.sourceUrl || !isRemoteOwner(message.ownerId)) return false;
@@ -604,8 +612,8 @@ async function remoteFile(sourceUrl: string, isVideo: boolean, fetchNow: boolean
     // Asked again and again while it is on its way: only the first counts against the remote host's limit.
     if (fetchNow) {
       // First, so that one being given up just now is either kept or seen to be gone.
-      await remote.keepWanted(sourceUrl, WANTED_ANYWAY_SECONDS);
-      if (!(await remote.isFetching(sourceUrl))) await startRemoteFetch(remote, sourceUrl, { refetch: false });
+      await remote.keepWanted(sourceUrl, WANTED_WHILE_CHECKED_SECONDS);
+      if (!(await remote.isFetching(sourceUrl))) await startRemoteFetch(remote, sourceUrl, { refetch: false, onlyIfWanted: true });
     }
     return {};
   } catch {

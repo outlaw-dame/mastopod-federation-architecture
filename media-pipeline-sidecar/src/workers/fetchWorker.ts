@@ -15,7 +15,7 @@ import { MediaPipelineError, NonRetryableMediaPipelineError, isLikelyTransientEr
 import { cleanupWorkerScratchDir, createWorkerScratchDir } from '../utils/tempFiles';
 import { fetchMediaResponseOnce } from '../utils/remoteFetchRetry';
 import { normalizeVisibility, privateStoreEnabled } from '../storage/mediaObjectLayout';
-import { isRemoteOwner, remoteMediaCache } from '../remote/remoteMediaProxy';
+import { isRemoteOwner, leaveOutUnwanted, remoteMediaCache } from '../remote/remoteMediaProxy';
 import { mediaFederationBlocks } from '../remote/federationBlocks';
 import { sha256File } from '../utils/digest';
 import { inspectGif } from '../processing/gifVideo';
@@ -42,6 +42,12 @@ runSecureWorker({
     let scratchDir: string | undefined;
 
     try {
+      // Checked when its turn comes, as it may have waited behind others.
+      if (await leaveOutUnwanted(message)) {
+        logger.info({ traceId: message.traceId || null }, 'fetch-worker-left-out-unwanted');
+        return;
+      }
+
       let resolvedSourceUrl = normalizeSourceUrl(message.sourceUrl);
       let serializedSignals = '[]';
       let trustedPodSourceUsed = false;
