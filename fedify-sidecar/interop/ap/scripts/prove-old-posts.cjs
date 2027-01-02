@@ -273,23 +273,25 @@ async function runOldPosts({ step, needs, state, pod, remote, marker, until, pod
  * the server's follower goes with the move, and the one follower here is the very account it moves to.
  */
 async function runMoveOut({ step, needs, state, remote, until, webId, serverHandle }) {
-  if (!remote.movedTo || !needs('podAccount', 'owner', 'oldAccount')) return;
+  if (!remote.movedTo || !needs('owner', 'oldAccount')) return;
   await step('pod-account-moves-out', async () => {
     const move = (way, body) => podRequest('POST', `/api/fediverse-move/${way}`, { token: state.owner, body });
-    const followed = await remote.following(state.podAccount);
+    // Mastodon keeps a new record of an account whose address changed (prove-own-domain.cjs): ask which one it is now.
+    const account = await remote.resolveAccount(webId);
+    const followed = await remote.following(account);
     const moved = await move('move', { target: serverHandle });
     if (moved.status !== 200) throw new Error(`HTTP ${moved.status} ${moved.bytes.toString('utf8').slice(0, 300)}`);
     // Mastodon shows where the account went; GoToSocial takes its followers along and says nothing.
     const seen = await until('the server acts on the move', async () => {
-      const shown = await remote.movedTo(state.podAccount);
+      const shown = await remote.movedTo(account);
       if (shown) return { shown };
-      return followed && !(await remote.following(state.podAccount)) ? { followerMoved: true } : null;
+      return followed && !(await remote.following(account)) ? { followerMoved: true } : null;
     });
     const actor = (await podRequest('GET', webId, { accept: AP_ACCEPT })).json;
     if (idOf(actor?.movedTo) !== state.oldAccount) throw new Error(`the Pod says it moved to ${JSON.stringify(actor?.movedTo)}`);
     const back = await move('move/cancel', {});
     if (back.status !== 200) throw new Error(`calling it off: HTTP ${back.status} ${back.bytes.toString('utf8').slice(0, 300)}`);
-    await until('the server takes the move back', async () => (await remote.movedTo(state.podAccount)) === null);
+    await until('the server takes the move back', async () => (await remote.movedTo(account)) === null);
     return seen;
   });
 }
