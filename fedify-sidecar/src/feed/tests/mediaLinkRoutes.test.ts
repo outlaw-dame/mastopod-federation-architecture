@@ -37,7 +37,7 @@ describe("POST /internal/media/links", () => {
     expect(response.statusCode).toBe(200);
     expect(response.json().items).toEqual([
       { url: "https://remote.example/a.jpg", account: AUTHOR, link: expect.stringMatching(/^https:\/\/media\.example\/media\/proxy\//) },
-      { url: "https://pod.example/alice/file.webp", account: "https://pod.example/alice", link: "https://pod.example/alice/file.webp" },
+      { url: "https://pod.example/alice/file.webp", account: "https://pod.example/alice", link: "https://pod.example/alice/file.webp", state: "ready" },
     ]);
     expect(JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body))).toEqual({ items: [{ url: "https://remote.example/a.jpg", account: AUTHOR }] });
   });
@@ -73,6 +73,42 @@ describe("POST /internal/media/links", () => {
     now += 61_000;
     expect(await ask()).toEqual(["gif", "video"]);
     expect(await ask()).toEqual(["gif", "video"]);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("says what the visual review finds in a file once it is here, and has missing files fetched only when asked", async () => {
+    let review: Record<string, unknown> = {};
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const { items } = JSON.parse(String(init?.body)) as { items: Array<{ url: string }> };
+      return Response.json({ items: items.map(({ url }) => ({ url, link: "https://media.example/media/proxy/x", ...(review[url] ?? {}) as object })) });
+    });
+    const app = Fastify();
+    registerMediaLinkRoute(app, {
+      token: "secret",
+      linker: new FeedMediaLinker({ localOrigins: [], pipelineBaseUrl: "http://pipeline", pipelineToken: "token", fetchImpl: fetchImpl as unknown as typeof fetch }),
+    });
+    const names = ["nude", "gore", "plain", "gone", "unreviewed"];
+    const url = (name: string) => `https://remote.example/${name}.jpg`;
+    const ask = async (fetch?: boolean) => (await app.inject({
+      method: "POST", url: "/internal/media/links", headers: { authorization: "Bearer secret" },
+      payload: { items: names.map(name => ({ url: url(name) })), ...(fetch ? { fetch } : {}) },
+    })).json().items.map((item: { state?: string; sensitive?: string }) => [item.state, item.sensitive]);
+
+    expect(await ask()).toEqual(names.map(() => [undefined, undefined]));
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body))).not.toHaveProperty("fetch");
+    review = {
+      [url("nude")]: { state: "ready", visualReview: { nsfw: 0.91, nsfl: 0.02 } },
+      [url("gore")]: { state: "ready", visualReview: { nsfw: 0.85, nsfl: 0.9 } },
+      [url("plain")]: { state: "ready", visualReview: { nsfw: 0.79, nsfl: 0 } },
+      [url("gone")]: { state: "failed" },
+      [url("unreviewed")]: { state: "ready" },
+    };
+    const found = [["ready", "nudity"], ["ready", "graphic"], ["ready", undefined], ["failed", undefined], ["ready", undefined]];
+    // Not asked about again so soon, unless they are to be fetched.
+    expect(await ask()).toEqual(names.map(() => [undefined, undefined]));
+    expect(await ask(true)).toEqual(found);
+    expect(JSON.parse(String(fetchImpl.mock.calls[1]![1]?.body))).toMatchObject({ fetch: true });
+    expect(await ask()).toEqual(found);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 

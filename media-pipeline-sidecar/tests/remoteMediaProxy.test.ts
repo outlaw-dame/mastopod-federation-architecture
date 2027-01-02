@@ -519,3 +519,41 @@ test('a video link says how to show it once the file is here, and nothing before
   assert.deepEqual(items.map((item) => item.presentation), ['gif', 'video', undefined, undefined]);
   assert.ok(items.every((item) => item.link.startsWith('https://media.example/media/proxy/')));
 });
+
+test('says what the visual review found in a file that is here, and fetches the others only when asked', async (t) => {
+  if (!redisUp) return t.skip('no Redis');
+  const { remoteMediaCache } = await import('../src/remote/remoteMediaProxy.ts');
+  const { saveAsset } = await import('../src/storage/assetStore.ts');
+  const { redis } = await import('../src/queue/redisClient.ts');
+  const { MediaStreams } = await import('../src/contracts/MediaStreams.ts');
+  const remote = await remoteMediaCache();
+  const sha = '7'.repeat(64);
+  const at = (name: string) => `https://review.example/${name}.jpg`;
+  const asset = {
+    assetId: sha, ownerId: 'remote:review.example', ownerIds: ['remote:review.example'], sha256: sha, mimeType: 'image/webp', size: 10,
+    canonicalUrl: `https://media.example/${sha}.webp`, visibility: 'public' as const, variants: { original: `https://media.example/${sha}.webp` },
+    createdAt: new Date().toISOString()
+  };
+  await saveAsset({ ...asset, visualReview: { nsfw: 0.91, nsfl: 0.02 } });
+  // The same bytes again, this time without a review: what was found stays.
+  await saveAsset(asset);
+  await remote.record(at('here'), sha, 'image/webp');
+  await remote.markFailed(at('gone'), 60);
+  const ask = async (fetchNow?: boolean) => {
+    const response = await fetch(`${baseUrl}/internal/remote-media/links`, {
+      method: 'POST', headers: { authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ items: ['here', 'gone', 'missing'].map((name) => ({ url: at(name) })), ...(fetchNow ? { fetch: true } : {}) })
+    });
+    const { items } = await response.json() as { items: Array<{ url: string; link: string }> };
+    return items.map(({ url: _url, link: _link, ...rest }) => rest);
+  };
+  const expected = [{ state: 'ready', visualReview: { nsfw: 0.91, nsfl: 0.02 } }, { state: 'failed' }, {}];
+  const queued = () => redis.xLen(MediaStreams.FETCH);
+  const before = await queued();
+  assert.deepEqual(await ask(), expected);
+  assert.equal(await queued(), before);
+  // Far more often than the remote host's limit allows fetches: waiting for one takes nothing from it.
+  for (let asked = 0; asked < 70; asked += 1) assert.deepEqual(await ask(true), expected);
+  assert.equal(await queued(), before + 1, 'one fetch, however often it is asked for');
+  assert.equal(await remote.admitFetch('https://review.example/other.jpg', { perHostPerMinute: 2, perMinute: 1_000_000 }), 'ok');
+});

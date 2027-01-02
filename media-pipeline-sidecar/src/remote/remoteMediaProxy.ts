@@ -2,7 +2,7 @@ import { mediaFederationBlocks } from './federationBlocks';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { config } from '../config/config';
-import type { CanonicalAsset } from '../contracts/CanonicalAsset';
+import type { CanonicalAsset, VisualReviewScores } from '../contracts/CanonicalAsset';
 import { MediaStreams } from '../contracts/MediaStreams';
 import { logger } from '../logger';
 import { enqueue } from '../queue/producer';
@@ -308,6 +308,10 @@ function send(response: ServerResponse, status: number, headers: Record<string, 
  *                                        -> {"links": {url: proxyUrl}} or {"items": [{url, account?, link}]}
  *                                        An item with "kind": "video" whose file is already here also gets
  *                                        "presentation": "gif" (short and silent: show it as a GIF) or "video".
+ *                                        "state": "ready" once the file is here, with the visual review's
+ *                                        scores ("visualReview": {nsfw, nsfl}) when it was reviewed; "failed"
+ *                                        when it won't come for now; absent while it isn't here. With
+ *                                        "fetch": true beside items, files that aren't here are fetched now.
  *   POST /internal/remote-media/block    {"sourceUrl"?, "sha256"?, "reason"}
  *   POST /internal/remote-media/unblock  {"sourceUrl"?, "sha256"?}
  *   POST /internal/remote-media/block-account    {"accounts": [...], "reason"}  (suspension)
@@ -372,8 +376,8 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
         const accountValue = typeof account === 'string' ? account : undefined;
         const signed = sign(source, accountValue);
         if (!signed) return null;
-        const presentation = kind === 'video' && signed !== source ? await remotePresentation(source) : null;
-        return { url: source, ...(accountValue ? { account: accountValue } : {}), link: signed, ...(presentation ? { presentation } : {}) };
+        const known = signed !== source ? await remoteFile(source, kind === 'video', body.fetch === true) : { state: 'ready' as const };
+        return { url: source, ...(accountValue ? { account: accountValue } : {}), link: signed, ...known };
       }));
       sendJson(response, 200, { items: items.filter((item) => item !== null) });
       return true;
@@ -529,15 +533,31 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
   }
 }
 
-/** How to show a remote video; null until the pipeline has fetched it, and when that can't be read. */
-async function remotePresentation(sourceUrl: string): Promise<'gif' | 'video' | null> {
+interface RemoteFile {
+  presentation?: 'gif' | 'video';
+  state?: 'ready' | 'failed';
+  visualReview?: VisualReviewScores;
+}
+
+/** What is known of a remote file: how a video is shown, whether it is here, and what the visual review found in it. */
+async function remoteFile(sourceUrl: string, isVideo: boolean, fetchNow: boolean): Promise<RemoteFile> {
   try {
-    const entry = await (await remoteMediaCache()).lookup(sourceUrl);
+    const remote = await remoteMediaCache();
+    const entry = await remote.lookup(sourceUrl);
     const asset = entry ? await loadAsset(entry.sha256) : null;
-    if (!asset) return null;
-    return asset.presentation === 'gif' ? 'gif' : 'video';
+    if (asset) {
+      return {
+        ...(isVideo ? { presentation: asset.presentation === 'gif' ? 'gif' as const : 'video' as const } : {}),
+        state: 'ready',
+        ...(asset.visualReview ? { visualReview: asset.visualReview } : {})
+      };
+    }
+    if ((await remote.recentlyFailed(sourceUrl)) || (await remote.isBlocked(sourceUrl, entry?.sha256))) return { state: 'failed' };
+    // Asked again and again while it is on its way: only the first counts against the remote host's limit.
+    if (fetchNow && !(await remote.isFetching(sourceUrl))) await startRemoteFetch(remote, sourceUrl, { refetch: false });
+    return {};
   } catch {
-    return null; // the link matters more
+    return {}; // the link matters more
   }
 }
 
