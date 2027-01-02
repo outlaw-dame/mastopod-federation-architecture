@@ -599,7 +599,7 @@ test('a video whose reader went on is left out when its turn comes, and one stil
   const asked = await fetch(`${baseUrl}/internal/remote-media/links`, {
     method: 'POST',
     headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ items: [{ url: source, kind: 'video', fetch: true }] })
+    body: JSON.stringify({ items: [{ url: source, kind: 'video' }], fetch: true })
   });
   assert.equal(asked.status, 200);
   assert.ok((await readers()) > 500);
