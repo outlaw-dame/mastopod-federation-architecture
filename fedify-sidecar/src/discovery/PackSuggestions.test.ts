@@ -73,11 +73,15 @@ describe("pack suggestions", () => {
       photo(4, "Vermont photography", "Birds and trails. No NSFW please"),
     ]);
     expect((await service.suggest(["photography"], 10)).map((p) => p.name)).toEqual(["Vermont photography"]);
-    expect((await service.search("photography", 10)).map((p) => p.name)).toEqual(["Vermont photography"]);
+    expect((await service.search("photography", 10)).packs.map((p) => p.name)).toEqual(["Vermont photography"]);
     // The answer kept for one setting is never given for the other.
     expect(await service.suggest(["photography"], 10, true)).toHaveLength(4);
-    expect(await service.search("photography", 10, true)).toHaveLength(4);
-    expect(await service.search("photography", 10)).toHaveLength(1);
+    const all = await service.search("photography", 10, true);
+    expect(all.packs).toHaveLength(4);
+    expect(all.adultLeftOut).toBe(false);
+    const kept = await service.search("photography", 10);
+    expect(kept.packs).toHaveLength(1);
+    expect(kept.adultLeftOut).toBe(true);
   });
 
   it("gives a pack marked sensitive only when asked to, also when its server marked it since", async () => {
@@ -245,8 +249,8 @@ describe("pack search and packs whose maker's profile is silent", () => {
     const { service } = await setup([kit(1, "Rust game makers", { rust: 1, game: 1, makers: 1 }), kit(2, "Rust birds", { rust: 1, birds: 1 }), at], {
       appView: async () => ({ starterPacks: [{ uri: at.uri, creator: { did: "did:plc:a", handle: "a.example" }, listItemCount: 9 }] }),
     });
-    expect((await service.search("the Rust, game", 10)).map((p) => p.protocol).sort()).toEqual(["ap", "at"]);
-    expect(await service.search("of the", 10)).toEqual([]);
+    expect((await service.search("the Rust, game", 10)).packs.map((p) => p.protocol).sort()).toEqual(["ap", "at"]);
+    expect(await service.search("of the", 10)).toEqual({ packs: [], adultLeftOut: false });
   });
 
   it("lets a silent profile pass only for a pack that says it is discoverable", async () => {

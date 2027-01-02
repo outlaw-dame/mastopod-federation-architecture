@@ -111,6 +111,8 @@ describe("the directory", () => {
     expect(await names(false)).toEqual(["Science"]);
     expect((await directory.search("birds", 10)).feeds.some((feed) => feed.adult)).toBe(false);
     expect((await directory.search("birds", 10, null, true)).feeds.some((feed) => feed.adult)).toBe(true);
+    expect((await directory.search("birds", 10)).adultLeftOut).toBe(true);
+    expect((await directory.search("birds", 10, null, true)).adultLeftOut).toBe(false);
     expect(await directory.info([feedUri("Birds")])).toEqual([]);
     expect(await directory.info([feedUri("Birds")], true)).toHaveLength(1);
   });
