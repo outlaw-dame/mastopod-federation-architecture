@@ -71,7 +71,7 @@ function service(store: IdentityWarmCursorStore, fetch: (since: string | null) =
   const warmup = new IdentityWarmupService({
     backendBaseUrl: 'http://127.0.0.1:3000',
     bearerToken: 'test-token',
-    identityBindingRepository: { upsert: vi.fn(async () => undefined) } as unknown as IdentityBindingRepository,
+    identityBindingRepository: { upsert: vi.fn(async () => undefined), getByCanonicalAccountId: vi.fn(async () => null) } as unknown as IdentityBindingRepository,
     cursorStore: store,
     batchLimit: 2,
     replayOverlapMs: 60_000,

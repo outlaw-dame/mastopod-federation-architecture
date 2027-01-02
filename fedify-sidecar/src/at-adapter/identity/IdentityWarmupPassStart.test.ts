@@ -68,7 +68,7 @@ function makeCursorStore(current: string, replay: IdentityWarmReplayState): Test
 
 function makeRepository() {
   return {
-    upsert: vi.fn(async () => undefined),
+    upsert: vi.fn(async () => undefined), getByCanonicalAccountId: vi.fn(async () => null),
   } as unknown as IdentityBindingRepository;
 }
 

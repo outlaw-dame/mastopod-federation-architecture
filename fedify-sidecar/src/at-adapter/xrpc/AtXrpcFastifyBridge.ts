@@ -56,6 +56,12 @@ import {
   AT_PLC_IDENTITY_POST_ROUTES,
   type AtPlcIdentityXrpc,
 } from '../identity/AtPlcIdentityXrpc.js';
+import {
+  AT_ACCOUNT_SERVER_GET_ROUTES,
+  AT_ACCOUNT_SERVER_POST_ROUTES,
+  AT_ACCOUNT_SERVER_ROUTES,
+  type AtAccountServerXrpc,
+} from '../identity/AtAccountServerXrpc.js';
 
 // ---------------------------------------------------------------------------
 // Bridge options
@@ -104,6 +110,13 @@ export interface AtXrpcFastifyBridgeOptions {
    * itself. Omitted: not registered.
    */
   plcIdentity?: AtPlcIdentityXrpc;
+
+  /**
+   * The com.atproto.server methods with which an account leaves for another server (getServiceAuth, getSession,
+   * checkAccountStatus, activateAccount, deactivateAccount), behind the same authentication; each checks the
+   * session's access itself. Omitted: not registered.
+   */
+  accountServer?: AtAccountServerXrpc;
 
   /**
    * chat.bsky.* passed on to Bluesky's chat service (atproto-proxy), with an
@@ -232,7 +245,7 @@ export function registerAtXrpcRoutes(
         // identity methods check identity:* themselves and answer ScopeMissingError, as the reference PDS does.
         const path = req.url.split('?', 1)[0] ?? '';
         const scopes = oauthResult.session.oauthScopes;
-        if (scopes && !OAUTH_IDENTITY_ROUTES.has(path) && !oauthScopesAllowRoute(scopes, path, headerString(req.headers['content-type']), headerString(req.headers['atproto-proxy']))) {
+        if (scopes && !OAUTH_IDENTITY_ROUTES.has(path) && !AT_ACCOUNT_SERVER_ROUTES.has(path) && !oauthScopesAllowRoute(scopes, path, headerString(req.headers['content-type']), headerString(req.headers['atproto-proxy']))) {
           reply.header('WWW-Authenticate', 'DPoP error="insufficient_scope"');
           reply.status(403).send({
             error: 'InsufficientScope',
@@ -586,6 +599,35 @@ export function registerAtXrpcRoutes(
     });
   }
 
+  // ---- com.atproto.server methods of a move away -------------------------
+
+  if (opts.accountServer) {
+    const accountServer = opts.accountServer;
+    const answer = async (route: string, method: 'GET' | 'POST', req: FastifyRequest, reply: FastifyReply) => {
+      const sessionCtx = await authenticate(req, reply, method);
+      if (!sessionCtx) return reply;
+      const input = method === 'GET' ? req.query : req.body;
+      const result = await accountServer.handle(
+        route,
+        input && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, unknown>) : {},
+        sessionCtx
+      );
+      reply.status(result.status).headers(accountServer.headers);
+      return result.body === undefined ? reply.send() : reply.send(result.body);
+    };
+    for (const route of AT_ACCOUNT_SERVER_GET_ROUTES) app.get(route, (req, reply) => answer(route, 'GET', req, reply));
+    app.register(async (scope) => {
+      // activateAccount has no input: some clients still name a JSON type with an empty body.
+      scope.removeContentTypeParser('application/json');
+      scope.addContentTypeParser('application/json', { parseAs: 'string', bodyLimit: 4 * 1024 }, (_req, body, done) =>
+        done(null, typeof body === 'string' ? body : body.toString('utf8'))
+      );
+      for (const route of AT_ACCOUNT_SERVER_POST_ROUTES) {
+        scope.post(route, (req, reply) => answer(route, 'POST', req, reply));
+      }
+    });
+  }
+
   // ---- Unauthenticated GET routes ----------------------------------------
 
  const getRoutes: string[] = [
@@ -607,6 +649,12 @@ export function registerAtXrpcRoutes(
   // getBlob's HEAD is its own route: Fastify's automatic HEAD would replace the blob's Content-Length with the
   // (empty) body's. It is answered from the blob's metadata, without reading the bytes or redirecting.
   const GET_BLOB = '/xrpc/com.atproto.sync.getBlob';
+  // These reads need no sign-in. One that comes with a password session is told apart as its account's own.
+  const viewerOf = async (req: FastifyRequest): Promise<string | undefined> => {
+    const authorization = parseAuthorizationHeader(req.headers.authorization ?? '');
+    if (!authorization || authorization.dpop || !sessionService) return undefined;
+    return (await sessionService.verifyAccessToken(authorization.token).catch(() => null))?.did;
+  };
   for (const route of getRoutes) {
     app.get(route, route === GET_BLOB ? { exposeHeadRoute: false } : {}, async (req: FastifyRequest, reply: FastifyReply) => {
       const query = Object.fromEntries(
@@ -620,7 +668,8 @@ export function registerAtXrpcRoutes(
         'GET',
         req.url.split('?')[0] ?? req.url,
         query,
-        req.ip
+        req.ip,
+        { viewerDid: await viewerOf(req) }
       );
 
       return reply

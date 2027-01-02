@@ -44,8 +44,8 @@ import { InMemoryAtWriteResultStore } from '../../writes/AtWriteResultStore.js';
 import { DefaultAtWriteNormalizer } from '../../writes/DefaultAtWriteNormalizer.js';
 import { DefaultAtWritePolicyGate } from '../../writes/DefaultAtWritePolicyGate.js';
 import { DefaultCanonicalClientWriteService } from '../../writes/DefaultCanonicalClientWriteService.js';
-import { registerAtXrpcRoutes } from '../../xrpc/AtXrpcFastifyBridge.js';
-import { DefaultAtXrpcServer } from '../../xrpc/AtXrpcServer.js';
+import { registerAtXrpcRoutes, type AtXrpcFastifyBridgeOptions } from '../../xrpc/AtXrpcFastifyBridge.js';
+import { DefaultAtXrpcServer, type AtXrpcServerDeps } from '../../xrpc/AtXrpcServer.js';
 import type { AtBlockRelationService } from '../../blocks/AtBlockRelationService.js';
 import type { AtLocalFollowObserver } from '../../ingress/AtIngressRelevancePolicy.js';
 import type { EventPublisher } from '../../../core-domain/events/CoreIdentityEvents.js';
@@ -239,13 +239,24 @@ export async function buildPodRepoHarness(
     shardToken?: string;
     followObserver?: AtLocalFollowObserver;
     blockRelations?: (identityRepo: IdentityBindingRepository) => AtBlockRelationService;
+    /** Another account than Alice, for example one whose DID a real directory knows. */
+    binding?: Partial<IdentityBinding> & { atprotoDid: string; atprotoHandle: string };
+    /** More of the server than repositories and sessions. */
+    xrpc?: (parts: { identityRepo: InMemoryIdentityBindingRepository }) => Partial<AtXrpcServerDeps>;
+    bridge?: (parts: {
+      identityRepo: InMemoryIdentityBindingRepository;
+      shard: FakePodRepoShard;
+    }) => Partial<AtXrpcFastifyBridgeOptions>;
   } = {},
 ): Promise<PodRepoHarness> {
   const shard = await FakePodRepoShard.start(options.shardToken ?? HARNESS_TOKEN);
-  if (options.createRepo !== false) await shard.createRepo(TEST_DID);
+  const binding = testBinding(options.binding);
+  const did = binding.atprotoDid!;
+  const handle = binding.atprotoHandle!;
+  if (options.createRepo !== false) await shard.createRepo(did);
 
   const identityRepo = new InMemoryIdentityBindingRepository();
-  await identityRepo.create(testBinding());
+  await identityRepo.create(binding);
   const aliasStore = new InMemoryAtAliasStore();
   const events: PublishedEvent[] = [];
   const eventPublisher: EventPublisher = {
@@ -340,10 +351,11 @@ export async function buildPodRepoHarness(
     accountResolver,
     passwordVerifier,
     writeGateway,
+    ...options.xrpc?.({ identityRepo }),
   });
 
   const app = Fastify({ logger: false });
-  registerAtXrpcRoutes(app, { xrpcServer, sessionService });
+  registerAtXrpcRoutes(app, { xrpcServer, sessionService, ...options.bridge?.({ identityRepo, shard }) });
   await app.ready();
 
   return {
@@ -360,8 +372,8 @@ export async function buildPodRepoHarness(
     createAccessJwt: async () =>
       tokenService.mintAccessToken({
         canonicalAccountId: TEST_CANONICAL_ID,
-        did: TEST_DID,
-        handle: TEST_HANDLE,
+        did,
+        handle,
         scope: 'full',
       }),
     close: async () => {

@@ -60,7 +60,7 @@ describe('IdentityWarmupService crash ordering', () => {
     };
 
     const repository = {
-      upsert: vi.fn(async () => undefined),
+      upsert: vi.fn(async () => undefined), getByCanonicalAccountId: vi.fn(async () => null),
     } as unknown as IdentityBindingRepository;
     const service = new IdentityWarmupService({
       backendBaseUrl: 'http://127.0.0.1:3000',

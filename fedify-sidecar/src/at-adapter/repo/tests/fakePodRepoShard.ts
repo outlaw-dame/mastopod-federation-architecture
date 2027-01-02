@@ -148,6 +148,13 @@ export class FakePodRepoShard {
     return repo.keypair.did();
   }
 
+  /** A signature by the repository's key, as ActivityPods makes one for a service token. */
+  public async sign(did: string, bytes: Uint8Array): Promise<Uint8Array> {
+    const repo = this.repos.get(did);
+    if (!repo) throw new Error(`no repo for ${did}`);
+    return repo.keypair.sign(bytes);
+  }
+
   public headOf(did: string): { cid: string; dataCid: string; rev: string } | null {
     return this.repos.get(did)?.head ?? null;
   }

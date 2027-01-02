@@ -167,8 +167,14 @@ export interface AtAccountResolver {
   /**
    * Resolve an AT identifier (handle or DID string) to the canonical account.
    * Returns null when the account does not exist or is not hosted here.
+   *
+   * `includeDeactivated`: also an account its owner turned off (it may have moved away). It signs in to see its state,
+   * to fetch what it left behind or to come back; every write checks the account's status itself.
    */
-  resolveByIdentifier(identifier: string): Promise<ResolvedAtAccount | null>;
+  resolveByIdentifier(
+    identifier: string,
+    options?: { includeDeactivated?: boolean }
+  ): Promise<ResolvedAtAccount | null>;
 }
 
 // ---------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 'use strict';
 
-// Someone's posts on another server brought into a Pod (Settings > Move an account here), the way its owner does it:
+// Someone's posts on another server brought into a Pod (Settings > Move an account), the way its owner does it:
 // each account names the other, the owner starts it, and the posts arrive under their own dates, with their pictures,
 // without anyone being told. Run by prove-interactions.cjs after the interactions, where AP_INTEROP_OLD_POSTS is 1.
 
@@ -268,4 +268,32 @@ async function runOldPosts({ step, needs, state, pod, remote, marker, until, pod
   }
 }
 
-module.exports = { runOldPosts, podRequest };
+/**
+ * The other way (Settings > Move an account > Move to another server), once the two accounts name each other. Run last:
+ * the server's follower goes with the move, and the one follower here is the very account it moves to.
+ */
+async function runMoveOut({ step, needs, state, remote, until, webId, serverHandle }) {
+  if (!remote.movedTo || !needs('owner', 'oldAccount')) return;
+  await step('pod-account-moves-out', async () => {
+    const move = (way, body) => podRequest('POST', `/api/fediverse-move/${way}`, { token: state.owner, body });
+    // Mastodon keeps a new record of an account whose address changed (prove-own-domain.cjs): ask which one it is now.
+    const account = await remote.resolveAccount(webId);
+    const followed = await remote.following(account);
+    const moved = await move('move', { target: serverHandle });
+    if (moved.status !== 200) throw new Error(`HTTP ${moved.status} ${moved.bytes.toString('utf8').slice(0, 300)}`);
+    // Mastodon shows where the account went; GoToSocial takes its followers along and says nothing.
+    const seen = await until('the server acts on the move', async () => {
+      const shown = await remote.movedTo(account);
+      if (shown) return { shown };
+      return followed && !(await remote.following(account)) ? { followerMoved: true } : null;
+    });
+    const actor = (await podRequest('GET', webId, { accept: AP_ACCEPT })).json;
+    if (idOf(actor?.movedTo) !== state.oldAccount) throw new Error(`the Pod says it moved to ${JSON.stringify(actor?.movedTo)}`);
+    const back = await move('move/cancel', {});
+    if (back.status !== 200) throw new Error(`calling it off: HTTP ${back.status} ${back.bytes.toString('utf8').slice(0, 300)}`);
+    await until('the server takes the move back', async () => (await remote.movedTo(account)) === null);
+    return seen;
+  });
+}
+
+module.exports = { runOldPosts, runMoveOut, podRequest };

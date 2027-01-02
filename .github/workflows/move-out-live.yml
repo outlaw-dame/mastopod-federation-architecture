@@ -1,0 +1,44 @@
+name: Moving out to Bluesky's server
+
+# An account leaves for Bluesky's own server software (fedify-sidecar/interop/at-move). Everything runs on this runner:
+# no real account, server or directory is touched.
+on:
+  pull_request:
+    paths:
+      - 'fedify-sidecar/interop/at-move/**'
+      - 'fedify-sidecar/src/at-adapter/auth/**'
+      - 'fedify-sidecar/src/at-adapter/identity/**'
+      - 'fedify-sidecar/src/at-adapter/xrpc/**'
+      - 'fedify-sidecar/src/at-adapter/blob/AtBlobLifecycle.ts'
+      - '.github/workflows/move-out-live.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: move-out-live-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  move-out:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            fedify-sidecar/package-lock.json
+            fedify-sidecar/interop/at-move/package-lock.json
+      - name: Install the sidecar's libraries
+        run: npm ci --prefix fedify-sidecar --no-audit --no-fund
+      - name: Install Bluesky's server
+        run: npm ci --prefix fedify-sidecar/interop/at-move --no-audit --no-fund
+      - name: Move an account out
+        working-directory: fedify-sidecar
+        run: npx vitest run --config interop/at-move/vitest.config.ts

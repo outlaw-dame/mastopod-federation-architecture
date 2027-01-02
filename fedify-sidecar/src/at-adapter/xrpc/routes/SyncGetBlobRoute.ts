@@ -76,7 +76,7 @@ export class SyncGetBlobRoute {
   public async handle(
     did: string | undefined,
     cid: string | undefined,
-    options: { head?: boolean } = {},
+    options: { head?: boolean; owner?: boolean } = {},
   ): Promise<SyncGetBlobResult> {
     if (!did || !did.trim()) {
       throw XrpcErrors.invalidRequest("did parameter is required");
@@ -102,7 +102,7 @@ export class SyncGetBlobRoute {
     const status = this.deps.accountStatus ? await this.deps.accountStatus(resolved.did) : null;
     if (status === 'takendown') throw XrpcErrors.repoTakendown(resolved.did);
     if (status === 'suspended') throw XrpcErrors.repoSuspended(resolved.did);
-    if (status === 'deactivated') throw XrpcErrors.repoDeactivated(resolved.did);
+    if (status === 'deactivated' && !options.owner) throw XrpcErrors.repoDeactivated(resolved.did);
 
     if (this.deps.blobLifecycle && (await this.deps.blobLifecycle.access(resolved.did, trimmedCid)) !== 'ok') {
       // Temporary (not yet referenced by a record) and taken-down blobs are not served.
@@ -116,7 +116,7 @@ export class SyncGetBlobRoute {
 
     if (options.head) {
       // From the metadata alone: a HEAD neither reads the bytes nor follows a redirect.
-      return { headers: this.blobHeaders(metadata.cid, metadata.mimeType, metadata.size), body: EMPTY };
+      return { headers: this.blobHeaders(metadata.cid, metadata.mimeType, metadata.size, status === 'deactivated'), body: EMPTY };
     }
 
     if (this.deps.publicUrl && this.deps.redirectToPublicCopy !== false && isRedirectableBlobType(metadata.mimeType)) {
@@ -131,14 +131,15 @@ export class SyncGetBlobRoute {
       throw XrpcErrors.blobNotFound(trimmedCid);
     }
 
-    return { headers: this.blobHeaders(metadata.cid, metadata.mimeType, bytes.byteLength), body: bytes };
+    return { headers: this.blobHeaders(metadata.cid, metadata.mimeType, bytes.byteLength, status === 'deactivated'), body: bytes };
   }
 
-  private blobHeaders(cid: string, mimeType: string | undefined, size: number): Record<string, string> {
+  private blobHeaders(cid: string, mimeType: string | undefined, size: number, ownerOnly: boolean): Record<string, string> {
     return {
         "Content-Type": mimeType || "application/octet-stream",
         "Content-Length": String(size),
-        "Cache-Control": "public, max-age=31536000, immutable",
+        // What only its owner may read is kept by no cache on the way.
+        "Cache-Control": ownerOnly ? "private, no-store" : "public, max-age=31536000, immutable",
         ETag: `"${cid}"`,
         "Content-Disposition": `attachment; filename="${cid}"`,
         "Content-Security-Policy": "default-src 'none'; sandbox",

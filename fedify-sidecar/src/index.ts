@@ -305,6 +305,7 @@ import { AtMuteService, HttpAtPodMuteClient } from "./at-adapter/blocks/AtMuteSe
 import { AppViewPostViewReader, AtBookmarkService, HttpAtPodBookmarkClient } from "./at-adapter/blocks/AtBookmarkService.js";
 import { AtPrivateStateXrpc } from "./at-adapter/blocks/AtPrivateStateXrpc.js";
 import { AtPlcIdentityXrpc, HttpAtPodPlcIdentityClient } from "./at-adapter/identity/AtPlcIdentityXrpc.js";
+import { AtAccountServerXrpc } from "./at-adapter/identity/AtAccountServerXrpc.js";
 import { ProductionAtCommitVerifier } from "./at-adapter/ingress/ProductionAtCommitVerifier.js";
 import { normalizeActivityPubNoteLinkPreviewMode } from "./protocol-bridge/projectors/activitypub/ActivityPubProjectionPolicy.js";
 import {
@@ -4767,8 +4768,9 @@ async function main() {
           : new RelayFeedCounts(atRedis as any, { logger: { warn: (message, meta) => logger.warn(meta || {}, message) } });
         relayFeedCounts?.start();
         // Preferences (app.bsky.actor.get/putPreferences) are kept here, privately, per hosted account.
+        const atPreferencesStore = new RedisAtActorPreferencesStore(atRedis);
         const atPreferencesService = new AtActorPreferencesService({
-          store: new RedisAtActorPreferencesStore(atRedis),
+          store: atPreferencesStore,
           defaultLabelers: resolveDefaultAtLabelers(process.env["AT_DEFAULT_LABELER_DIDS"]),
           identityRepo,
           ...(atBlockNotifier ? { notifier: atBlockNotifier } : {}),
@@ -4827,15 +4829,30 @@ async function main() {
         // com.atproto.identity PLC methods (goat account plc ...): ActivityPods holds the rotation key, mails the
         // code, signs only allowlisted changes and submits them; without its internal endpoint they are not served.
         let atPlcIdentityXrpc: AtPlcIdentityXrpc | undefined;
+        let atAccountServerXrpc: AtAccountServerXrpc | undefined;
         if (process.env["ACTIVITYPODS_URL"] && process.env["ACTIVITYPODS_TOKEN"]) {
           try {
+            const podIdentity = new HttpAtPodPlcIdentityClient({
+              activityPodsBaseUrl: process.env["ACTIVITYPODS_URL"],
+              bearerToken: process.env["ACTIVITYPODS_TOKEN"],
+            });
             atPlcIdentityXrpc = new AtPlcIdentityXrpc({
-              pod: new HttpAtPodPlcIdentityClient({
-                activityPodsBaseUrl: process.env["ACTIVITYPODS_URL"],
-                bearerToken: process.env["ACTIVITYPODS_TOKEN"],
-              }),
+              pod: podIdentity,
+              accountStatus: async (did) => (await identityRepo?.getByAtprotoDid(did))?.status ?? null,
               logger: atBlockLogger,
             });
+            const bindingSync = identityBindingSyncService;
+            if (identityRepo && bindingSync) {
+              atAccountServerXrpc = new AtAccountServerXrpc({
+                pod: podIdentity,
+                identityRepo,
+                signServiceAuth: (req) => signingClient.signAtprotoServiceAuth(req),
+                syncAccount: (canonicalAccountId) => bindingSync.syncByCanonicalAccountId(canonicalAccountId),
+                blobs: blobLifecycle,
+                preferenceCount: async (did) => (await atPreferencesStore.get(did))?.length ?? 0,
+                logger: atBlockLogger,
+              });
+            }
           } catch (error) {
             logger.warn(
               { error: error instanceof Error ? error.message : String(error) },
@@ -5451,6 +5468,7 @@ async function main() {
           capabilityGate,
           ...(atPrivateStateXrpc ? { privateState: atPrivateStateXrpc } : {}),
           ...(atPlcIdentityXrpc ? { plcIdentity: atPlcIdentityXrpc } : {}),
+          ...(atAccountServerXrpc ? { accountServer: atAccountServerXrpc } : {}),
           // Permissioned spaces (com.atproto.space.*): our accounts' own repos in spaces, kept in each Pod, and the
           // notice to the space host after each write. On by default; AT_SPACES_ENABLED=false turns it off.
           ...(process.env["AT_SPACES_ENABLED"] === "false"

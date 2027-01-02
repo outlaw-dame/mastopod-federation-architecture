@@ -26,7 +26,7 @@ export interface BackendIdentityProjection {
   atprotoPdsUrl?: string | null;
   atSigningKeyRef?: string | null;
   atRotationKeyRef?: string | null;
-  status: 'pending' | 'active' | 'disabled';
+  status: 'pending' | 'active' | 'disabled' | 'deactivated';
   repo?: BackendRepoProjection;
   createdAt?: string;
   updatedAt?: string;
@@ -87,7 +87,16 @@ export async function applyIdentityProjectionLocally(
     throw new Error('Identity sync received invalid payload');
   }
 
-  await deps.identityBindingRepository.upsert(toIdentityBinding(payload));
+  const incoming = toIdentityBinding(payload);
+  // A takedown is kept here alone (AtAdminSubjectStatusRoutes): what ActivityPods says of the account is what it
+  // returns to once the takedown is lifted, and never lifts it.
+  const existing = await deps.identityBindingRepository.getByCanonicalAccountId(payload.canonicalAccountId);
+  if (existing?.status === 'suspended' && existing.statusBeforeTakedown) {
+    const own = incoming.status === 'suspended' ? existing.statusBeforeTakedown : incoming.status;
+    incoming.statusBeforeTakedown = own === 'deactivated' ? 'deactivated' : 'active';
+    incoming.status = 'suspended';
+  }
+  await deps.identityBindingRepository.upsert(incoming);
 
   traceIdentitySync(deps.logger, 'info', 'upsert:success', {
     ...meta,
@@ -277,7 +286,8 @@ function toIdentityBinding(payload: BackendIdentityProjection): IdentityBinding 
 
 function toLocalStatus(status: BackendIdentityProjection['status']): IdentityBinding['status'] {
   if (status === 'active') return 'active';
-  if (status === 'disabled') return 'suspended';
+  // Turned off by its owner, as an account that moved to another server is.
+  if (status === 'deactivated') return 'deactivated';
   return 'suspended';
 }
 

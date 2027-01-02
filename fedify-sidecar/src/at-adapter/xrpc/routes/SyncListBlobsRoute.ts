@@ -18,14 +18,14 @@ export interface SyncListBlobsRouteDeps {
 export class SyncListBlobsRoute {
   constructor(private readonly deps: SyncListBlobsRouteDeps) {}
 
-  async handle(did: string | undefined, cursor: string | undefined, limit: string | undefined) {
+  async handle(did: string | undefined, cursor: string | undefined, limit: string | undefined, options: { owner?: boolean } = {}) {
     if (!did || !isValidDid(did.trim())) throw XrpcErrors.invalidRequest('did parameter is required');
     const resolved = await this.deps.handleResolutionReader.resolveRepoInput(did.trim());
     if (!resolved) throw XrpcErrors.repoNotFound(did.trim());
     const status = this.deps.accountStatus ? await this.deps.accountStatus(resolved.did) : null;
     if (status === 'takendown') throw XrpcErrors.repoTakendown(resolved.did);
     if (status === 'suspended') throw XrpcErrors.repoSuspended(resolved.did);
-    if (status === 'deactivated') throw XrpcErrors.repoDeactivated(resolved.did);
+    if (status === 'deactivated' && !options.owner) throw XrpcErrors.repoDeactivated(resolved.did);
     const parsedLimit = limit === undefined ? 500 : Number(limit);
     if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 1000) {
       throw XrpcErrors.invalidRequest('limit must be an integer from 1 to 1000');
