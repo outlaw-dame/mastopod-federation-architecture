@@ -12,6 +12,7 @@ import {activityPubDeliveryPlanFingerprint} from "../ActivityPubDeliveryPlanCont
 import {OutboxIntentWorker} from "../outbox-intent-worker.js";
 import {RedPandaProducer,type ActivityEvent} from "../../streams/redpanda-producer.js";
 import {DEFAULT_ACTIVITYPUB_OUTBOUND_DELIVERY_POLICY} from "../../protocol-bridge/projectors/activitypub/ActivityPubDeliveryPolicy.js";
+import {proveManagedEventSourceHttps} from "./ManagedZeroTargetEventSourceHttps.js";
 import {DisposableManagedZeroTargetEventMarker} from "./ManagedZeroTargetEventMarkerFixture.js";
 import {OutboxIntentDeduper,extractOutboxIntentId} from "../../utils/OutboxIntentDeduper.js";
 import {resolvePublicSearchConsent,isPublicSearchIndexable} from "../../utils/searchConsent.js";
@@ -84,17 +85,23 @@ async function offsets(count:number){
 }
 async function verifyPhysicalAndLogical(){
   assert.ok(kafka);await offsets(2);
-  const consumer=kafka.consumer({groupId:"fixture-independent-"+randomUUID()}),records:Array<{topic:string;event:ActivityEvent;header:string|Buffer|undefined}>=[];
+  const consumer=kafka.consumer({groupId:"fixture-independent-"+randomUUID()}),records:Array<{topic:string;event:ActivityEvent;header:string|Buffer;wire:Buffer}>=[];
   try{await consumer.connect();await consumer.subscribe({topics:[topics[0]!,topics[2]!],fromBeginning:true});
     await consumer.run({eachMessage:async({topic,message})=>{const header=message.headers?.["outbox-intent-id"];
       assert.ok(typeof header==="string"||header instanceof Buffer);
-      records.push({topic,event:JSON.parse(message.value?.toString("utf8")??"null"),header});}});
+      assert.ok(message.value);
+      records.push({topic,event:JSON.parse(message.value.toString("utf8")),header,wire:message.value});}});
     const deadline=Date.now()+15000;while(records.length<4&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,50));
   }finally{await consumer.disconnect();}
   assert.equal(records.length,4);
   for(const topic of [topics[0],topics[2]]){
     const matching=records.filter(r=>r.topic===topic);
     assert.equal(matching.length,2);
+    if(verify&&topic===topics[2]){
+      assert.ok(saved);
+      const record=matching[0]!;
+      await proveManagedEventSourceHttps(record.wire,record.header,intent,source,saved.receipt);
+    }
     // Independent consumer sees actual replay physically, but just one
     // canonical intent/body. This is NOT proof of every downstream app's dedupe.
     assert.deepEqual([...new Set(matching.map(r=>r.event.outboxIntentId))],[intent.intentId]);
