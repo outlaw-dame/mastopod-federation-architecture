@@ -26,6 +26,8 @@ export interface OperatorAlert {
 /** The parts of Redis the watch uses. */
 export interface AlertStore {
   set(key: string, value: string, mode: "EX", seconds: number, condition: "NX"): Promise<unknown>;
+  /** Answers what the key held before. */
+  set(key: string, value: string, mode: "EX", seconds: number, condition: "GET"): Promise<unknown>;
   get(key: string): Promise<string | null>;
   del(key: string): Promise<unknown>;
   setex(key: string, seconds: number, value: string): Promise<unknown>;
@@ -221,13 +223,26 @@ export class StreamReaderWatch {
     const { groups: described } = await admin.describeGroups(groups.map(([groupId]) => groupId));
     const populated = new Set(described.filter((group) => group.members.length > 0).map((group) => group.groupId));
 
+    let failed: unknown;
+    let answered = 0;
     for (const [groupId, group] of groups) {
       if (group.topics.size === 0) {
         if (group.connecting) behind.set(`${groupId}:`, { group: groupId, topic: "", waiting: 0 });
         continue;
       }
       fine.add(`${groupId}:`);
-      for (const { topic, partitions } of await admin.fetchOffsets({ groupId, topics: [...group.topics] })) {
+      let saves: Awaited<ReturnType<WatchAdmin["fetchOffsets"]>>;
+      try {
+        saves = await admin.fetchOffsets({ groupId, topics: [...group.topics] });
+        for (const { topic } of saves) await endsOf(topic);
+        answered++;
+      } catch (error) {
+        // One reader's topic can be missing. That must not hide the others.
+        failed = error;
+        this.options.logger.warn({ group: groupId, error: messageOf(error) }, "Could not check a Redpanda reader");
+        continue;
+      }
+      for (const { topic, partitions } of saves) {
         const { end, due } = await endsOf(topic);
         for (const { partition, offset } of partitions) {
           const held = [...group.held.values()].some((assignment) => assignment[topic]?.includes(partition));
@@ -252,6 +267,7 @@ export class StreamReaderWatch {
         }
       }
     }
+    if (failed !== undefined && answered === 0) throw failed;
     return { behind, fine };
   }
 
@@ -274,10 +290,9 @@ export class StreamReaderWatch {
     const recovered: string[] = [];
     for (const place of fine) {
       try {
-        const state = await this.options.store.get(KEY + place);
-        if (!state || state === RECOVERED) continue;
-        await this.options.store.setex(KEY + place, RECOVERED_SECONDS, RECOVERED);
-        recovered.push(place);
+        if (await this.options.store.get(KEY + place) !== TOLD) continue;
+        // Only the sidecar that changes it says so, when several see the recovery at once.
+        if (await this.options.store.set(KEY + place, RECOVERED, "EX", RECOVERED_SECONDS, "GET") === TOLD) recovered.push(place);
       } catch (error) {
         this.options.logger.warn({ error: messageOf(error) }, "Could not read which readers were reported");
         return;

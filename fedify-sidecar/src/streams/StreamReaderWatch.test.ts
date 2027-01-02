@@ -31,8 +31,13 @@ function fakeConsumer() {
 
 class FakeStore {
   readonly values = new Map<string, string>();
-  async set(key: string, value: string, _mode: "EX", _seconds: number, _condition: "NX") {
-    if (this.values.has(key)) return null;
+  async set(key: string, value: string, _mode: "EX", _seconds: number, condition: "NX" | "GET") {
+    const before = this.values.get(key) ?? null;
+    if (condition === "GET") {
+      this.values.set(key, value);
+      return before;
+    }
+    if (before !== null) return null;
     this.values.set(key, value);
     return "OK";
   }
@@ -51,7 +56,7 @@ function setup(broker: { end: number; due: number; saved: number; members?: numb
       connect: async () => { if (broker.down) throw new Error("no broker"); },
       disconnect: async () => undefined,
       describeGroups: async (ids: string[]) => ({ groups: ids.map((groupId) => ({ groupId, members: Array.from({ length: broker.members ?? 1 }) })) }),
-      fetchOffsets: async () => [{ topic: TOPIC, partitions: [{ partition: 0, offset: String(broker.saved), metadata: null }] }],
+      fetchOffsets: async ({ groupId }: { groupId: string }) => groupId === "gone" ? Promise.reject(new Error("no such topic")) : [{ topic: TOPIC, partitions: [{ partition: 0, offset: String(broker.saved), metadata: null }] }],
       fetchTopicOffsets: async () => [{ partition: 0, offset: String(broker.end), high: String(broker.end), low: "0" }],
       fetchTopicOffsetsByTimestamp: async () => [{ partition: 0, offset: String(broker.due) }],
     }) as never,
@@ -167,6 +172,28 @@ describe("StreamReaderWatch", () => {
     await watch.check();
     expect(alerts.map((alert) => alert.title)).toEqual(["A service stopped reading from Redpanda", "Redpanda's readers are working again"]);
     expect(alerts[1]!.lines).toEqual([`${GROUP} is reading again.`]);
+  });
+
+  it("has one sidecar say that a reader recovered when several see it at once", async () => {
+    await reading();
+    const store = new FakeStore();
+    const first = setup({ end: 5_000, due: 4_000, saved: 1_000 }, undefined, store);
+    await first.watch.check();
+    await first.watch.check();
+    first.broker.saved = 5_000;
+    const second = setup({ end: 5_000, due: 4_000, saved: 5_000 }, undefined, store);
+    await Promise.all([first.watch.check(), second.watch.check()]);
+    expect(first.alerts.length + second.alerts.length).toBe(2);
+  });
+
+  it("still looks at the other readers when one can't be looked at", async () => {
+    await reading("gone");
+    await reading();
+    const { watch, alerts } = setup({ end: 5_000, due: 4_000, saved: 1_000 });
+    await watch.check();
+    await watch.check();
+    await watch.check();
+    expect(alerts.map((alert) => alert.title)).toEqual(["A service stopped reading from Redpanda"]);
   });
 
   it("says it at the next check when the recovery could not be passed on", async () => {
