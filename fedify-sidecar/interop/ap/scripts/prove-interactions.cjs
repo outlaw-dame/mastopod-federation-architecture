@@ -27,7 +27,7 @@ const fs = require('fs');
 const https = require('https');
 const { execFileSync } = require('child_process');
 const { AS_PUBLIC, idOf, asArray, httpsUrl, fetchActor, TRANSPORTER_URL, TIMEOUT_MS, localRequire } = require('./pod-exchange.cjs');
-const { runOldPosts } = require('./prove-old-posts.cjs');
+const { runOldPosts, runMoveOut } = require('./prove-old-posts.cjs');
 const { runOwnDomain } = require('./prove-own-domain.cjs');
 
 const { ServiceBroker } = localRequire('moleculer');
@@ -862,6 +862,13 @@ async function main(argv) {
       // Last, because it changes the address the server knows the Pod account by.
       if (process.env.AP_INTEROP_OWN_DOMAIN && !SKIP.has('server-follow-accepted-by-pod')) {
         await runOwnDomain({ step, needs, state, pod, remote, marker, until, webId, username: dataset, domain: process.env.AP_INTEROP_OWN_DOMAIN });
+      }
+
+      if (process.env.AP_INTEROP_OLD_POSTS === '1') {
+        await runMoveOut({
+          step, needs, state, remote, until, webId,
+          serverHandle: `@${process.env.AP_INTEROP_REMOTE_USERNAME}@${new URL(remoteActor).host}`
+        });
       }
     }
   } finally {

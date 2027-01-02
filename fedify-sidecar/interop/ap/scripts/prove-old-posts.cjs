@@ -223,26 +223,6 @@ async function runOldPosts({ step, needs, state, pod, remote, marker, until, pod
     if (sent) throw new Error(`the server received a copy: ${sent.uri || sent.id}`);
   });
 
-  // The other way (Settings > Move an account > Move to another server): the two accounts name each other by now.
-  if (remote.movedTo && needs('podAccount')) {
-    await step('pod-account-moves-out', async () => {
-      const move = (way, body) => podRequest('POST', `/api/fediverse-move/${way}`, { token: state.owner, body });
-      const moved = await move('move', { target: serverHandle });
-      if (moved.status !== 200) throw new Error(`HTTP ${moved.status} ${moved.bytes.toString('utf8').slice(0, 300)}`);
-      const shown = await until('the server shows the move', () => remote.movedTo(state.podAccount));
-      const actor = (await podRequest('GET', webId, { accept: AP_ACCEPT })).json;
-      if (idOf(actor?.movedTo) !== state.oldAccount) throw new Error(`the Pod says it moved to ${JSON.stringify(actor?.movedTo)}`);
-      // Called off again, so the account goes on for what follows.
-      const back = await move('move/cancel', {});
-      if (back.status !== 200) throw new Error(`calling it off: HTTP ${back.status} ${back.bytes.toString('utf8').slice(0, 300)}`);
-      await until('the server takes the move back', async () => (await remote.movedTo(state.podAccount)) === null);
-      // A server may have let its follower go with the move.
-      if (!(await remote.following(state.podAccount))) await remote.follow(state.podAccount);
-      await until('the server follows the Pod', () => remote.following(state.podAccount));
-      return { shown };
-    });
-  }
-
   const many = Number(process.env.AP_INTEROP_OLD_POSTS_MANY || 0);
   if (many > 0) {
     // A well-used account: how fast its posts come in, and what that costs the others on the same server meanwhile.
@@ -288,4 +268,30 @@ async function runOldPosts({ step, needs, state, pod, remote, marker, until, pod
   }
 }
 
-module.exports = { runOldPosts, podRequest };
+/**
+ * The other way (Settings > Move an account > Move to another server), once the two accounts name each other. Run last:
+ * the server's follower goes with the move, and the one follower here is the very account it moves to.
+ */
+async function runMoveOut({ step, needs, state, remote, until, webId, serverHandle }) {
+  if (!remote.movedTo || !needs('podAccount', 'owner', 'oldAccount')) return;
+  await step('pod-account-moves-out', async () => {
+    const move = (way, body) => podRequest('POST', `/api/fediverse-move/${way}`, { token: state.owner, body });
+    const followed = await remote.following(state.podAccount);
+    const moved = await move('move', { target: serverHandle });
+    if (moved.status !== 200) throw new Error(`HTTP ${moved.status} ${moved.bytes.toString('utf8').slice(0, 300)}`);
+    // Mastodon shows where the account went; GoToSocial takes its followers along and says nothing.
+    const seen = await until('the server acts on the move', async () => {
+      const shown = await remote.movedTo(state.podAccount);
+      if (shown) return { shown };
+      return followed && !(await remote.following(state.podAccount)) ? { followerMoved: true } : null;
+    });
+    const actor = (await podRequest('GET', webId, { accept: AP_ACCEPT })).json;
+    if (idOf(actor?.movedTo) !== state.oldAccount) throw new Error(`the Pod says it moved to ${JSON.stringify(actor?.movedTo)}`);
+    const back = await move('move/cancel', {});
+    if (back.status !== 200) throw new Error(`calling it off: HTTP ${back.status} ${back.bytes.toString('utf8').slice(0, 300)}`);
+    await until('the server takes the move back', async () => (await remote.movedTo(state.podAccount)) === null);
+    return seen;
+  });
+}
+
+module.exports = { runOldPosts, runMoveOut, podRequest };
