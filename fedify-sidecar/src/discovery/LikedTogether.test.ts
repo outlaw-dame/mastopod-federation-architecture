@@ -1,5 +1,5 @@
 import * as dagCbor from "@ipld/dag-cbor";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { KEEP, LikedTogether, likedTogether, MOST_NEAR } from "./LikedTogether.js";
 
 const ALPHABET = "234567abcdefghijklmnopqrstuvwxyz";
@@ -28,7 +28,9 @@ class Redis {
   }
   async zadd(key: string, ...args: (string | number)[]) {
     const set = this.sets.get(key) ?? new Map<string, number>();
-    for (let i = 0; i < args.length; i += 2) set.set(String(args[i + 1]), Number(args[i]));
+    const fresh = args[0] === "NX";
+    const pairs = fresh ? args.slice(1) : args;
+    for (let i = 0; i < pairs.length; i += 2) if (!fresh || !set.has(String(pairs[i + 1]))) set.set(String(pairs[i + 1]), Number(pairs[i]));
     this.sets.set(key, set);
   }
   private ordered(key: string) { return [...this.sets.get(key) ?? []].sort((a, b) => a[1] - b[1]); }
@@ -106,7 +108,7 @@ describe("what is kept of likes", () => {
     const redis = new Redis();
     const one = await start(redis);
     for (const key of keys.slice(0, 2)) { const { blocks, ops } = post(key, video); one.observe(AUTHOR, blocks, ops); }
-    for (const uri of uris.slice(0, 2)) for (const n of [...Array.from({ length: 39 }, (_, i) => i), 999_999]) { const { blocks, ops } = like(uri); one.observe(did(n), blocks, ops); }
+    for (const uri of uris.slice(0, 2)) for (const n of [...Array.from({ length: 14 }, (_, i) => i), 999_999]) { const { blocks, ops } = like(uri); one.observe(did(n), blocks, ops); }
     await one.flush();
     expect(redis.sets.size).toBe(0);
     for (const uri of uris.slice(0, 2)) { const { blocks, ops } = like(uri); one.observe(did(500), blocks, ops); }
@@ -117,5 +119,30 @@ describe("what is kept of likes", () => {
     await one.compare();
     expect((await one.of(uris)).length).toBe(1);
     one.stop();
+  });
+
+  it("counts videos Clips asks about from then on, though they were posted before, and no old ones", async () => {
+    const redis = new Redis();
+    const one = await start(redis);
+    const old = `at://${AUTHOR}/app.bsky.feed.post/${rkey(NOW - 5 * 24 * 60 * 60_000)}`;
+    expect(await one.of([uris[0]!, uris[1]!, old, `at://${AUTHOR}/app.bsky.feed.post/self`])).toEqual([]);
+    await one.flush();
+    expect([...redis.sets.values()].flatMap((set) => [...set.keys()]).sort()).toEqual(uris.slice(0, 2).sort());
+    for (let n = 0; n < 10; n += 1) for (const uri of [...uris, old]) { const { blocks, ops } = like(uri); one.observe(did(n), blocks, ops); }
+    await one.flush();
+    await one.compare();
+    expect((await one.of([...uris, old])).map(({ uri }) => uri)).toEqual(uris.slice(0, 2));
+    one.stop();
+  });
+
+  it("compares soon after a start, whenever it was started", async () => {
+    vi.useFakeTimers();
+    const info = vi.fn();
+    const one = new LikedTogether(new Redis(), { now: () => NOW, logger: { info, warn: vi.fn() } });
+    await one.start();
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(info).toHaveBeenCalledTimes(1);
+    one.stop();
+    vi.useRealTimers();
   });
 });

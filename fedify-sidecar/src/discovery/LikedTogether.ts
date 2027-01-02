@@ -8,8 +8,8 @@
  * count only with MIN_SHARED of the same people in both samples. All of it is gone TTL_SECONDS after a
  * video's last like.
  *
- * Bounded: at most MAX_VIDEOS videos that MIN_LIKES people liked while they were held in memory. The newest and most liked
- * stay: twice the likes make up for HEAT_MS of age.
+ * Bounded: at most MAX_VIDEOS videos, those that MIN_LIKES people liked while they were held in memory and those Clips asks
+ * about, whose likes count from then on. The newest and most liked stay: twice the likes make up for HEAT_MS of age.
  * Runs where RelayPostCounts does; AT_INGRESS_LIKED_TOGETHER=false turns it off.
  */
 import { createHmac, randomBytes } from "node:crypto";
@@ -25,7 +25,7 @@ const MAX_AGE_MS = 4 * 24 * 60 * 60_000;
 const FLUSH_MS = 60_000;
 const NEAR_MS = 10 * 60_000;
 export const KEEP = 256;
-const MIN_LIKES = 40;
+const MIN_LIKES = 15;
 /** likedTogether counts on less than 2048. */
 const MAX_VIDEOS = 2000;
 const HEAT_MS = 12 * 60 * 60_000;
@@ -129,6 +129,8 @@ export class LikedTogether {
   async start(): Promise<void> {
     if (this.timers.length) return;
     this.timers = [setInterval(() => void this.flush(), FLUSH_MS), setInterval(() => void this.compare(), NEAR_MS)];
+    // Also soon after a start: a server started again more often than every NEAR_MS would never get to it.
+    this.timers.push(setTimeout(() => void this.compare(), 2 * FLUSH_MS));
     for (const timer of this.timers) timer.unref?.();
     await this.flush();
   }
@@ -161,10 +163,17 @@ export class LikedTogether {
     }
   }
 
-  /** Which videos the same people like, for each of these that is known. */
+  /** Which videos the same people like, for each of these that is known. The others are counted from now on: Clips shows only videos. */
   async of(uris: readonly string[]): Promise<{ uri: string; near: Near[] }[]> {
     if (!uris.length) return [];
     const found = await this.redis.mget(...uris.map((uri) => `${PREFIX}:near:${uri}`));
+    const now = this.now();
+    const unknown = uris.flatMap((uri, index) => {
+      const at = found[index] ? null : writtenAt(uri);
+      return at === null || at > now || at < now - MAX_AGE_MS ? [] : [Math.round(at + Math.log2(MIN_LIKES) * HEAT_MS), uri];
+    });
+    // Not waited for, and only new ones: one that is counted already keeps its place.
+    if (unknown.length) void this.redis.zadd(VIDEOS_KEY, "NX", ...unknown).catch((error: unknown) => this.warn("noting videos", error));
     return uris.flatMap((uri, index) => (found[index] ? [{ uri, near: JSON.parse(found[index]!) as Near[] }] : []));
   }
 
