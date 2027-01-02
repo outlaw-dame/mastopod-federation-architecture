@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { MAX_COUNTS_ASKED } from "../../discovery/CountsRefresh.js";
+import type { FollowedActorsPage } from "../fep8fcf/FollowersSyncActivityPodsClient.js";
 
 /**
  * POST /internal/ap/conversation/refresh   (Authorization: Bearer <sidecar token>)
@@ -61,6 +62,32 @@ export function registerCountsRefreshRoute(app: FastifyInstance, options: { toke
     reply.header("cache-control", "no-store");
     if (!options.ask) return reply.status(503).send({ error: "unavailable" });
     return reply.status(202).send({ taken: options.ask(uris as string[]) });
+  });
+}
+
+/**
+ * GET /internal/ap/followed-actors?after=<last address of the page before>   (Authorization: Bearer <sidecar token>)
+ *
+ *   200 {"origin": "https://pods.example", "actors": ["https://remote.example/users/bob"], "next": null}
+ *   400 {"error": "invalid-after"}
+ *   401 {"error": "unauthorized"}
+ *   503 {"error": "unavailable"}    the Pod can't say for now; never an empty list in its place
+ *
+ * For an app (Memory) that keeps the posts of people someone here follows longer than others'. Who follows them is
+ * not said.
+ */
+export function registerFollowedActorsRoute(
+  app: FastifyInstance, options: { token: string; read: ((after?: string) => Promise<FollowedActorsPage>) | null },
+): void {
+  app.get("/internal/ap/followed-actors", async (request, reply) => {
+    if (!bearerMatches(request.headers["authorization"], options.token)) return reply.status(401).send({ error: "unauthorized" });
+    const after = (request.query as Record<string, unknown> | undefined)?.["after"];
+    if (after !== undefined && (typeof after !== "string" || !/^https?:\/\//.test(after) || after.length > 4096)) {
+      return reply.status(400).send({ error: "invalid-after" });
+    }
+    reply.header("cache-control", "no-store");
+    const page = await options.read?.(after).catch(() => null);
+    return page ? reply.send(page) : reply.status(503).send({ error: "unavailable" });
   });
 }
 

@@ -55,6 +55,18 @@ describe("FollowersSyncActivityPodsClient authority reads", () => {
     expect(requestedUrl.searchParams.has("domain")).toBe(false);
   });
 
+  it("hands on a page of followed actors letter for letter, and refuses a malformed one", async () => {
+    const answer = (body: unknown) => requestMock.mockResolvedValueOnce({ statusCode: 200, body: responseBody([JSON.stringify(body)]) } as any);
+    const page = { origin: "https://pods.example", actors: ["https://Remote.example", "https://remote.example/@b"], next: "https://remote.example/@b" };
+    answer(page);
+    await expect(client().getFollowedActors("https://a.example/1")).resolves.toEqual(page);
+    expect(new URL(String(requestMock.mock.calls[0]?.[0])).searchParams.get("after")).toBe("https://a.example/1");
+    for (const wrong of [{}, { ...page, actors: [7] }, { ...page, next: undefined }, { ...page, origin: "" }]) {
+      answer(wrong);
+      await expect(client().getFollowedActors()).rejects.toMatchObject({ code: "invalid_response" });
+    }
+  });
+
   it("does not collapse an unavailable endpoint into authoritative empty state", async () => {
     const body = responseBody(["unused"]);
     requestMock.mockResolvedValueOnce({ statusCode: 501, body } as any);
