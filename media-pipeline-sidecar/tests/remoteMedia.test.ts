@@ -173,6 +173,22 @@ test('bytes stay while another source still points at them', async () => {
   assert.ok(await cache.lookup(URL_B));
 });
 
+test('bytes that could not be removed are removed later, unless they are in use again', async () => {
+  const { clock, cache, removed, remover } = setup();
+  const OTHER = 'c'.repeat(64);
+  await cache.record(URL_A, SHA, 'image/webp');
+  await cache.record(URL_B, OTHER, 'image/webp');
+  clock.t += 46 * DAY;
+  // An upload holds one; storage doesn't answer for the other.
+  assert.equal(await cache.evictUnviewed(async () => false), 2);
+  assert.equal(await cache.retryRemovals(async () => { throw new Error('storage'); }), 0);
+  await cache.record(URL_B, OTHER, 'image/webp');
+  assert.equal(await cache.retryRemovals(remover), 1);
+  assert.deepEqual(removed, [SHA]);
+  assert.equal(await cache.retryRemovals(remover), 0);
+  assert.ok(await cache.lookup(URL_B));
+});
+
 test('a takedown by URL or by hash is checked before serving and drops the cached copy', async () => {
   const { cache, removed, remover } = setup();
   await cache.record(URL_A, SHA, 'image/webp');

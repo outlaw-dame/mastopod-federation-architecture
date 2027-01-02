@@ -2,7 +2,7 @@ import { mediaFederationBlocks } from './federationBlocks';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { config } from '../config/config';
-import type { CanonicalAsset } from '../contracts/CanonicalAsset';
+import type { CanonicalAsset, VisualReviewScores } from '../contracts/CanonicalAsset';
 import { MediaStreams } from '../contracts/MediaStreams';
 import { logger } from '../logger';
 import { enqueue } from '../queue/producer';
@@ -63,20 +63,26 @@ function isRemoteAccount(value: string): boolean {
   }
 }
 
-/** Deletes a remote asset's objects and record unless a local account also holds the bytes. */
-export async function removeRemoteAssetIfUnowned(sha256: string): Promise<void> {
+/**
+ * Deletes a remote asset's objects and record unless a local account also holds the bytes. False when an upload holds
+ * them now or storage didn't delete them all: the cache then tries again on its next pass.
+ */
+export async function removeRemoteAssetIfUnowned(sha256: string): Promise<boolean> {
   await initRedis();
   // Under the GC lock and only while no local upload of the same bytes is in
   // flight (see assetGc.ts); the owners are re-read under the lock.
-  await withAssetGcLock(redis as unknown as AssetGcStore, sha256, () => removeUnownedLocked(sha256));
+  let gone = false;
+  const ran = await withAssetGcLock(redis as unknown as AssetGcStore, sha256, async () => { gone = await removeUnownedLocked(sha256); });
+  return ran && gone;
 }
 
-async function removeUnownedLocked(sha256: string): Promise<void> {
+async function removeUnownedLocked(sha256: string): Promise<boolean> {
   const asset = await loadAsset(sha256);
-  if (!asset) return;
+  if (!asset) return true;
   const owners = asset.ownerIds?.length ? asset.ownerIds : [asset.ownerId];
-  if (owners.some((owner) => !isRemoteOwner(owner))) return;
+  if (owners.some((owner) => !isRemoteOwner(owner))) return true;
   const removed: string[] = [];
+  let complete = true;
   for (const key of await remoteObjectKeys(asset)) {
     // The same key may hold a local account's ATProto blob of identical bytes.
     if (await redis.sIsMember(LOCAL_BLOB_KEYS, key)) continue;
@@ -84,12 +90,15 @@ async function removeUnownedLocked(sha256: string): Promise<void> {
       await deleteFromFilebase(key);
       removed.push(buildMediaObjectUrl(key));
     } catch (error) {
+      complete = false;
       logger.warn({ sha256, key, error: error instanceof Error ? error.message : String(error) }, 'remote-media-object-delete-failed');
     }
   }
-  await deleteAsset(sha256);
+  // The record names what is left to delete, so it goes last.
+  if (complete) await deleteAsset(sha256);
   // Takedowns, suspensions and evictions all end here: clear the edge copies too.
   await purgeCdnUrls(removed);
+  return complete;
 }
 
 /** Every public object of a remote asset, with the streaming segments that videos cached before Dec 2026 have. */
@@ -282,6 +291,8 @@ export function startRemoteMediaEviction(intervalMs = 15 * 60 * 1000): () => voi
         const remote = await remoteMediaCache();
         const dropped = await remote.evictUnviewed(removeRemoteAssetIfUnowned);
         if (dropped > 0) logger.info({ dropped }, 'remote-media-evicted');
+        const retried = await remote.retryRemovals(removeRemoteAssetIfUnowned);
+        if (retried > 0) logger.info({ retried }, 'remote-media-removals-finished');
         await remote.countExisting(async (sha256) => (await loadAsset(sha256))?.size ?? 0);
         const overLimit = await remote.evictOverLimit(config.remoteMediaMaxBytes, removeRemoteAssetIfUnowned);
         if (overLimit > 0) logger.info({ dropped: overLimit, bytes: await remote.totalBytes() }, 'remote-media-evicted-over-limit');
@@ -308,6 +319,10 @@ function send(response: ServerResponse, status: number, headers: Record<string, 
  *                                        -> {"links": {url: proxyUrl}} or {"items": [{url, account?, link}]}
  *                                        An item with "kind": "video" whose file is already here also gets
  *                                        "presentation": "gif" (short and silent: show it as a GIF) or "video".
+ *                                        "state": "ready" once the file is here, with the visual review's
+ *                                        scores ("visualReview": {nsfw, nsfl}) when it was reviewed; "failed"
+ *                                        when it won't come for now; absent while it isn't here. With
+ *                                        "fetch": true beside items, files that aren't here are fetched now.
  *   POST /internal/remote-media/block    {"sourceUrl"?, "sha256"?, "reason"}
  *   POST /internal/remote-media/unblock  {"sourceUrl"?, "sha256"?}
  *   POST /internal/remote-media/block-account    {"accounts": [...], "reason"}  (suspension)
@@ -372,8 +387,8 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
         const accountValue = typeof account === 'string' ? account : undefined;
         const signed = sign(source, accountValue);
         if (!signed) return null;
-        const presentation = kind === 'video' && signed !== source ? await remotePresentation(source) : null;
-        return { url: source, ...(accountValue ? { account: accountValue } : {}), link: signed, ...(presentation ? { presentation } : {}) };
+        const known = signed !== source ? await remoteFile(source, kind === 'video', body.fetch === true) : { state: 'ready' as const };
+        return { url: source, ...(accountValue ? { account: accountValue } : {}), link: signed, ...known };
       }));
       sendJson(response, 200, { items: items.filter((item) => item !== null) });
       return true;
@@ -529,15 +544,31 @@ export async function handleRemoteMediaInternal(request: IncomingMessage, respon
   }
 }
 
-/** How to show a remote video; null until the pipeline has fetched it, and when that can't be read. */
-async function remotePresentation(sourceUrl: string): Promise<'gif' | 'video' | null> {
+interface RemoteFile {
+  presentation?: 'gif' | 'video';
+  state?: 'ready' | 'failed';
+  visualReview?: VisualReviewScores;
+}
+
+/** What is known of a remote file: how a video is shown, whether it is here, and what the visual review found in it. */
+async function remoteFile(sourceUrl: string, isVideo: boolean, fetchNow: boolean): Promise<RemoteFile> {
   try {
-    const entry = await (await remoteMediaCache()).lookup(sourceUrl);
+    const remote = await remoteMediaCache();
+    const entry = await remote.lookup(sourceUrl);
     const asset = entry ? await loadAsset(entry.sha256) : null;
-    if (!asset) return null;
-    return asset.presentation === 'gif' ? 'gif' : 'video';
+    if (asset) {
+      return {
+        ...(isVideo ? { presentation: asset.presentation === 'gif' ? 'gif' as const : 'video' as const } : {}),
+        state: 'ready',
+        ...(asset.visualReview ? { visualReview: asset.visualReview } : {})
+      };
+    }
+    if ((await remote.recentlyFailed(sourceUrl)) || (await remote.isBlocked(sourceUrl, entry?.sha256))) return { state: 'failed' };
+    // Asked again and again while it is on its way: only the first counts against the remote host's limit.
+    if (fetchNow && !(await remote.isFetching(sourceUrl))) await startRemoteFetch(remote, sourceUrl, { refetch: false });
+    return {};
   } catch {
-    return null; // the link matters more
+    return {}; // the link matters more
   }
 }
 

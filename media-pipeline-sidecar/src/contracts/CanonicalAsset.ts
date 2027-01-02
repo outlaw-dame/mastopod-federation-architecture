@@ -36,6 +36,13 @@ export interface MediaAlternate {
   height?: number;
 }
 
+export interface VisualReviewScores {
+  /** Nudity or sex. */
+  nsfw: number;
+  /** Gore. */
+  nsfl: number;
+}
+
 export interface AssetVariant {
   original: string;
   thumbnail?: string;
@@ -84,6 +91,11 @@ export interface CanonicalAsset {
   blurhash?: string;
   contentWarning?: string;
   isSensitive?: boolean;
+  /**
+   * What the local visual review found in a public picture or video, 0 to 1 each (the highest of its frames).
+   * Evidence, not a decision: the sidecar says what it means. Absent when it wasn't reviewed.
+   */
+  visualReview?: VisualReviewScores;
   createdAt: string;
   firstSeenAt?: string;
   lastSeenAt?: string;

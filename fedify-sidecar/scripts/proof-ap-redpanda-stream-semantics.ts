@@ -29,6 +29,7 @@ const producer = createRedPandaProducer({
   clientId: `${proofId}-producer`,
   stream1Topic,
   stream2Topic,
+  stream2Enabled: true,
   firehoseTopic,
   tombstoneTopic,
 });

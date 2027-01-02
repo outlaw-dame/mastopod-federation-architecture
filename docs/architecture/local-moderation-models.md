@@ -35,6 +35,23 @@ Image review scans one canonical frame; video review samples up to eight
 duration-spaced frames with bounded local-only FFmpeg. Sampling can miss
 brief scenes, animated-image content and audio; it cannot assert a clean
 video. Scores and resized PDQ candidate hashes are review evidence only.
+
+What the scores do: a public picture or video with a nudity or gore score of
+0.8 or more is marked sensitive, and nothing else. It is never blocked,
+removed or warned about for it, since the model can be wrong; a tap shows it,
+and each reader's sensitive-media setting decides. The media pipeline keeps the
+scores with the file (`CanonicalAsset.visualReview`) and the sidecar says what
+they mean (`fedify-sidecar/src/media/visualReviewMark.ts`): on the Pod's file
+for our own users' media, whose new post then goes out sensitive, and on
+`POST /internal/media/links` for other servers' files, which apps cover.
+`MEDIA_VISUAL_REVIEW_MARKS_SENSITIVE=false` on the sidecar turns it off. An
+author's own mark is never taken off. A file that couldn't be reviewed is shown
+as it came.
+
+How often it marks an ordinary photo by mistake: run the workflow "Local visual
+review candidate" by hand, which reviews 800 everyday photos (COCO val2017,
+`scripts/measureOrdinaryPhotos.ts`). What it misses isn't measured here.
+
 The existing exact SHA-256 and trusted PDQ policy remain unchanged.
 The candidate pdq-wasm package requires upstream/reference hash conformance
 and supply-chain review before its hashes may enter the existing PDQ matcher.

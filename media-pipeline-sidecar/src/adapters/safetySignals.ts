@@ -28,6 +28,15 @@ export interface SafetySignal {
   raw?: unknown;
 }
 
+/** The visual review's scores, when it looked at the whole of what it was given. */
+export function visualReviewScores(signals: readonly SafetySignal[]): { nsfw: number; nsfl: number } | undefined {
+  const review = signals.find((signal) => signal.source === 'local-visual-review-v1' && !signal.labels.includes('review-unavailable'));
+  const { nsfw, nsfl } = (review?.raw ?? {}) as { nsfw?: unknown; nsfl?: unknown };
+  const score = (value: unknown) => typeof value === 'number' && value >= 0 && value <= 1 ? Math.round(value * 1000) / 1000 : undefined;
+  const [nudity, gore] = [score(nsfw), score(nsfl)];
+  return nudity === undefined || gore === undefined ? undefined : { nsfw: nudity, nsfl: gore };
+}
+
 export interface SafetySignalAdapter {
   name: string;
   execute(input: {

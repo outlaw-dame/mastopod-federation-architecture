@@ -81,6 +81,15 @@ jobs:
           npm run typecheck
           node --import tsx --test tests/localVisualReview.test.ts
           node --import tsx scripts/qualifyLocalVisualReview.ts
+      # Needs photos from another site, so only when asked for.
+      - name: Count the false alarms on ordinary photos
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: media-pipeline-sidecar
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 180 -o "$RUNNER_TEMP/annotations.zip" http://images.cocodataset.org/annotations/annotations_trainval2017.zip
+          unzip -q -j "$RUNNER_TEMP/annotations.zip" annotations/captions_val2017.json -d "$RUNNER_TEMP"
+          LOG_LEVEL=silent MEDIA_LOCAL_VISUAL_REVIEW_MODEL_PATH="$RUNNER_TEMP/visual-review.onnx" node --import tsx scripts/measureOrdinaryPhotos.ts "$RUNNER_TEMP/captions_val2017.json"
       - name: Exercise the isolated candidate in the Alpine media runtime
         working-directory: media-pipeline-sidecar
         run: |

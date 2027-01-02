@@ -1,4 +1,5 @@
 import type { PublicContentMediaItem } from "../search/models/PublicContentMedia.js";
+import { sensitiveKindOf, type SensitiveKind } from "../media/visualReviewMark.js";
 
 /**
  * Turns stored media sources into the links feed readers get, the same way
@@ -28,10 +29,17 @@ export interface HydratedMediaLink {
   alt?: string;
   /** "gif": a short video without sound, to be shown as a GIF. Known once the pipeline has fetched the file. */
   presentation?: "gif" | "video";
+  /** "ready": hosted here, or fetched by the pipeline; "failed": another server's that can't be had for now. */
+  state?: "ready" | "failed";
+  /** The visual review finds that it may show this: to be shown as sensitive. Known once it is ready. */
+  sensitive?: SensitiveKind;
 }
 
-/** How long a video the pipeline hasn't fetched yet waits before it is asked about again. */
-const PRESENTATION_RETRY_MS = 60_000;
+/** What the pipeline says of a remote file, and until then when to ask again. */
+type KnownFile = Pick<HydratedMediaLink, "presentation" | "state" | "sensitive"> & { askAgainAt?: number };
+
+/** How long a file the pipeline hasn't fetched yet waits before it is asked about again. */
+const FILE_RETRY_MS = 60_000;
 
 export interface FeedMediaLinkerDeps {
   /** Origins whose media is ours: CDN, pods, PDS. */
@@ -55,8 +63,8 @@ export interface FeedMediaLinkerDeps {
 export class FeedMediaLinker {
   private readonly localOrigins: Set<string>;
   private readonly cache = new Map<string, string>();
-  /** How each remote video is shown, or when to ask again. */
-  private readonly presentations = new Map<string, "gif" | "video" | number>();
+  /** What is known of each remote file, by its address. */
+  private readonly files = new Map<string, KnownFile>();
   private readonly fetchImpl: typeof fetch;
   // Until when the pipeline is treated as unavailable, so a down pipeline
   // doesn't add its timeout to every feed request.
@@ -74,11 +82,18 @@ export class FeedMediaLinker {
    */
   async link(posts: Array<{ items: PublicContentMediaItem[]; account?: string }>): Promise<HydratedMediaLink[][]> {
     return (await this.linkSlots(posts)).map(slots =>
-      slots.filter((slot): slot is HydratedMediaLink => slot !== null));
+      slots.flatMap((slot) => {
+        if (!slot) return [];
+        const { state: _state, ...link } = slot;
+        return [link];
+      }));
   }
 
-  /** For inline article media, missing links must not shift later positions. */
-  async linkSlots(posts: Array<{ items: PublicContentMediaItem[]; account?: string }>): Promise<Array<Array<HydratedMediaLink | null>>> {
+  /**
+   * For inline article media, missing links must not shift later positions. With `fetch`, files that aren't here yet
+   * are fetched now, not at their first view, and asked about again however recently they were.
+   */
+  async linkSlots(posts: Array<{ items: PublicContentMediaItem[]; account?: string }>, { fetch: fetchNow = false } = {}): Promise<Array<Array<HydratedMediaLink | null>>> {
     const sources = await Promise.all(posts.map((post) => Promise.all(post.items.map((item) => this.source(item)))));
     const remote = new Map<string, ProxyEntry>();
     posts.forEach((post, postIndex) => {
@@ -86,12 +101,12 @@ export class FeedMediaLinker {
         if (!source || source.local) return;
         const key = cacheKey(source.url, post.account);
         const isVideo = (post.items[itemIndex]!.mimeType ?? "").startsWith("video/");
-        if (!this.cache.has(key) || (isVideo && this.presentationDue(source.url))) {
+        if (!this.cache.has(key) || this.fileDue(source.url, fetchNow)) {
           remote.set(key, { url: source.url, ...(post.account ? { account: post.account } : {}), ...(isVideo ? { kind: "video" } : {}) });
         }
       });
     });
-    if (remote.size > 0) await this.fetchProxyLinks([...remote.values()]);
+    if (remote.size > 0) await this.fetchProxyLinks([...remote.values()], fetchNow);
 
     return posts.map((post, postIndex) =>
       post.items.map((item, itemIndex) => {
@@ -100,6 +115,7 @@ export class FeedMediaLinker {
         const local = source.local;
         const url = local ? source.url : this.cache.get(cacheKey(source.url, post.account));
         if (!url) return null;
+        const { askAgainAt: _askAgainAt, ...file } = (local ? { state: "ready" as const } : this.files.get(source.url)) ?? {} as KnownFile;
         const isImage = (item.mimeType ?? "").startsWith("image/");
         return compact({
           url,
@@ -108,20 +124,16 @@ export class FeedMediaLinker {
           width: item.width,
           height: item.height,
           alt: item.alt,
-          presentation: local ? undefined : this.presentationOf(source.url),
+          ...file,
         });
       }),
     );
   }
 
-  private presentationOf(url: string): "gif" | "video" | undefined {
-    const known = this.presentations.get(url);
-    return typeof known === "string" ? known : undefined;
-  }
-
-  private presentationDue(url: string): boolean {
-    const known = this.presentations.get(url);
-    return known === undefined || (typeof known === "number" && known <= (this.deps.now ?? Date.now)());
+  private fileDue(url: string, now: boolean): boolean {
+    const known = this.files.get(url);
+    if (!known || known.askAgainAt === undefined) return !known;
+    return now || known.askAgainAt <= (this.deps.now ?? Date.now)();
   }
 
   private async source(item: PublicContentMediaItem): Promise<{ url: string; local: boolean } | null> {
@@ -147,7 +159,7 @@ export class FeedMediaLinker {
     return origin !== null && this.localOrigins.has(origin);
   }
 
-  private async fetchProxyLinks(entries: ProxyEntry[]): Promise<void> {
+  private async fetchProxyLinks(entries: ProxyEntry[], fetchNow: boolean): Promise<void> {
     if (!this.deps.pipelineBaseUrl || !this.deps.pipelineToken) return;
     const now = this.deps.now ?? Date.now;
     if (now() < this.unavailableUntil) return;
@@ -160,7 +172,7 @@ export class FeedMediaLinker {
         const response = await this.fetchImpl(`${this.deps.pipelineBaseUrl.replace(/\/$/, "")}/internal/remote-media/links`, {
           method: "POST",
           headers: { authorization: `Bearer ${this.deps.pipelineToken}`, "content-type": "application/json" },
-          body: JSON.stringify({ items: batch }),
+          body: JSON.stringify({ items: batch, ...(fetchNow ? { fetch: true } : {}) }),
           signal: AbortSignal.timeout(this.deps.timeoutMs ?? 2_000),
         });
         if (!response.ok) {
@@ -169,7 +181,7 @@ export class FeedMediaLinker {
           this.deps.logger?.warn({ status: response.status }, "remote media links unavailable; remote media left out of the feed");
           return;
         }
-        const body = (await response.json()) as { items?: Array<{ url?: unknown; account?: unknown; link?: unknown; presentation?: unknown }> };
+        const body = (await response.json()) as { items?: Array<{ url?: unknown; account?: unknown; link?: unknown; presentation?: unknown; state?: unknown; visualReview?: unknown }> };
         const requested = new Map(batch.map(item => [cacheKey(item.url, item.account), item]));
         for (const item of body.items ?? []) {
           if (typeof item.url !== "string" || typeof item.link !== "string" || !item.link.startsWith("https://") || !originOf(item.link)) continue;
@@ -177,10 +189,13 @@ export class FeedMediaLinker {
           const asked = requested.get(key);
           if (!asked) continue;
           this.keep(this.cache, key, item.link);
-          if (asked.kind === "video") {
-            const shown = item.presentation === "gif" || item.presentation === "video" ? item.presentation : now() + PRESENTATION_RETRY_MS;
-            this.keep(this.presentations, item.url, shown);
-          }
+          const sensitive = sensitiveKindOf(item.visualReview);
+          this.keep(this.files, item.url, {
+            ...(asked.kind === "video" && (item.presentation === "gif" || item.presentation === "video") ? { presentation: item.presentation } : {}),
+            ...(item.state === "ready" || item.state === "failed" ? { state: item.state } : {}),
+            ...(sensitive ? { sensitive } : {}),
+            ...(item.state === "ready" || typeof item.presentation === "string" ? {} : { askAgainAt: now() + FILE_RETRY_MS }),
+          });
         }
       } catch (error) {
         markUnavailable();

@@ -237,6 +237,11 @@ export interface InboundWorkerConfig {
    * When set, sidecar-actor relay activities are forwarded here after Stream2 publish.
    */
   apRemoteWebhookUrl?: string;
+  /**
+   * Tells the Pod provider of a post deleted by its own server when the Delete reached no inbox there (a relay passed it
+   * on, or the post was found gone), so that its shared copy goes too.
+   */
+  deleteSharedPost?: (actorUri: string, objectId: string) => Promise<void>;
   /** Shared secret sent as X-Bridge-Secret header on AP webhook calls. */
   apRemoteWebhookSecret?: string;
   /**
@@ -859,6 +864,19 @@ export class InboundWorker {
         envelopeId,
         error: err?.message ?? String(err),
       });
+    }
+  }
+
+  /** See deleteSharedPost. Fault-isolated, like the tombstone. */
+  private async deleteSharedCopy(activity: unknown, actorUri: string): Promise<void> {
+    if (!this.config.deleteSharedPost || !isRecord(activity) || !activityHasType(activity["type"], "Delete")) return;
+    const objectId = refOfValue(activity["object"]);
+    const host = objectId ? httpsHost(objectId) : null;
+    if (!objectId || objectId === actorUri || !host || host !== httpsHost(actorUri)) return;
+    try {
+      await this.config.deleteSharedPost(actorUri, objectId);
+    } catch (err: any) {
+      logger.warn("A deleted post's shared copy was not removed", { objectId, error: err?.message ?? String(err) });
     }
   }
 
@@ -2656,6 +2674,7 @@ export class InboundWorker {
     if (typeof author !== "string" || !host || httpsHost(author) !== host) return;
     await this.publishContentRemovalTombstone(
       { type: "Delete", id: `urn:fedify-sidecar:gone:${createHash("sha256").update(postId).digest("hex")}`, object: postId }, author, `gone:${postId}`);
+    await this.deleteSharedCopy({ type: "Delete", object: postId }, author);
   }
 
   /** Whether readPost, or a backfill, passed a post on recently. */
@@ -2766,6 +2785,7 @@ export class InboundWorker {
     // A Delete (or content Undo) sent to a sidecar actor's inbox removes content like any other.
     if (runProviderEffects && d.attempt === 0) {
       await this.publishContentRemovalTombstone(activity, verifiedActorUri, envelope.envelopeId);
+      await this.deleteSharedCopy(activity, verifiedActorUri);
     }
     // A post a relay passed on (the relay inbox): bring in its conversation and quoted post,
     // and for a hashtag relay's first post, look again later for replies.
@@ -2783,7 +2803,8 @@ export class InboundWorker {
       const sent = relayHydrated?.activity ?? activity;
       await this.forwardToMemory(sent, {
         requestId: envelope.envelopeId,
-        source: verifiedActorUri,
+        // Memory takes this address for the relay that passed the post on: a person's own boost is not that.
+        source: this.isSubscribedRelayActor(verifiedActorUri) ? verifiedActorUri : "sidecar-actor",
         counts: relayHydrated ? readOriginEngagementCounts((relayHydrated.activity as Record<string, unknown>)?.["object"]) : null,
       });
     }

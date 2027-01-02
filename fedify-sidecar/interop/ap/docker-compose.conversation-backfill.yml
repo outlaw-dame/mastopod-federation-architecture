@@ -8,3 +8,5 @@ services:
       ENABLE_MRF_ADMIN_API: "true"
       MRF_ADMIN_TOKEN: interop-mrf-admin-token
       MRF_ADMIN_STORE: redis
+      # The proof reads what was published from Stream2, which nothing else reads.
+      AP_STREAM2_ENABLED: "true"

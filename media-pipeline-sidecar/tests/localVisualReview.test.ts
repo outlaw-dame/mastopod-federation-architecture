@@ -72,3 +72,13 @@ test('PDQ candidate serializes native 16-bit words without swapping their bytes'
     assert.throws(() => formatCandidatePdq(invalid));
   }
 });
+
+test('the scores are kept with a file only when the whole of it was reviewed', async () => {
+  const { visualReviewScores } = await import('../src/adapters/safetySignals');
+  const review = (raw: unknown, labels: string[] = []) => [{ source: 'local-visual-review-v1' as const, labels, raw }];
+  assert.deepEqual(visualReviewScores(review({ nsfw: 0.91234, nsfl: 0.0004 }, ['review-nsfw'])), { nsfw: 0.912, nsfl: 0 });
+  for (const signals of [[], review({ sampled: 3 }, ['review-unavailable']), review({ nsfw: 1, nsfl: 1 }, ['review-unavailable']),
+    review({ nsfw: 2, nsfl: 0 }), review({ nsfw: 0.5 }), review(undefined), [{ source: 'pdq-hash' as const, labels: [], raw: { nsfw: 1, nsfl: 1 } }]]) {
+    assert.equal(visualReviewScores(signals), undefined);
+  }
+});

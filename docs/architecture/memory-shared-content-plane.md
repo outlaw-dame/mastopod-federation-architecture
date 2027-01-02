@@ -10,7 +10,9 @@ ActivityPods applications.
 - canonical.v1: durable internal AP/AT intent log, including restricted events.
   Never expose the raw log to browsers or treat every intent as a feed item.
 - ap.stream1.local-public.v1 and ap.stream2.remote-public.v1: local and remote
-  ActivityPub observation; ap.firehose.v1 is their combined representation.
+  ActivityPub observation; ap.firehose.v1 is their combined representation. Stream2 is
+  written only for its readers (ENABLE_PUBLIC_FEED_STREAMS=true, or AP_STREAM2_ENABLED=true):
+  otherwise nothing reads it, and all of it is in the firehose.
 - at.ingress.v1 and at.commit.v1: verified external/native AT intake. Do not use
   unverified Jetstream as authority. Verify which records enter canonical.v1.
 - UnifiedFeedBridge: existing observe-only projection over canonical.v1 and
